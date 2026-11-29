@@ -144,6 +144,7 @@ export function createCurrentStatusSearch(options: {
         member: input.member,
         usageType: 'text_tokens',
         requestedAmount: 1200,
+        signal,
         beforeAttempt: async () => {
           signal.throwIfAborted();
           const moderation = await moderate({

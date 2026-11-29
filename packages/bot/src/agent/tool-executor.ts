@@ -245,6 +245,7 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
       member: quota.member,
       usageType: request.name === 'image_generation' ? 'images' : 'video_tokens',
       requestedAmount: cost,
+      signal: context.signal,
       beforeAttempt: () => context.signal?.throwIfAborted(),
       execute: () => execute(request),
       // A returned error may follow billable work; retain the fixed reservation.

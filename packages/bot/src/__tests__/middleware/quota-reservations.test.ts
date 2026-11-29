@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { QuotaMiddleware } from '../../middleware/quota';
-import { ImageQuotaJournal } from '../../middleware/image-quota-journal';
+import { ProviderQuotaJournal } from '../../middleware/provider-quota-journal';
 import { ImageModelRejectedBeforeGenerationError } from '../../providers/image-rejection';
 
 describe('QuotaMiddleware', () => {
@@ -56,7 +56,7 @@ describe('QuotaMiddleware', () => {
         usageDate: '2026-08-14',
         idempotent: false
       })),
-      recoverUnstartedImageQuota: mock(async (_key: string) => true),
+      recoverUnstartedProviderQuota: mock(async (_key: string) => true),
       recordQuotaUsageActual: mock(async (_idempotencyKey: string, _actualAmount: number) => {}),
       commitQuotaUsage: mock(async (idempotencyKey: string, actualAmount: number) => ({
         idempotencyKey,
@@ -492,9 +492,16 @@ describe('QuotaMiddleware', () => {
       expect(mockAdminDb.commitQuotaUsage).toHaveBeenCalledWith('message:2:zero-usage', 500);
     });
 
-    test.each(['timeout', 'cancellation'] as const)(
-      'replays an image attempt abandoned by %s without invoking the provider',
-      async outcome => {
+    test.each([
+      ['images', 'timeout'],
+      ['images', 'cancellation'],
+      ['text_tokens', 'timeout'],
+      ['video_tokens', 'timeout'],
+      ['video_tokens', 'cancellation'],
+      ['vision_tokens', 'timeout']
+    ] as const)(
+      'replays a %s attempt abandoned by %s without invoking the provider',
+      async (usageType, outcome) => {
         const directory = mkdtempSync(join(tmpdir(), 'silo-image-start-'));
         const identity = async () => 'fixture-database';
         const key = 'draw:synthetic:unstarted-image';
@@ -507,27 +514,30 @@ describe('QuotaMiddleware', () => {
           marking.resolve();
           return transition.promise;
         });
-        mockAdminDb.recoverUnstartedImageQuota.mockImplementationOnce(async () => {
+        mockAdminDb.recoverUnstartedProviderQuota.mockImplementationOnce(async () => {
           firstRecovery.resolve();
           return false;
         });
         try {
-          const journal = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+          const journal = new ProviderQuotaJournal(mockAdminDb, 'app', identity, directory);
           const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
           const result = middleware.executeReserved({
             operationKey: key,
             guildId: 'guild1',
             userId: 'user1',
             member: { id: 'user1' } as never,
-            usageType: 'images',
+            usageType,
             requestedAmount: 1,
             signal: controller.signal,
             execute,
             getActualAmount: value => value.usage
           });
           await marking.promise;
+          expect(mockAdminDb.markQuotaUsageAttempted.mock.calls).toEqual(
+            usageType === 'images' ? [[key]] : [[key, true]]
+          );
           await journal.flush();
-          expect(mockAdminDb.recoverUnstartedImageQuota).not.toHaveBeenCalled();
+          expect(mockAdminDb.recoverUnstartedProviderQuota).not.toHaveBeenCalled();
           const failure = new Error(outcome);
           if (outcome === 'timeout') {
             transition.reject(failure);
@@ -537,10 +547,10 @@ describe('QuotaMiddleware', () => {
           }
           await expect(result).rejects.toBe(failure);
           await firstRecovery.promise;
-          const restarted = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+          const restarted = new ProviderQuotaJournal(mockAdminDb, 'app', identity, directory);
           await restarted.flush(Date.now() + 61_000);
           await restarted.flush(Date.now() + 61_000);
-          expect(mockAdminDb.recoverUnstartedImageQuota.mock.calls).toEqual([[key], [key]]);
+          expect(mockAdminDb.recoverUnstartedProviderQuota.mock.calls).toEqual([[key], [key]]);
           expect(mockAdminDb.releaseQuotaUsage).not.toHaveBeenCalled();
           expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
           expect(execute).not.toHaveBeenCalled();
@@ -562,7 +572,7 @@ describe('QuotaMiddleware', () => {
       });
       const key = 'draw:synthetic:successful-image';
       try {
-        const journal = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+        const journal = new ProviderQuotaJournal(mockAdminDb, 'app', identity, directory);
         const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
         const response = await middleware.executeReserved({
           operationKey: key,
@@ -581,7 +591,7 @@ describe('QuotaMiddleware', () => {
         expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
 
         databaseDown = false;
-        const restarted = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+        const restarted = new ProviderQuotaJournal(mockAdminDb, 'app', identity, directory);
         await restarted.flush();
         await restarted.flush();
         expect(mockAdminDb.recordQuotaUsageActual).toHaveBeenLastCalledWith(key, 2);
@@ -614,7 +624,7 @@ describe('QuotaMiddleware', () => {
         throw rejection;
       });
       try {
-        const journal = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+        const journal = new ProviderQuotaJournal(mockAdminDb, 'app', identity, directory);
         const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
         const request = {
           operationKey: 'draw:synthetic:identity-unavailable',
@@ -643,7 +653,7 @@ describe('QuotaMiddleware', () => {
         ).rejects.toThrow('Image credit settlement needs review');
         expect(identity).toHaveBeenCalledTimes(2);
         databaseDown = false;
-        const restarted = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+        const restarted = new ProviderQuotaJournal(mockAdminDb, 'app', identity, directory);
         await restarted.flush();
         expect(mockAdminDb.releaseRejectedImageQuotaUsage).toHaveBeenCalledTimes(4);
         expect(mockAdminDb.releaseRejectedImageQuotaUsage).toHaveBeenLastCalledWith(

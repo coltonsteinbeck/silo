@@ -494,6 +494,19 @@ export class DrawCommand implements Command {
       }
     );
 
+    if (interaction.guildId && this.urlSecurity?.adminDb) {
+      void this.urlSecurity.adminDb.logEvent({
+        guildId: interaction.guildId,
+        userId: interaction.user.id,
+        eventType: 'provider_usage',
+        command: 'draw',
+        provider: provider.name,
+        model: result.model || requestedModel,
+        success: true,
+        ...result.imageUsage
+      });
+    }
+
     const mediaReply = await buildMediaReplyPayload(
       {
         kind: 'image',

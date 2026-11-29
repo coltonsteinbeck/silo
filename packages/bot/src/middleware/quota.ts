@@ -6,7 +6,7 @@ import type { UserRole } from '@silo/core';
 import { logger } from '@silo/core';
 import type { QuotaReservationLifecycleRow, QuotaReservationRow } from '../database/admin-adapter';
 import { ImageModelRejectedBeforeGenerationError } from '../providers/image-rejection';
-import type { ImageQuotaJournal } from './image-quota-journal';
+import type { ProviderQuotaJournal } from './provider-quota-journal';
 
 export type UsageType =
   'text_tokens' | 'images' | 'voice_minutes' | 'vision_tokens' | 'video_tokens';
@@ -93,8 +93,8 @@ export class QuotaMiddleware {
   constructor(
     adminDb: AdminAdapter,
     permissions: PermissionManager,
-    private imageQuotaJournal?: Pick<
-      ImageQuotaJournal,
+    private providerQuotaJournal?: Pick<
+      ProviderQuotaJournal,
       | 'prepare'
       | 'beginStart'
       | 'authorizeStart'
@@ -232,8 +232,10 @@ export class QuotaMiddleware {
     }
   }
 
-  async markQuotaAttempted(reservation: QuotaReservationRow): Promise<void> {
-    const transition = await this.adminDb.markQuotaUsageAttempted(reservation.idempotencyKey);
+  async markQuotaAttempted(reservation: QuotaReservationRow, journaled = false): Promise<void> {
+    const transition = journaled
+      ? await this.adminDb.markQuotaUsageAttempted(reservation.idempotencyKey, true)
+      : await this.adminDb.markQuotaUsageAttempted(reservation.idempotencyKey);
     if (transition.status !== 'attempted') {
       throw new Error(`Unexpected quota attempt status: ${transition.status}`);
     }
@@ -342,12 +344,12 @@ export class QuotaMiddleware {
     }
 
     const { reservation } = decision;
-    const imageJournal = params.usageType === 'images' ? this.imageQuotaJournal : undefined;
-    if (params.beforeAttempt || imageJournal) {
+    const journal = params.usageType === 'voice_minutes' ? undefined : this.providerQuotaJournal;
+    if (params.beforeAttempt || journal) {
       try {
         await params.beforeAttempt?.();
-        await imageJournal?.prepare();
-        imageJournal?.beginStart(reservation.idempotencyKey);
+        await journal?.prepare();
+        journal?.beginStart(reservation.idempotencyKey);
       } catch (error) {
         try {
           await this.releaseUnattemptedQuota(reservation, 'pre_attempt_check_failed');
@@ -363,15 +365,15 @@ export class QuotaMiddleware {
       }
     }
     try {
-      await this.markQuotaAttempted(reservation);
-      if (imageJournal) {
+      await this.markQuotaAttempted(reservation, Boolean(journal) && params.usageType !== 'images');
+      if (journal) {
         // Check cancellation, authorize and invoke the provider in the same turn.
         params.signal?.throwIfAborted();
-        imageJournal.authorizeStart(reservation.idempotencyKey);
+        journal.authorizeStart(reservation.idempotencyKey);
       }
     } catch (error) {
-      if (imageJournal) {
-        imageJournal.cancelStart(reservation.idempotencyKey);
+      if (journal) {
+        journal.cancelStart(reservation.idempotencyKey);
         throw error;
       }
       try {
@@ -396,7 +398,7 @@ export class QuotaMiddleware {
         error instanceof ImageModelRejectedBeforeGenerationError
       ) {
         try {
-          imageJournal?.recordRejected(
+          journal?.recordRejected(
             reservation.idempotencyKey,
             params.guildId,
             params.userId,
@@ -438,7 +440,7 @@ export class QuotaMiddleware {
           throw new ImageQuotaSettlementPendingError(error);
         }
         try {
-          imageJournal?.acknowledge(reservation.idempotencyKey, 'rejected');
+          journal?.acknowledge(reservation.idempotencyKey, 'rejected');
         } catch {
           logger.warn('Released image quota journal record remains queued');
         }
@@ -480,20 +482,20 @@ export class QuotaMiddleware {
       });
     }
 
-    // Save known image usage locally before trying either PostgreSQL write.
+    // Keep measured usage replayable if either PostgreSQL write fails.
     try {
       actualAmount = this.normalizeActualQuotaAmount(reservation, actualAmount);
       try {
-        imageJournal?.recordActual(reservation.idempotencyKey, actualAmount);
+        journal?.recordActual(reservation.idempotencyKey, actualAmount);
       } catch {
-        logger.warn('Successful image quota could not be journaled');
+        logger.warn('Successful provider quota could not be journaled');
       }
       await this.recordActualQuotaUsage(reservation, actualAmount);
       const commit = await this.finalizeQuotaCommit(reservation, actualAmount);
       try {
-        imageJournal?.acknowledge(reservation.idempotencyKey, 'actual');
+        journal?.acknowledge(reservation.idempotencyKey, 'actual');
       } catch {
-        logger.warn('Settled image quota journal record remains queued');
+        logger.warn('Settled provider quota journal record remains queued');
       }
       return {
         allowed: true,

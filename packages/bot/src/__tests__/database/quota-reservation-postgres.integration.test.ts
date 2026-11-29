@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PostgresAdapter } from '../../database/postgres';
 import { AdminAdapter } from '../../database/admin-adapter';
-import { ImageQuotaJournal } from '../../middleware/image-quota-journal';
+import { ProviderQuotaJournal } from '../../middleware/provider-quota-journal';
+import { openLocalQuotaJournal } from '../../database/local-quota-journal';
 import { settleVoiceQuotaOnLeaseLoss, VoiceQuotaJournal } from '../../voice/quota-journal';
 import { Pool, type PoolClient } from 'pg';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 
 const RUN_DATABASE_TESTS = process.env.RUN_QUOTA_DB_TESTS === 'true';
 
@@ -357,6 +358,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       const unavailable = new VoiceQuotaJournal(
         {
           recoverVoiceQuotaStart: admin.recoverVoiceQuotaStart.bind(admin),
+          getVoiceQuotaReservation: admin.getVoiceQuotaReservation.bind(admin),
           commitQuotaUsage: async () => {
             throw new Error('database unavailable');
           }
@@ -429,6 +431,76 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('retires a voice measurement when its restored reservation is still reserved', async () => {
+    const pool = await openPool();
+    const directory = mkdtempSync(join(tmpdir(), 'silo-voice-quota-retire-'));
+    const guildId = `quota-voice-restore-${randomUUID()}`;
+    const key = `speak-${randomUUID()}`;
+    const store = new AdminAdapter(pool);
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      expect(
+        (
+          await reserve(pool, {
+            key,
+            guildId,
+            userId: 'voice-user',
+            resource: 'voice_minutes',
+            requested: 10,
+            minimum: 1
+          })
+        ).allowed
+      ).toBe(true);
+      const journal = new VoiceQuotaJournal(
+        store,
+        'fixture-app',
+        await store.getVoiceQuotaDatabaseId(),
+        directory
+      );
+      journal.record(key, 2);
+      await journal.flush();
+      expect(await store.getVoiceQuotaReservation(key)).toEqual({
+        status: 'reserved',
+        actualAmount: null
+      });
+      const filename = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+      const db = openLocalQuotaJournal(join(directory, filename));
+      try {
+        expect(db.query('SELECT minutes, reservation_status FROM unsettled').all()).toEqual([
+          { minutes: 2, reservation_status: 'reserved' }
+        ]);
+        expect(db.query('SELECT * FROM pending').all()).toEqual([]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('seeds token pricing for the Flare alias and snapshot', async () => {
+    const pool = await openPool();
+    const store = new AdminAdapter(pool);
+    try {
+      for (const model of ['gpt-image-2.5-flare', 'gpt-image-2.5-flare-2026-09-08']) {
+        expect(
+          await store.calculateEventCost({
+            provider: 'openai',
+            model,
+            inputTokens: 1100,
+            imageInputTokens: 1000,
+            outputTokens: 2000,
+            images: 1
+          })
+        ).toBeCloseTo(0.0685, 6);
+      }
+    } finally {
+      await pool.end();
+    }
+  });
+
   test('reapplies the voice recovery migration only for a matching function', async () => {
     const pool = await openPool();
     const client = await pool.connect();
@@ -453,76 +525,91 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
-  test('releases an abandoned image start after the database records the attempt', async () => {
-    const pool = await openPool();
-    const guildId = `quota-image-start-${randomUUID()}`;
-    const userId = `user-${randomUUID()}`;
-    const key = `draw-${randomUUID()}`;
-    const directory = mkdtempSync(join(tmpdir(), 'silo-image-quota-start-'));
-    const store = new AdminAdapter(pool);
-    const journal = () =>
-      new ImageQuotaJournal(store, 'fixture-app', () => store.getVoiceQuotaDatabaseId(), directory);
-    try {
-      await installFixture(pool, guildId, generousLimits);
-      const request = {
-        key,
-        guildId,
-        userId,
-        resource: 'images',
-        requested: 1,
-        minimum: 1
-      } as const;
-      expect((await reserve(pool, request)).allowed).toBe(true);
-      const original = journal();
-      await original.prepare();
-      original.beginStart(key);
-      await lifecycle(pool, 'mark_quota_usage_attempted', key);
-      await pool.query(
-        `UPDATE public.quota_usage_reservations
+  test.each(['images', 'text_tokens', 'video_tokens', 'vision_tokens'] as const)(
+    'releases an abandoned %s start after expiry and protects measured usage',
+    async resource => {
+      const pool = await openPool();
+      const guildId = `quota-image-start-${randomUUID()}`;
+      const userId = `user-${randomUUID()}`;
+      const key = `draw-${randomUUID()}`;
+      const directory = mkdtempSync(join(tmpdir(), 'silo-image-quota-start-'));
+      const store = new AdminAdapter(pool);
+      const journal = () =>
+        new ProviderQuotaJournal(
+          store,
+          'fixture-app',
+          () => store.getVoiceQuotaDatabaseId(),
+          directory
+        );
+      try {
+        await installFixture(pool, guildId, generousLimits);
+        const request = {
+          key,
+          guildId,
+          userId,
+          resource,
+          requested: 1,
+          minimum: 1
+        } as const;
+        expect((await reserve(pool, request)).allowed).toBe(true);
+        const original = journal();
+        await original.prepare();
+        original.beginStart(key);
+        await store.markQuotaUsageAttempted(key, resource !== 'images');
+        await pool.query(
+          `UPDATE public.quota_usage_reservations
          SET created_at = NOW() - interval '2 hours', expires_at = NOW() - interval '1 hour'
          WHERE idempotency_key = $1`,
-        [key]
-      );
-      await pool.query('SELECT * FROM public.reconcile_expired_quota_reservations()');
-      const restarted = journal();
-      await restarted.flush();
-      const read = async (reservationKey: string) =>
-        (
-          await pool.query(
-            `SELECT r.status, r.reason, r.attempted_at, ut.images_used, gdu.total_images
+          [key]
+        );
+        await pool.query(
+          'SELECT * FROM public.settle_expired_quota_reservations_scope($1, quota_local_date(), $2)',
+          [guildId, resource]
+        );
+        await pool.query('SELECT * FROM public.reconcile_expired_quota_reservations()');
+        const read = async (reservationKey: string) =>
+          (
+            await pool.query(
+              `SELECT r.status, r.reason, r.attempted_at,
+               ut.images_used + ut.text_tokens_used + ut.vision_tokens_used + ut.video_tokens_used AS user_usage,
+               gdu.total_images + gdu.total_text_tokens + gdu.total_vision_tokens + gdu.total_video_tokens AS guild_usage
              FROM public.quota_usage_reservations r
              JOIN public.usage_tracking ut USING (guild_id, user_id, usage_date)
              JOIN public.guild_daily_usage gdu USING (guild_id, usage_date)
              WHERE r.idempotency_key = $1`,
-            [reservationKey]
-          )
-        ).rows[0];
-      expect(await read(key)).toEqual({
-        status: 'released',
-        reason: 'image_start_cancelled',
-        attempted_at: null,
-        images_used: 0,
-        total_images: 0
-      });
-      expect(await store.recoverUnstartedImageQuota(key)).toBe(true);
+              [reservationKey]
+            )
+          ).rows[0];
+        expect((await read(key)).status).toBe('attempted');
+        const restarted = journal();
+        await restarted.flush();
+        expect(await read(key)).toEqual({
+          status: 'released',
+          reason: resource === 'images' ? 'image_start_cancelled' : 'provider_start_cancelled',
+          attempted_at: null,
+          user_usage: 0,
+          guild_usage: '0'
+        });
+        expect(await store.recoverUnstartedProviderQuota(key)).toBe(true);
 
-      const measuredKey = `${key}:measured`;
-      expect((await reserve(pool, { ...request, key: measuredKey })).allowed).toBe(true);
-      await lifecycle(pool, 'mark_quota_usage_attempted', measuredKey);
-      await store.recordQuotaUsageActual(measuredKey, 1);
-      expect(await store.recoverUnstartedImageQuota(measuredKey)).toBe(false);
-      expect((await read(measuredKey)).status).toBe('attempted');
-      const voiceKey = `${key}:voice`;
-      expect(
-        (await reserve(pool, { ...request, key: voiceKey, resource: 'voice_minutes' })).allowed
-      ).toBe(true);
-      expect(await store.recoverUnstartedImageQuota(voiceKey)).toBe(false);
-    } finally {
-      await cleanupFixtures(pool, [guildId]);
-      await pool.end();
-      rmSync(directory, { recursive: true, force: true });
+        const measuredKey = `${key}:measured`;
+        expect((await reserve(pool, { ...request, key: measuredKey })).allowed).toBe(true);
+        await store.markQuotaUsageAttempted(measuredKey, resource !== 'images');
+        await store.recordQuotaUsageActual(measuredKey, 1);
+        expect(await store.recoverUnstartedProviderQuota(measuredKey)).toBe(false);
+        expect((await read(measuredKey)).status).toBe('attempted');
+        const voiceKey = `${key}:voice`;
+        expect(
+          (await reserve(pool, { ...request, key: voiceKey, resource: 'voice_minutes' })).allowed
+        ).toBe(true);
+        expect(await store.recoverUnstartedProviderQuota(voiceKey)).toBe(false);
+      } finally {
+        await cleanupFixtures(pool, [guildId]);
+        await pool.end();
+        rmSync(directory, { recursive: true, force: true });
+      }
     }
-  });
+  );
 
   test('replays successful image usage exactly once after expiry', async () => {
     const pool = await openPool();
@@ -532,7 +619,12 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     const directory = mkdtempSync(join(tmpdir(), 'silo-image-quota-replay-'));
     const store = new AdminAdapter(pool);
     const journal = () =>
-      new ImageQuotaJournal(store, 'fixture-app', () => store.getVoiceQuotaDatabaseId(), directory);
+      new ProviderQuotaJournal(
+        store,
+        'fixture-app',
+        () => store.getVoiceQuotaDatabaseId(),
+        directory
+      );
     try {
       await installFixture(pool, guildId, generousLimits);
       const reservation = await reserve(pool, {

@@ -152,7 +152,7 @@ import {
 import { installProcessErrorHandlers } from './runtime/process-errors';
 import { acquireProcessLock } from './runtime/process-lock';
 import { combineAbortSignals } from './runtime/abort-signals';
-import { ImageQuotaJournal } from './middleware/image-quota-journal';
+import { ProviderQuotaJournal } from './middleware/provider-quota-journal';
 import { shutdownApplication } from './runtime/shutdown';
 import { Client as PostgresClient } from 'pg';
 import { RuntimeLeaderLease } from './runtime/leader-lease';
@@ -622,13 +622,13 @@ export async function startBot(): Promise<void> {
   // Initialize admin database
   const adminDb = new AdminAdapter(db.pool);
   const permissions = new PermissionManager(adminDb);
-  const imageQuotaJournal =
+  const providerQuotaJournal =
     commandSyncMode === 'none'
       ? undefined
-      : new ImageQuotaJournal(adminDb, config.discord.clientId, () =>
+      : new ProviderQuotaJournal(adminDb, config.discord.clientId, () =>
           adminDb.getVoiceQuotaDatabaseId()
         );
-  const quotaMiddleware = new QuotaMiddleware(adminDb, permissions, imageQuotaJournal);
+  const quotaMiddleware = new QuotaMiddleware(adminDb, permissions, providerQuotaJournal);
   const quotaReconciler = new QuotaReservationReconciler(adminDb);
   voiceQuotaJournal =
     commandSyncMode === 'none'
@@ -823,7 +823,7 @@ export async function startBot(): Promise<void> {
 
     if (commandSyncMode !== 'none') {
       quotaReconciler.start(commandShutdown.signal);
-      imageQuotaJournal?.start(commandShutdown.signal);
+      providerQuotaJournal?.start(commandShutdown.signal);
       voiceQuotaJournal?.start(commandShutdown.signal);
     }
 

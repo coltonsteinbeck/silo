@@ -332,6 +332,30 @@ describe('DrawCommand', () => {
       expect(interaction.deferReply).toHaveBeenCalled();
     });
 
+    test('records provider usage with the actual image model and token counts', async () => {
+      const imageUsage = { inputTokens: 100, imageInputTokens: 70, outputTokens: 400 };
+      const logEvent = mock(async () => {});
+      mockRegistry.getImageProvider.mockReturnValue({
+        name: 'openai',
+        generateImage: mock(async () => ({
+          url: 'https://images.example.test/generated.png',
+          model: 'gpt-image-2.5-flare-2026-09-08',
+          imageUsage
+        }))
+      });
+      command = new DrawCommand(mockRegistry, testQuota as any, { adminDb: { logEvent } as any });
+      await command.execute(createMockInteraction({ options: { prompt: 'A sunset' } }) as any);
+      expect(logEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventType: 'provider_usage',
+          provider: 'openai',
+          model: 'gpt-image-2.5-flare-2026-09-08',
+          success: true,
+          ...imageUsage
+        })
+      );
+    });
+
     test('logs blocked reference URL screening events', async () => {
       const logUrlSecurityEvent = mock(async () => {});
       const security = {

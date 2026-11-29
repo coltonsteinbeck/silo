@@ -10,7 +10,7 @@ import type { ImageModelRejectionEvidence } from '../providers/image-rejection';
 const REPLAY_INTERVAL_MS = 60_000;
 
 type ImageOutcome = 'rejected' | 'actual';
-type PendingImageOutcome =
+type PendingQuotaOutcome =
   | {
       kind: 'rejected';
       key: string;
@@ -33,7 +33,7 @@ const retryOutcome = {
   unstarted: 'UPDATE starts SET retry_at = ? WHERE key = ?'
 };
 
-export class ImageQuotaJournal {
+export class ProviderQuotaJournal {
   private path?: string;
   private replaying = false;
   private readonly starting = new Set<string>();
@@ -44,7 +44,7 @@ export class ImageQuotaJournal {
       | 'releaseRejectedImageQuotaUsage'
       | 'recordQuotaUsageActual'
       | 'commitQuotaUsage'
-      | 'recoverUnstartedImageQuota'
+      | 'recoverUnstartedProviderQuota'
     >,
     private readonly applicationId: string,
     private readonly databaseId: () => Promise<string>,
@@ -93,7 +93,7 @@ export class ImageQuotaJournal {
   }
 
   beginStart(key: string): void {
-    if (!this.path) throw new Error('Image quota journal was not prepared');
+    if (!this.path) throw new Error('Provider quota journal was not prepared');
     const db = openLocalQuotaJournal(this.path);
     try {
       db.run('INSERT INTO starts (key) VALUES (?)', [key]);
@@ -104,11 +104,11 @@ export class ImageQuotaJournal {
   }
 
   authorizeStart(key: string): void {
-    if (!this.path || !this.starting.has(key)) throw new Error('Image quota start is missing');
+    if (!this.path || !this.starting.has(key)) throw new Error('Provider quota start is missing');
     const db = openLocalQuotaJournal(this.path);
     try {
       if (db.run('DELETE FROM starts WHERE key = ? AND recovering = 0', [key]).changes !== 1) {
-        throw new Error('Image quota start is missing');
+        throw new Error('Provider quota start is missing');
       }
       this.starting.delete(key);
     } finally {
@@ -127,7 +127,7 @@ export class ImageQuotaJournal {
     user: string,
     evidence: ImageModelRejectionEvidence
   ): void {
-    if (!this.path) throw new Error('Image quota journal was not prepared');
+    if (!this.path) throw new Error('Provider quota journal was not prepared');
     const db = openLocalQuotaJournal(this.path);
     try {
       db.run(
@@ -141,7 +141,7 @@ export class ImageQuotaJournal {
   }
 
   recordActual(key: string, actualAmount: number): void {
-    if (!this.path) throw new Error('Image quota journal was not prepared');
+    if (!this.path) throw new Error('Provider quota journal was not prepared');
     const db = openLocalQuotaJournal(this.path);
     try {
       db.run(
@@ -180,7 +180,7 @@ export class ImageQuotaJournal {
       const db = this.open(path);
       try {
         const pending = db
-          .query<PendingImageOutcome, [number]>(
+          .query<PendingQuotaOutcome, [number, string]>(
             `SELECT 'rejected' AS kind, key, guild, user, status, request_id,
                     NULL AS actual_amount, retry_at, rowid AS entry_order
                FROM rejections WHERE retry_at <= ?1
@@ -190,11 +190,10 @@ export class ImageQuotaJournal {
              UNION ALL
              SELECT 'unstarted' AS kind, key, NULL, NULL, NULL, NULL, NULL, retry_at, rowid
                FROM starts WHERE retry_at <= ?1
+                 AND key NOT IN (SELECT value FROM json_each(?2))
              ORDER BY retry_at, entry_order, kind LIMIT 25`
           )
-          .all(now)
-          // Exclude in-flight starts before any awaited settlement can authorize them.
-          .filter(row => row.kind !== 'unstarted' || !this.starting.has(row.key));
+          .all(now, JSON.stringify([...this.starting]));
         for (const row of pending) {
           try {
             // Claim the start before awaiting the database so a replaced worker cannot dispatch it.
@@ -208,23 +207,25 @@ export class ImageQuotaJournal {
             db.run(deleteOutcome[row.kind], [row.key]);
           } catch {
             db.run(retryOutcome[row.kind], [Date.now() + REPLAY_INTERVAL_MS, row.key]);
-            logger.warn('Image quota outcome remains queued for settlement', { outcome: row.kind });
+            logger.warn('Provider quota outcome remains queued for settlement', {
+              outcome: row.kind
+            });
           }
         }
       } finally {
         db.close();
       }
     } catch {
-      logger.warn('Image quota journal could not replay');
+      logger.warn('Provider quota journal could not replay');
     } finally {
       this.replaying = false;
     }
   }
 
-  private async settle(row: PendingImageOutcome): Promise<void> {
+  private async settle(row: PendingQuotaOutcome): Promise<void> {
     if (row.kind === 'unstarted') {
-      if (!(await this.store.recoverUnstartedImageQuota(row.key))) {
-        throw new Error('Unconfirmed recovery of an unstarted image reservation');
+      if (!(await this.store.recoverUnstartedProviderQuota(row.key))) {
+        throw new Error('Unconfirmed recovery of an unstarted provider reservation');
       }
       return;
     }

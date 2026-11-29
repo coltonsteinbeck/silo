@@ -33,7 +33,7 @@ export class SpeakCommand implements Command {
         .setName('channel')
         .setDescription('Voice channel to join (defaults to your current channel)')
         .setRequired(false)
-        .addChannelTypes(ChannelType.GuildVoice, ChannelType.GuildStageVoice)
+        .addChannelTypes(ChannelType.GuildVoice)
     )
     .addStringOption(option =>
       option
@@ -97,10 +97,7 @@ export class SpeakCommand implements Command {
     }
 
     // Check if it's a valid voice channel type
-    if (
-      voiceChannel.type !== ChannelType.GuildVoice &&
-      voiceChannel.type !== ChannelType.GuildStageVoice
-    ) {
+    if (voiceChannel.type !== ChannelType.GuildVoice) {
       await interaction.reply({
         content: 'Please select a regular voice channel.',
         ephemeral: true
@@ -117,6 +114,9 @@ export class SpeakCommand implements Command {
           PermissionFlagsBits.Connect,
           PermissionFlagsBits.Speak
         ]);
+    const requireChannelAccess = () => {
+      if (!hasChannelAccess()) throw new Error('The requester lost access to the voice channel.');
+    };
     if (!hasChannelAccess()) {
       await interaction.reply({
         content: 'Join the voice channel with View Channel, Connect, and Speak permissions first.',
@@ -209,7 +209,7 @@ export class SpeakCommand implements Command {
       }
       reservation = admission.reservation;
       const reserved = reservation;
-      if (!hasChannelAccess()) throw new Error('The requester lost access to the voice channel.');
+      requireChannelAccess();
 
       // Join the voice channel if not already connected
       await voiceSessionManager.joinChannel(voiceChannel);
@@ -222,22 +222,17 @@ export class SpeakCommand implements Command {
         instructions,
         maxDurationMs: reserved.reservedAmount * 60_000,
         beforeConnect: async () => {
-          if (!hasChannelAccess()) {
-            throw new Error('The requester lost access to the voice channel.');
-          }
+          requireChannelAccess();
           journal.begin(reserved.idempotencyKey);
           journaledStart = true;
           await quota.markQuotaAttempted(reserved);
         },
         authorizeConnection: () => {
-          if (!hasChannelAccess()) {
-            throw new Error(
-              'The requester lost access to the voice channel before speech started.'
-            );
-          }
+          requireChannelAccess();
           journal.authorize(reserved.idempotencyKey, reserved.reservedAmount);
           providerStarted = true;
         },
+        beforeAttach: requireChannelAccess,
         onEnd: durationMs => {
           const minutes = Math.max(
             1,

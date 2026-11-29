@@ -168,6 +168,29 @@ describe('AdminAdapter cost helpers', () => {
     expect(insertCall?.[13]).toBeCloseTo(0.11); // estimated_cost_usd (0.002 + 0.008 + 0.1)
   });
 
+  test('prices direct image usage by input modality and keeps missing usage unknown', async () => {
+    const row = {
+      input_cost_per_1k: '0.005',
+      image_input_cost_per_1k: '0.008',
+      output_cost_per_1k: '0.030',
+      image_cost: null
+    };
+    pool._setQueryResults([
+      { rows: [row], rowCount: 1 },
+      { rows: [row], rowCount: 1 }
+    ]);
+    const request = { provider: 'openai', model: 'gpt-image-2.5-flare', images: 1 };
+    expect(
+      await adapter.calculateEventCost({
+        ...request,
+        inputTokens: 1100,
+        imageInputTokens: 1000,
+        outputTokens: 2000
+      })
+    ).toBeCloseTo(0.0685, 6);
+    expect(await adapter.calculateEventCost(request)).toBeNull();
+  });
+
   test('getGuildCostAggregate uses duration_ms for voice minute aggregation', async () => {
     pool._setQueryResults([
       {

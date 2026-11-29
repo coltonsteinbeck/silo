@@ -268,13 +268,20 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       if (!image) {
         throw new Error('No image in response');
       }
+      const usage = response.usage;
+      const imageUsage = usage?.input_tokens_details && {
+        inputTokens: usage.input_tokens,
+        imageInputTokens: usage.input_tokens_details.image_tokens,
+        outputTokens: usage.output_tokens
+      };
 
       // GPT image models return base64-encoded images, not URLs
       if (image.b64_json) {
         return {
           url: `data:image/png;base64,${image.b64_json}`,
           revisedPrompt: image.revised_prompt,
-          model: params.model
+          model: params.model,
+          ...(imageUsage && { imageUsage })
         };
       }
 
@@ -286,7 +293,8 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       return {
         url: image.url,
         revisedPrompt: image.revised_prompt,
-        model: params.model
+        model: params.model,
+        ...(imageUsage && { imageUsage })
       };
     } catch (error) {
       const rejectedModel = classifyOpenAIImageModelRejection(error);

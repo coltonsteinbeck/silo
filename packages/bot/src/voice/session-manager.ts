@@ -211,6 +211,7 @@ export class VoiceSessionManager {
       maxDurationMs?: number;
       beforeConnect?: () => Promise<void>;
       authorizeConnection?: () => void;
+      beforeAttach?: () => void;
       onEnd?: (durationMs: number) => void;
     }
   ): Promise<RealtimeSession> {
@@ -310,6 +311,7 @@ export class VoiceSessionManager {
       ) {
         throw new Error('Voice connection stopped before speech started.');
       }
+      options?.beforeAttach?.();
       realtimeSession.attachConnection(sessionInfo.connection);
       return realtimeSession;
     } catch (error) {

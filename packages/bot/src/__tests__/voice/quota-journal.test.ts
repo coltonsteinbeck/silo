@@ -1,17 +1,50 @@
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { VoiceQuotaJournal } from '../../voice/quota-journal';
+import { openLocalQuotaJournal } from '../../database/local-quota-journal';
 
 let directory: string;
 const database = 'silo-fixture-database';
 const recoverVoiceQuotaStart = async () => false;
+const getVoiceQuotaReservation = async () => ({ status: 'attempted' as const, actualAmount: null });
 
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'silo-voice-quota-'));
 });
 afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+test.each(['reserved', 'released', 'missing'] as const)(
+  'preserves a measurement as unsettled when the restored reservation is %s',
+  async status => {
+    const commitQuotaUsage = mock(async () => {
+      throw new Error('cannot commit');
+    });
+    const store = {
+      commitQuotaUsage,
+      recoverVoiceQuotaStart,
+      getVoiceQuotaReservation: async () =>
+        status === 'missing' ? null : { status, actualAmount: null }
+    };
+    const original = new VoiceQuotaJournal(store, 'app', database, directory);
+    original.record('restored-voice', 2);
+    const restarted = new VoiceQuotaJournal(store, 'app', database, directory);
+    await restarted.flush();
+    await restarted.flush(Date.now() + 61_000);
+    expect(commitQuotaUsage).toHaveBeenCalledTimes(1);
+    const journalPath = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+    const db = openLocalQuotaJournal(join(directory, journalPath));
+    try {
+      expect(db.query('SELECT * FROM unsettled').all()).toEqual([
+        { reservation_key: 'restored-voice', minutes: 2, reservation_status: status }
+      ]);
+      expect(db.query('SELECT * FROM pending').all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  }
+);
 
 test('retries ambiguous acknowledgements for the same amount, then removes the journaled entry', async () => {
   const commit = mock(async (key: string, amount: number, _timeout?: number) => ({
@@ -25,6 +58,7 @@ test('retries ambiguous acknowledgements for the same amount, then removes the j
   const original = new VoiceQuotaJournal(
     {
       recoverVoiceQuotaStart,
+      getVoiceQuotaReservation,
       commitQuotaUsage: async (key, amount, timeout) => {
         await commit(key, amount, timeout);
         throw new Error('acknowledgement lost');
@@ -40,7 +74,7 @@ test('retries ambiguous acknowledgements for the same amount, then removes the j
   await original.flush();
 
   const otherTarget = new VoiceQuotaJournal(
-    { commitQuotaUsage: commit, recoverVoiceQuotaStart },
+    { commitQuotaUsage: commit, recoverVoiceQuotaStart, getVoiceQuotaReservation },
     'app',
     'other-database',
     directory
@@ -49,7 +83,7 @@ test('retries ambiguous acknowledgements for the same amount, then removes the j
   expect(commit).toHaveBeenCalledTimes(1);
 
   const restarted = new VoiceQuotaJournal(
-    { commitQuotaUsage: commit, recoverVoiceQuotaStart },
+    { commitQuotaUsage: commit, recoverVoiceQuotaStart, getVoiceQuotaReservation },
     'app',
     database,
     directory
@@ -69,7 +103,11 @@ test('failed abandoned starts back off so later reservations are recovered', asy
     if (key === blocked[0]) throw new Error('temporary database failure');
     return key === 'recoverable';
   });
-  const store = { commitQuotaUsage: mock(), recoverVoiceQuotaStart: recover };
+  const store = {
+    commitQuotaUsage: mock(),
+    recoverVoiceQuotaStart: recover,
+    getVoiceQuotaReservation
+  };
   const original = new VoiceQuotaJournal(store, 'app', database, directory);
   for (const key of [...blocked, 'recoverable']) original.begin(key);
 
@@ -92,6 +130,7 @@ test('rejects a journal directory that is open to other accounts', () => {
   const journal = new VoiceQuotaJournal(
     {
       recoverVoiceQuotaStart,
+      getVoiceQuotaReservation,
       commitQuotaUsage: async () => {
         throw new Error('unexpected settlement');
       }
@@ -113,6 +152,7 @@ test('a failed identity read blocks voice until a later refresh succeeds', async
   const journal = new VoiceQuotaJournal(
     {
       recoverVoiceQuotaStart,
+      getVoiceQuotaReservation,
       commitQuotaUsage: async () => {
         throw new Error('unexpected settlement');
       }
@@ -143,7 +183,7 @@ test('retains the measurement when the journal and database are temporarily unav
     };
   });
   const journal = new VoiceQuotaJournal(
-    { commitQuotaUsage: commit, recoverVoiceQuotaStart },
+    { commitQuotaUsage: commit, recoverVoiceQuotaStart, getVoiceQuotaReservation },
     'app',
     database,
     directory
@@ -161,7 +201,7 @@ test('retains the measurement when the journal and database are temporarily unav
   expect(commit).toHaveBeenCalledTimes(2);
   databaseAvailable = true;
   const restarted = new VoiceQuotaJournal(
-    { commitQuotaUsage: commit, recoverVoiceQuotaStart },
+    { commitQuotaUsage: commit, recoverVoiceQuotaStart, getVoiceQuotaReservation },
     'app',
     database,
     directory
@@ -172,7 +212,7 @@ test('retains the measurement when the journal and database are temporarily unav
 
 test('lease loss hands off only the measurement from this runtime’s admitted session', () => {
   const journal = new VoiceQuotaJournal(
-    { commitQuotaUsage: mock(), recoverVoiceQuotaStart },
+    { commitQuotaUsage: mock(), recoverVoiceQuotaStart, getVoiceQuotaReservation },
     'app',
     database,
     directory
@@ -189,7 +229,7 @@ test('lease loss hands off only the measurement from this runtime’s admitted s
 
 test('lease loss includes measured sessions beyond the normal replay batch', () => {
   const journal = new VoiceQuotaJournal(
-    { commitQuotaUsage: mock(), recoverVoiceQuotaStart },
+    { commitQuotaUsage: mock(), recoverVoiceQuotaStart, getVoiceQuotaReservation },
     'app',
     database,
     directory
@@ -216,7 +256,7 @@ test('an unwritable journal cannot override its first measurement with an unveri
     idempotent: false
   }));
   const journal = new VoiceQuotaJournal(
-    { commitQuotaUsage, recoverVoiceQuotaStart },
+    { commitQuotaUsage, recoverVoiceQuotaStart, getVoiceQuotaReservation },
     'app',
     database,
     directory

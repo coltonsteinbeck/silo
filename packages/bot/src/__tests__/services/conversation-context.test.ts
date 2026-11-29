@@ -72,6 +72,8 @@ describe('conversation-context', () => {
       isCurrentStatusQuestion('Could you please write a headline using "Available now"?')
     ).toBe(false);
     expect(isCurrentStatusQuestion('Is Product X available now?')).toBe(true);
+    expect(isCurrentStatusQuestion('Did Product X launch before Product Y launched?')).toBe(false);
+    expect(isCurrentStatusQuestion('Is Product X available now after its launch?')).toBe(true);
     expect(currentStatusNeedsSource(true)).toContain('/search');
     expect(currentStatusNeedsSource(false)).not.toContain('/search');
     expect(currentStatusNeedsSource(true)).toContain('can’t verify');

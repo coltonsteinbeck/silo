@@ -53,6 +53,11 @@ export interface ImageGenerationResponse {
   revisedPrompt?: string;
   model?: string;
   moderationPassed?: boolean;
+  imageUsage?: {
+    inputTokens: number;
+    imageInputTokens: number;
+    outputTokens: number;
+  };
 }
 
 export interface VideoGenerationOptions {

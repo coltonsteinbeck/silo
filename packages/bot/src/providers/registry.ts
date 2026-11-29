@@ -141,6 +141,7 @@ export class ProviderRegistry {
                       ...quota,
                       operationKey: `${quota.operationKey}:${generationSequence}:${index}`,
                       requestedAmount: reservedAmount,
+                      signal: params.signal,
                       beforeAttempt: () => params.signal?.throwIfAborted(),
                       execute: () =>
                         target.generateText(messages, { ...params, maxTokens: reservedAmount }),

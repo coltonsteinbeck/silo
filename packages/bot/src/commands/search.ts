@@ -186,6 +186,7 @@ export class SearchCommand {
             member: interaction.member,
             usageType: 'text_tokens',
             requestedAmount: 1200 * providers.length,
+            signal,
             beforeAttempt: async () => {
               signal.throwIfAborted();
               const moderation = await moderateCommandPrompt({

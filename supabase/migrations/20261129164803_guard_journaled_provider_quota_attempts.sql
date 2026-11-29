@@ -1,0 +1,251 @@
+-- A journaled provider attempt requires evidence of usage before expiry can
+-- charge it. Legacy callers retain their existing settlement rules.
+-- To revert, stop provider admission and drain the journal. Resolve any
+-- journaled attempts before restoring the two expiry routines from
+-- 20261126202219_preserve_measured_voice_quota.sql. In the same transaction,
+-- drop the two new functions, drop journaled_provider_start, and delete
+-- 20261129164803_guard_journaled_provider_quota_attempts.sql from schema_migrations.
+
+ALTER TABLE public.quota_usage_reservations
+  ADD COLUMN IF NOT EXISTS journaled_provider_start BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE OR REPLACE FUNCTION public.mark_journaled_provider_quota_attempted(p_key TEXT)
+RETURNS TABLE(
+  idempotency_key TEXT, status TEXT, reserved_amount INTEGER, actual_amount INTEGER,
+  usage_date DATE, idempotent BOOLEAN
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $mark_journaled_provider_quota_attempted$
+BEGIN
+  RETURN QUERY SELECT * FROM public.mark_quota_usage_attempted(p_key);
+  UPDATE public.quota_usage_reservations r
+  SET journaled_provider_start = TRUE
+  WHERE r.idempotency_key = p_key AND r.status = 'attempted'
+    AND r.resource IN ('text_tokens', 'vision_tokens', 'video_tokens');
+END;
+$mark_journaled_provider_quota_attempted$;
+
+CREATE OR REPLACE FUNCTION public.recover_unstarted_provider_quota(p_key TEXT)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $recover_unstarted_provider_quota$
+DECLARE
+  v_identity RECORD;
+  v_reservation public.quota_usage_reservations%ROWTYPE;
+BEGIN
+  SELECT r.guild_id, r.usage_date, r.resource INTO v_identity
+  FROM public.quota_usage_reservations r WHERE r.idempotency_key = p_key;
+  IF NOT FOUND THEN RETURN TRUE; END IF;
+  IF v_identity.resource = 'images' THEN
+    RETURN public.recover_unstarted_image_quota(p_key);
+  END IF;
+  IF v_identity.resource NOT IN ('text_tokens', 'vision_tokens', 'video_tokens')
+  THEN RETURN FALSE; END IF;
+
+  PERFORM 1 FROM public.guild_daily_usage gdu
+  WHERE gdu.guild_id = v_identity.guild_id AND gdu.usage_date = v_identity.usage_date
+  FOR UPDATE;
+
+  SELECT r.* INTO v_reservation FROM public.quota_usage_reservations r
+  WHERE r.idempotency_key = p_key FOR UPDATE;
+  IF NOT FOUND OR v_reservation.status = 'released' THEN RETURN TRUE; END IF;
+  IF v_reservation.status = 'committed' OR v_reservation.reported_actual_amount IS NOT NULL
+     OR (v_reservation.status = 'attempted' AND NOT v_reservation.journaled_provider_start)
+  THEN RETURN FALSE; END IF;
+
+  UPDATE public.quota_usage_reservations r
+  SET status = 'released', reason = 'provider_start_cancelled', attempted_at = NULL,
+      finalized_at = NOW(), updated_at = NOW()
+  WHERE r.idempotency_key = p_key;
+  RETURN TRUE;
+END;
+$recover_unstarted_provider_quota$;
+
+REVOKE EXECUTE ON FUNCTION public.mark_journaled_provider_quota_attempted(TEXT),
+  public.recover_unstarted_provider_quota(TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.mark_journaled_provider_quota_attempted(TEXT),
+  public.recover_unstarted_provider_quota(TEXT) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.settle_expired_quota_reservations_scope(
+  p_guild_id TEXT,
+  p_usage_date DATE,
+  p_resource TEXT,
+  p_limit INTEGER DEFAULT 1000
+) RETURNS TABLE(
+  processed INTEGER,
+  committed INTEGER,
+  released INTEGER,
+  failed INTEGER
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $settle_expired_quota_reservations_scope$
+DECLARE
+  v_candidate RECORD;
+  v_lifecycle RECORD;
+  v_processed INTEGER := 0;
+  v_committed INTEGER := 0;
+  v_released INTEGER := 0;
+  v_failed INTEGER := 0;
+BEGIN
+  IF p_guild_id IS NULL
+     OR p_guild_id IS DISTINCT FROM btrim(p_guild_id)
+     OR char_length(btrim(p_guild_id)) NOT BETWEEN 1 AND 128 THEN
+    RAISE EXCEPTION 'guild id must be trimmed and contain between 1 and 128 characters'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF p_usage_date IS NULL THEN
+    RAISE EXCEPTION 'usage date is required'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF p_resource IS NULL OR p_resource NOT IN (
+    'text_tokens', 'images', 'voice_minutes', 'vision_tokens', 'video_tokens'
+  ) THEN
+    RAISE EXCEPTION 'unsupported quota resource'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
+    RAISE EXCEPTION 'reconciliation limit must be between 1 and 1000'
+      USING ERRCODE = '22023';
+  END IF;
+
+  INSERT INTO public.guild_daily_usage (guild_id, usage_date)
+  VALUES (p_guild_id, p_usage_date)
+  ON CONFLICT ON CONSTRAINT guild_daily_usage_pkey DO NOTHING;
+
+  -- The guild aggregate is the canonical capacity mutex. Nested lifecycle
+  -- calls take this same lock before any user row, so lock order is uniform.
+  PERFORM 1
+  FROM public.guild_daily_usage gdu
+  WHERE gdu.guild_id = p_guild_id
+    AND gdu.usage_date = p_usage_date
+  FOR UPDATE;
+
+  FOR v_candidate IN
+    SELECT r.idempotency_key, r.status, r.reserved_amount, r.reported_actual_amount
+    FROM public.quota_usage_reservations r
+    WHERE r.guild_id = p_guild_id
+      AND r.usage_date = p_usage_date
+      AND r.resource = p_resource
+      AND r.status IN ('reserved', 'attempted')
+      AND r.expires_at <= NOW()
+      AND (r.status = 'reserved' OR r.resource <> 'images'
+           OR (r.settlement_version = 1 AND r.reported_actual_amount IS NOT NULL))
+      AND (r.status = 'reserved' OR (r.resource <> 'voice_minutes' AND NOT r.journaled_provider_start)
+           OR r.reported_actual_amount IS NOT NULL)
+    ORDER BY r.user_id, r.idempotency_key
+    LIMIT p_limit
+  LOOP
+    v_processed := v_processed + 1;
+    BEGIN
+      IF v_candidate.status = 'reserved' THEN
+        SELECT *
+        INTO v_lifecycle
+        FROM public.release_quota_usage(
+          v_candidate.idempotency_key,
+          'expired_before_attempt'
+        );
+        IF v_lifecycle.status = 'released' AND NOT v_lifecycle.idempotent THEN
+          v_released := v_released + 1;
+        END IF;
+      ELSE
+        SELECT *
+        INTO v_lifecycle
+        FROM public.commit_quota_usage(
+          v_candidate.idempotency_key,
+          COALESCE(v_candidate.reported_actual_amount, v_candidate.reserved_amount)
+        );
+        IF v_lifecycle.status = 'committed' AND NOT v_lifecycle.idempotent THEN
+          v_committed := v_committed + 1;
+        END IF;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_failed := v_failed + 1;
+    END;
+  END LOOP;
+
+  RETURN QUERY SELECT v_processed, v_committed, v_released, v_failed;
+END;
+$settle_expired_quota_reservations_scope$;
+
+CREATE OR REPLACE FUNCTION public.reconcile_expired_quota_reservations(
+  p_limit INTEGER DEFAULT 100
+) RETURNS TABLE(
+  processed INTEGER,
+  committed INTEGER,
+  released INTEGER,
+  failed INTEGER
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $reconcile_expired_quota_reservations$
+DECLARE
+  v_candidate RECORD;
+  v_lifecycle RECORD;
+  v_processed INTEGER := 0;
+  v_committed INTEGER := 0;
+  v_released INTEGER := 0;
+  v_failed INTEGER := 0;
+BEGIN
+  IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
+    RAISE EXCEPTION 'reconciliation limit must be between 1 and 1000'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF NOT pg_catalog.pg_try_advisory_xact_lock(700096021) THEN
+    RETURN QUERY SELECT 0, 0, 0, 0;
+    RETURN;
+  END IF;
+
+  FOR v_candidate IN
+    SELECT r.idempotency_key, r.status, r.reserved_amount, r.reported_actual_amount
+    FROM public.quota_usage_reservations r
+    WHERE r.status IN ('reserved', 'attempted')
+      AND r.expires_at <= NOW()
+      AND (r.status = 'reserved' OR r.resource <> 'images'
+           OR (r.settlement_version = 1 AND r.reported_actual_amount IS NOT NULL))
+      AND (r.status = 'reserved' OR (r.resource <> 'voice_minutes' AND NOT r.journaled_provider_start)
+           OR r.reported_actual_amount IS NOT NULL)
+    ORDER BY r.expires_at, r.idempotency_key
+    LIMIT p_limit
+  LOOP
+    v_processed := v_processed + 1;
+    BEGIN
+      IF v_candidate.status = 'reserved' THEN
+        SELECT *
+        INTO v_lifecycle
+        FROM public.release_quota_usage(
+          v_candidate.idempotency_key,
+          'expired_before_attempt'
+        );
+        IF v_lifecycle.status = 'released' AND NOT v_lifecycle.idempotent THEN
+          v_released := v_released + 1;
+        END IF;
+      ELSE
+        SELECT *
+        INTO v_lifecycle
+        FROM public.commit_quota_usage(
+          v_candidate.idempotency_key,
+          COALESCE(v_candidate.reported_actual_amount, v_candidate.reserved_amount)
+        );
+        IF v_lifecycle.status = 'committed' AND NOT v_lifecycle.idempotent THEN
+          v_committed := v_committed + 1;
+        END IF;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_failed := v_failed + 1;
+    END;
+  END LOOP;
+
+  RETURN QUERY SELECT v_processed, v_committed, v_released, v_failed;
+END;
+$reconcile_expired_quota_reservations$;

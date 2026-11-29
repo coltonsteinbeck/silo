@@ -222,7 +222,9 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
   }
   if (TEXT_TASK_REQUEST.test(normalized)) return false;
   if (
-    /\b(?:in|during|back in|from)\s+(?:19|20)\d{2}\b/i.test(normalized) &&
+    /\b(?:(?:in|during|back in|from)\s+(?:19|20)\d{2}|before|after|prior to|earlier than|later than)\b/i.test(
+      normalized
+    ) &&
     !/\b(?:yet|now|current(?:ly)?|today)\b/i.test(normalized)
   ) {
     return false;

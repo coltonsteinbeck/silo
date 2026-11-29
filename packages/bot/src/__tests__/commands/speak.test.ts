@@ -64,10 +64,22 @@ describe('SpeakCommand', () => {
       const json = command.data.toJSON();
       expect(json.name).toBe('speak');
       expect(json.description).toBeDefined();
+      expect(json.options?.find(option => option.name === 'channel')).toMatchObject({
+        channel_types: [ChannelType.GuildVoice]
+      });
     });
   });
 
   describe('execute', () => {
+    test('rejects Stage channels before quota admission', async () => {
+      const interaction = createVoiceInteraction();
+      Object.assign(interaction.member.voice.channel, { type: ChannelType.GuildStageVoice });
+      await command.execute(interaction as never);
+      expect(interaction._getReplies()).toEqual([
+        { content: 'Please select a regular voice channel.', ephemeral: true }
+      ]);
+    });
+
     test('rejects an unavailable journal before reserving quota or joining', async () => {
       const reserveQuota = mock(async () => {});
       const quota = { reserveQuota } as unknown as QuotaMiddleware;
@@ -95,6 +107,7 @@ describe('SpeakCommand', () => {
       'permission revoked',
       'left channel',
       'left during reservation',
+      'left during connection',
       'speech in another channel',
       'attempt failed'
     ])('/speak rechecks access after quota admission: %s', async access => {
@@ -123,6 +136,8 @@ describe('SpeakCommand', () => {
       } as unknown as QuotaMiddleware;
       const record = mock((_key: string, _minutes: number) => {});
       const cancel = mock();
+      const attachConnection = mock();
+      const sendGreeting = mock();
       const journal = {
         assertReady: () => {
           activity.push('journal');
@@ -147,10 +162,13 @@ describe('SpeakCommand', () => {
           ({
             connect: async () => {
               activity.push('connect');
+              if (access === 'left during connection') {
+                interaction.member.voice.channelId = 'another-channel';
+              }
             },
             disconnect: async () => 0,
-            attachConnection: mock(),
-            sendGreeting: mock()
+            attachConnection,
+            sendGreeting
           }) as never
       });
       const spies = [
@@ -198,6 +216,23 @@ describe('SpeakCommand', () => {
           expect(activity).toEqual(['journal', 'reserve']);
           expect(releaseUnattemptedQuota).toHaveBeenCalledTimes(1);
           expect(record).not.toHaveBeenCalled();
+          return;
+        }
+        if (access === 'left during connection') {
+          expect(activity).toEqual([
+            'journal',
+            'reserve',
+            'join',
+            'begin',
+            'attempt',
+            'authorize',
+            'connect'
+          ]);
+          expect(attachConnection).not.toHaveBeenCalled();
+          expect(sendGreeting).not.toHaveBeenCalled();
+          expect(record.mock.calls).toEqual([['voice-key', 1]]);
+          expect(cancel).not.toHaveBeenCalled();
+          expect(manager.hasSession(interaction.guildId)).toBe(false);
           return;
         }
         if (access !== 'allowed') {

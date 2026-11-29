@@ -8,7 +8,7 @@ import {
 } from '@discordjs/voice';
 import { joinSiloVoiceChannel } from '../../voice/join-voice-channel';
 
-test.each(['server-first', 'state-first'])(
+test.each(['server-first', 'state-first', 'replacement-server-first'])(
   'voice starts the handshake with %s gateway packets',
   order => {
     const guildId = '1';
@@ -32,10 +32,10 @@ test.each(['server-first', 'state-first'])(
     try {
       if (!adapter) throw new Error('Voice adapter was not initialized');
       const voiceAdapter = adapter;
-      const serverUpdate = () =>
+      const serverUpdate = (endpoint: string | null = 'voice.example.invalid') =>
         voiceAdapter.onVoiceServerUpdate({
           guild_id: guildId,
-          endpoint: 'voice.example.invalid',
+          endpoint,
           token: 'fixture-token'
         });
       const stateUpdate = () =>
@@ -54,12 +54,19 @@ test.each(['server-first', 'state-first'])(
         });
 
       const [first, second] =
-        order === 'server-first' ? [serverUpdate, stateUpdate] : [stateUpdate, serverUpdate];
+        order === 'state-first' ? [stateUpdate, serverUpdate] : [serverUpdate, stateUpdate];
+      if (order === 'replacement-server-first') serverUpdate(null);
       first();
-      expect(connection.state.status).toBe(VoiceConnectionStatus.Signalling);
+      expect(connection.state.status).toBe(
+        order === 'replacement-server-first'
+          ? VoiceConnectionStatus.Disconnected
+          : VoiceConnectionStatus.Signalling
+      );
       expect(openSocket).not.toHaveBeenCalled();
       second();
       expect(connection.state.status).toBe(VoiceConnectionStatus.Connecting);
+      expect(openSocket).toHaveBeenCalledTimes(1);
+      stateUpdate();
       expect(openSocket).toHaveBeenCalledTimes(1);
     } finally {
       openSocket.mockRestore();

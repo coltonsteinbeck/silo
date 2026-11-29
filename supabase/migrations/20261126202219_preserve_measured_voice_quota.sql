@@ -3,7 +3,9 @@
 -- To revert the routines, first pause new voice starts and drain the journal.
 -- Confirm no attempted voice reservations still need a terminal measurement.
 -- Restore only the two CREATE OR REPLACE FUNCTION statements from
--- 20261125234019_settle_rejected_image_reservations.sql in one transaction.
+-- 20261125234019_settle_rejected_image_reservations.sql and delete the ledger
+-- entry in the same transaction before committing:
+-- DELETE FROM public.schema_migrations WHERE filename = '20261126202219_preserve_measured_voice_quota.sql';
 -- Keep the identity row so a later deployment can reopen the same journal.
 
 CREATE TABLE IF NOT EXISTS public.voice_quota_database_identity (

@@ -23,7 +23,10 @@ export class VoiceQuotaJournal {
   private draining = false;
 
   constructor(
-    private readonly store: Pick<AdminAdapter, 'commitQuotaUsage' | 'recoverVoiceQuotaStart'>,
+    private readonly store: Pick<
+      AdminAdapter,
+      'commitQuotaUsage' | 'recoverVoiceQuotaStart' | 'getVoiceQuotaReservation'
+    >,
     private readonly applicationId: string,
     private readonly databaseId: string | (() => Promise<string>),
     private readonly directory = process.env.SILO_VOICE_QUOTA_DIRECTORY ??
@@ -56,7 +59,12 @@ export class VoiceQuotaJournal {
           reservation_key TEXT PRIMARY KEY NOT NULL,
           fallback_minutes INTEGER NOT NULL DEFAULT 0,
           recover_at INTEGER NOT NULL DEFAULT 0
-        )
+        );
+        CREATE TABLE IF NOT EXISTS unsettled (
+          reservation_key TEXT PRIMARY KEY NOT NULL,
+          minutes INTEGER NOT NULL CHECK (minutes > 0),
+          reservation_status TEXT NOT NULL
+        );
       `);
       return db;
     } catch (error) {
@@ -75,8 +83,9 @@ export class VoiceQuotaJournal {
     try {
       const result = db.run(
         `INSERT INTO voice_starts (reservation_key)
-         SELECT ? WHERE NOT EXISTS (SELECT 1 FROM pending WHERE reservation_key = ?)`,
-        [key, key]
+         SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM pending WHERE reservation_key = ?1)
+           AND NOT EXISTS (SELECT 1 FROM unsettled WHERE reservation_key = ?1)`,
+        [key]
       );
       if (result.changes !== 1) throw new Error('Voice quota already has a terminal measurement');
       this.active.add(key);
@@ -133,7 +142,8 @@ export class VoiceQuotaJournal {
         const stored = db
           .query<{ minutes: number }, [string, number]>(
             `
-        INSERT INTO pending (reservation_key, minutes) VALUES (?, ?)
+        INSERT INTO pending (reservation_key, minutes)
+        SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM unsettled WHERE reservation_key = ?1)
         ON CONFLICT (reservation_key) DO UPDATE SET minutes = pending.minutes
         RETURNING minutes
       `
@@ -196,8 +206,9 @@ export class VoiceQuotaJournal {
         }
       }
       if (!existsSync(this.path)) return;
-      db = this.open();
-      const pending = db
+      const journal = this.open();
+      db = journal;
+      const pending = journal
         .query<{ reservation_key: string; minutes: number }, [number, number]>(
           `
         SELECT reservation_key, minutes FROM pending WHERE retry_at <= ?
@@ -207,8 +218,34 @@ export class VoiceQuotaJournal {
         .all(now, REPLAY_BATCH_SIZE);
       for (const { reservation_key: key, minutes } of pending) {
         try {
-          await this.commit(key, minutes);
-          db.run('DELETE FROM pending WHERE reservation_key = ? AND minutes = ?', [key, minutes]);
+          let unsettledStatus: string | undefined;
+          try {
+            await this.commit(key, minutes);
+          } catch (error) {
+            const reservation = await this.store.getVoiceQuotaReservation(key);
+            if (reservation?.status === 'attempted') throw error;
+            if (reservation?.status !== 'committed' || reservation.actualAmount !== minutes) {
+              unsettledStatus = reservation?.status ?? 'missing';
+            }
+          }
+          journal.transaction(() => {
+            if (unsettledStatus) {
+              journal.run(
+                `INSERT INTO unsettled (reservation_key, minutes, reservation_status)
+                 VALUES (?, ?, ?) ON CONFLICT (reservation_key) DO NOTHING`,
+                [key, minutes, unsettledStatus]
+              );
+            }
+            journal.run('DELETE FROM pending WHERE reservation_key = ? AND minutes = ?', [
+              key,
+              minutes
+            ]);
+          })();
+          if (unsettledStatus) {
+            logger.warn('Measured voice quota recorded as unsettled', {
+              reservationStatus: unsettledStatus
+            });
+          }
         } catch (error) {
           db.run('UPDATE pending SET retry_at = ? WHERE reservation_key = ?', [
             Date.now() + RETRY_INTERVAL_MS,

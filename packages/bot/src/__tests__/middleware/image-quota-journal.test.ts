@@ -5,31 +5,31 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdminAdapter } from '../../database/admin-adapter';
 import { openLocalQuotaJournal } from '../../database/local-quota-journal';
-import { ImageQuotaJournal } from '../../middleware/image-quota-journal';
+import { ProviderQuotaJournal } from '../../middleware/provider-quota-journal';
 
 test('a restarted worker claims recovery before the previous worker can authorize dispatch', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'silo-image-start-claim-'));
   const identity = async () => 'fixture-database';
   const recovering = Promise.withResolvers<void>();
   const settled = Promise.withResolvers<boolean>();
-  const recover = mock<AdminAdapter['recoverUnstartedImageQuota']>(() => {
+  const recover = mock<AdminAdapter['recoverUnstartedProviderQuota']>(() => {
     recovering.resolve();
     return settled.promise;
   });
   const store = {
-    recoverUnstartedImageQuota: recover,
+    recoverUnstartedProviderQuota: recover,
     releaseRejectedImageQuotaUsage: mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(),
     recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
     commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
   };
-  const original = new ImageQuotaJournal(store, 'app', identity, directory);
-  const restarted = new ImageQuotaJournal(store, 'app', identity, directory);
+  const original = new ProviderQuotaJournal(store, 'app', identity, directory);
+  const restarted = new ProviderQuotaJournal(store, 'app', identity, directory);
   try {
     await original.prepare();
     original.beginStart('start');
     const replay = restarted.flush();
     await recovering.promise;
-    expect(() => original.authorizeStart('start')).toThrow('Image quota start is missing');
+    expect(() => original.authorizeStart('start')).toThrow('Provider quota start is missing');
     settled.resolve(true);
     await replay;
     await restarted.flush();
@@ -57,7 +57,7 @@ test('replays a prior-format rejection after a database outage and restart', asy
     idempotent: false
   }));
   const store = {
-    recoverUnstartedImageQuota: mock<AdminAdapter['recoverUnstartedImageQuota']>(),
+    recoverUnstartedProviderQuota: mock<AdminAdapter['recoverUnstartedProviderQuota']>(),
     releaseRejectedImageQuotaUsage: release,
     recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
     commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
@@ -79,7 +79,7 @@ test('replays a prior-format rejection after a database outage and restart', asy
     } finally {
       legacy.close();
     }
-    const original = new ImageQuotaJournal(
+    const original = new ProviderQuotaJournal(
       {
         ...store,
         releaseRejectedImageQuotaUsage: async () => {
@@ -94,7 +94,7 @@ test('replays a prior-format rejection after a database outage and restart', asy
     original.recordRejected('settled', 'guild', 'member', evidence);
     original.acknowledge('settled', 'rejected');
     await original.flush();
-    const restarted = new ImageQuotaJournal(store, 'app', identity, directory);
+    const restarted = new ProviderQuotaJournal(store, 'app', identity, directory);
     await restarted.flush(Date.now() + 61_000);
     await restarted.flush(Date.now() + 61_000);
     expect(release.mock.calls).toEqual([

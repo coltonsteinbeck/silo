@@ -647,14 +647,21 @@ export class AdminAdapter {
   // Analytics
   async logEvent(event: Omit<AnalyticsEvent, 'id' | 'createdAt'>): Promise<void> {
     try {
-      const cost = await this.calculateEventCost({
-        provider: event.provider,
-        model: event.model,
-        inputTokens: event.inputTokens,
-        outputTokens: event.outputTokens ?? 0,
-        images: event.command === 'draw' ? 1 : 0,
-        voiceMinutes: event.durationMs ? event.durationMs / 60000 : 0
-      });
+      const cost = event.provider
+        ? await this.calculateEventCost({
+            provider: event.provider,
+            model: event.model,
+            inputTokens: event.inputTokens,
+            imageInputTokens: event.imageInputTokens,
+            outputTokens: event.outputTokens,
+            images: event.command === 'draw' && event.success ? 1 : 0,
+            voiceMinutes: event.durationMs ? event.durationMs / 60000 : 0
+          })
+        : null;
+      const metadata =
+        event.imageInputTokens === undefined
+          ? event.metadata
+          : { ...event.metadata, imageInputTokens: event.imageInputTokens };
 
       await this.pool.query(
         `INSERT INTO analytics_events (guild_id, user_id, event_type, command, provider, model, input_tokens, output_tokens, tokens_used, response_time_ms, duration_ms, success, metadata, estimated_cost_usd)
@@ -672,7 +679,7 @@ export class AdminAdapter {
           event.responseTimeMs ?? null,
           event.durationMs ?? null,
           event.success,
-          event.metadata ? JSON.stringify(event.metadata) : null,
+          metadata ? JSON.stringify(metadata) : null,
           cost
         ]
       );
@@ -696,6 +703,7 @@ export class AdminAdapter {
       provider: row.provider,
       model: row.model,
       inputTokens: row.input_tokens,
+      imageInputTokens: row.metadata?.imageInputTokens,
       outputTokens: row.output_tokens,
       tokensUsed: row.tokens_used,
       durationMs: row.duration_ms,
@@ -737,7 +745,7 @@ export class AdminAdapter {
                 COALESCE(SUM(COALESCE(estimated_cost_usd, 0)), 0) AS provider_cost,
                 SUM(COALESCE(input_tokens, 0)) AS input_tokens,
                 SUM(COALESCE(output_tokens, 0)) AS output_tokens,
-                SUM(CASE WHEN command = 'draw' AND success THEN 1 ELSE 0 END) AS images,
+                SUM(CASE WHEN command = 'draw' AND success AND provider IS NOT NULL THEN 1 ELSE 0 END) AS images,
                 COALESCE(SUM(CASE WHEN command NOT IN ('draw', 'speak') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS text_cost,
                 COALESCE(SUM(CASE WHEN command = 'draw' THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS image_cost,
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS voice_cost,
@@ -809,10 +817,11 @@ export class AdminAdapter {
     provider?: string;
     model?: string;
     inputTokens?: number | null;
+    imageInputTokens?: number;
     outputTokens?: number | null;
     images?: number;
     voiceMinutes?: number;
-  }): Promise<number> {
+  }): Promise<number | null> {
     const provider = params.provider || 'unknown';
     const model = params.model || 'unknown';
     const input = params.inputTokens ?? 0;
@@ -822,7 +831,7 @@ export class AdminAdapter {
 
     // Fetch latest pricing for provider/model; fall back to zero if absent
     const priceResult = await this.pool.query(
-      `SELECT input_cost_per_1k, output_cost_per_1k, image_cost, voice_cost_per_minute
+      `SELECT input_cost_per_1k, image_input_cost_per_1k, output_cost_per_1k, image_cost, voice_cost_per_minute
          FROM provider_pricing
         WHERE provider = $1 AND model = $2
         ORDER BY effective_from DESC
@@ -838,8 +847,24 @@ export class AdminAdapter {
     }
 
     const price = priceResult.rows[0];
+    if (
+      images > 0 &&
+      price.image_input_cost_per_1k != null &&
+      (params.inputTokens == null ||
+        params.imageInputTokens == null ||
+        params.outputTokens == null ||
+        ![input, params.imageInputTokens, output].every(
+          tokens => Number.isSafeInteger(tokens) && tokens >= 0
+        ) ||
+        params.imageInputTokens > input ||
+        output === 0)
+    ) {
+      return null;
+    }
+    const imageInput = price.image_input_cost_per_1k != null ? (params.imageInputTokens ?? 0) : 0;
     const costTokens =
-      (input / 1000) * (price.input_cost_per_1k || 0) +
+      ((input - imageInput) / 1000) * (price.input_cost_per_1k || 0) +
+      (imageInput / 1000) * (price.image_input_cost_per_1k || 0) +
       (output / 1000) * (price.output_cost_per_1k || 0);
     const costImages = images * (price.image_cost || 0);
     const costVoice = voice * (price.voice_cost_per_minute || 0);
@@ -1359,9 +1384,14 @@ export class AdminAdapter {
     return mapQuotaReservationRow(result.rows[0]);
   }
 
-  async markQuotaUsageAttempted(idempotencyKey: string): Promise<QuotaReservationLifecycleRow> {
+  async markQuotaUsageAttempted(
+    idempotencyKey: string,
+    journaled = false
+  ): Promise<QuotaReservationLifecycleRow> {
     const query = {
-      text: 'SELECT * FROM mark_quota_usage_attempted($1)',
+      text: journaled
+        ? 'SELECT * FROM public.mark_journaled_provider_quota_attempted($1)'
+        : 'SELECT * FROM mark_quota_usage_attempted($1)',
       values: [idempotencyKey],
       query_timeout: QUOTA_QUERY_TIMEOUT_MS
     };
@@ -1409,9 +1439,27 @@ export class AdminAdapter {
     return result.rows[0]?.settled === true;
   }
 
-  async recoverUnstartedImageQuota(key: string): Promise<boolean> {
+  async getVoiceQuotaReservation(key: string): Promise<{
+    status: QuotaReservationLifecycleRow['status'];
+    actualAmount: number | null;
+  } | null> {
     const query = {
-      text: 'SELECT public.recover_unstarted_image_quota($1) AS settled',
+      text: `SELECT status, actual_amount FROM public.quota_usage_reservations
+             WHERE idempotency_key = $1 AND resource = 'voice_minutes'`,
+      values: [key],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query<{
+      status: QuotaReservationLifecycleRow['status'];
+      actual_amount: number | null;
+    }>(query);
+    const row = result.rows[0];
+    return row ? { status: row.status, actualAmount: row.actual_amount } : null;
+  }
+
+  async recoverUnstartedProviderQuota(key: string): Promise<boolean> {
+    const query = {
+      text: 'SELECT public.recover_unstarted_provider_quota($1) AS settled',
       values: [key],
       query_timeout: QUOTA_QUERY_TIMEOUT_MS
     };
