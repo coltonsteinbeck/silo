@@ -38,10 +38,10 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
           endpoint,
           token: 'fixture-token'
         });
-      const stateUpdate = (sessionId = 'fixture-session') =>
+      const stateUpdate = (sessionId = 'fixture-session', target = channelId) =>
         voiceAdapter.onVoiceStateUpdate({
           guild_id: guildId,
-          channel_id: channelId,
+          channel_id: target,
           user_id: '3',
           session_id: sessionId,
           deaf: false,
@@ -72,6 +72,7 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       serverUpdate('new-voice.example.invalid');
       stateUpdate('new-fixture-session');
       expect(openSocket).toHaveBeenCalledTimes(3);
+
       const state = connection.state;
       if (state.status !== VoiceConnectionStatus.Connecting)
         throw new Error('Expected a handshake');
@@ -83,6 +84,20 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       });
       stateUpdate('new-fixture-session');
       expect(openSocket).toHaveBeenCalledTimes(3);
+
+      stateUpdate('moved-fixture-session', '4');
+      expect(openSocket).toHaveBeenCalledTimes(3);
+      serverUpdate('moved-voice.example.invalid');
+      expect(openSocket).toHaveBeenCalledTimes(4);
+      const moved = connection.state;
+      if (moved.status !== VoiceConnectionStatus.Connecting)
+        throw new Error('Expected a move handshake');
+      expect(moved.networking.state).toMatchObject({
+        connectionOptions: {
+          endpoint: 'moved-voice.example.invalid',
+          sessionId: 'moved-fixture-session'
+        }
+      });
     } finally {
       openSocket.mockRestore();
       connection.destroy();

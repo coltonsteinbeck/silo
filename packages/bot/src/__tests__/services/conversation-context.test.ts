@@ -75,6 +75,9 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Did Product X launch before Product Y launched?')).toBe(false);
     expect(isCurrentStatusQuestion('Is Product X available now after its launch?')).toBe(true);
     expect(isCurrentStatusQuestion('Is Product X still available after the migration?')).toBe(true);
+    expect(isCurrentStatusQuestion('What is the latest version of Product X?')).toBe(true);
+    expect(isCurrentStatusQuestion('What is the latest release after the acquisition?')).toBe(true);
+    expect(isCurrentStatusQuestion('What was the latest release in 2014?')).toBe(false);
     expect(
       isCurrentStatusQuestion(
         'Summarize the latest release notes at https://example.test/migration'

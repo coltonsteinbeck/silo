@@ -1,16 +1,34 @@
 # Quota recovery before application rollback
 
-1. Stop incoming provider work and shut down the current Silo binary cleanly. It attempts to drain confirmed rejections and measured usage before closing PostgreSQL.
-2. With Silo stopped, check the provider journal for the same application and singleton UUID. Open the existing `image-rejections-*.sqlite` file in the configured quota journal directory read-only and check both queues.
+1. Stop incoming provider and voice work and shut down the current Silo binary cleanly. It attempts to drain confirmed rejections and measured usage before closing PostgreSQL.
+2. With Silo stopped, use read-only SQLite to check the journal files for the same application and singleton UUID. Check every queue in the provider journal (`image-rejections-*.sqlite`).
 
    ```sql
    SELECT 'rejections' AS queue, COUNT(*) AS pending FROM rejections
    UNION ALL
-   SELECT 'measurements', COUNT(*) FROM measurements;
+   SELECT 'measurements', COUNT(*) FROM measurements
+   UNION ALL
+   SELECT 'starts', COUNT(*) FROM starts;
    ```
 
-3. Switch to an older binary only after both confirmed queues are empty and the shutdown drain reported success. If PostgreSQL is unavailable or outcomes remain pending, keep the journal directory intact, including SQLite WAL files. Bring PostgreSQL back, then use the current binary with the same application and singleton UUID to replay the records while incoming provider work stays paused. Shut it down and recheck the queues before switching binaries.
+3. Also check the voice journal for the same application and singleton UUID. Inspect unresolved records separately and preserve them for review.
 
-Keep the schema and migration history in place during an application-only rollback. Unknown image dispatches have no confirmed rejection or measurement. They are retained for evidence-based review. An expired authorized text, video, or vision dispatch can settle against its original quota reservation when billing cannot be determined.
+   ```sql
+   SELECT 'pending' AS queue, COUNT(*) AS pending FROM pending
+   UNION ALL
+   SELECT 'voice_starts', COUNT(*) FROM voice_starts
+   UNION ALL
+   SELECT 'unsettled', COUNT(*) FROM unsettled
+   UNION ALL
+   SELECT 'unsettled_starts', COUNT(*) FROM unsettled_starts;
+   ```
+
+4. Switch to an older binary after the provider and voice replay queues are empty and after accounting for unsettled records. If PostgreSQL is unavailable or outcomes remain pending, keep the journal directory and SQLite WAL files. Restore PostgreSQL connectivity, then replay with the current binary while incoming work stays paused. Shut it down and recheck the queues before switching binaries.
+
+Keep the schema and migration history in place during an application-only rollback. Preserve unknown image attempts for evidence-based review. Keep the image expiry guard during a schema rollback until every unmeasured attempt has an explicit disposition. SQL expiry only settles a journaled attempt when a measurement exists. Separately, a durable authorization record permits replay to charge the reserved quota for text, video, or vision after expiry when measured usage is unavailable. Authorization can survive a crash immediately before dispatch.
 
 The quota journal namespace depends on the database's singleton identity. When provisioning an additional quota backend login, grant that login `SELECT` on `public.voice_quota_database_identity` and `EXECUTE` on `public.recover_voice_quota_start(text, integer)` alongside its existing quota permissions. Use the same namespace after restoring the database when the existing journal must be replayed.
+
+Provision the backend login's grants and row policies for the usage tables and quota routines. Verify a reservation and settlement using that login in a disposable database before using it to run Silo.
+
+Voice quota starts at authorized provider dispatch. An attempt rejected after dispatch can still consume the one-minute minimum. Failures before authorization release the reservation without a debit.

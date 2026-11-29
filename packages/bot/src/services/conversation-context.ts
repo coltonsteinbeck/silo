@@ -203,7 +203,7 @@ const CURRENT_DATE_QUESTION =
 const CURRENT_STATUS_CUE =
   /\b(?:today|now|current|currently|latest|recent|yet|already|still|this week|right now|up[- ]to[- ]date)\b/i;
 const CURRENT_STATUS_SUBJECT =
-  /\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|come out|out now|available|status|updates?|news)\b/i;
+  /\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|come out|out now|available|status|updates?|news|versions?)\b/i;
 const IMPLICIT_RELEASE_STATUS =
   /^(?:has|have|is|are|did)\b.{1,180}\b(?:releas(?:e|ed)|launch(?:ed)?|out yet|available yet)\b[?.!]*$/i;
 const CURRENT_STATUS_RECHECK =
@@ -221,9 +221,10 @@ export function isCurrentDateQuestion(text: string): boolean {
 
 export function hasHistoricalStatusReference(text: string): boolean {
   return (
-    /\b(?:(?:in|during|back in|from)\s+(?:19|20)\d{2}|before|after|prior to|earlier than|later than)\b/i.test(
-      text
-    ) && !/\b(?:yet|now|current(?:ly)?|today|still)\b/i.test(text)
+    (/\b(?:in|during|back in|from)\s+(?:19|20)\d{2}\b/i.test(text) &&
+      !/\b(?:yet|now|current(?:ly)?|today|still)\b/i.test(text)) ||
+    (/\b(?:before|after|prior to|earlier than|later than)\b/i.test(text) &&
+      !CURRENT_STATUS_CUE.test(text))
   );
 }
 

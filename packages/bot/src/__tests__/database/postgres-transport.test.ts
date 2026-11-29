@@ -86,6 +86,27 @@ test('keeps Unix socket paths out of hosted TCP policy', () => {
   expect(() => assertSessionLeaseTarget(client)).not.toThrow();
 });
 
+test('keeps encoded values and a literal trailing query value space', () => {
+  const client = new Client(
+    resolvePostgresTransport('postgresql://db.example.test/silo?user=fixture%2Bname ')
+  );
+  expect(client.user).toBe('fixture+name ');
+});
+
+test('keeps local allow mode plaintext and upgrades a required TLS connection', () => {
+  const environment = { PGSSLMODE: 'allow' };
+  expect(
+    new Client(resolvePostgresTransport('postgresql://db.example.test/silo', false, environment))
+      .ssl
+  ).toBe(false);
+  expect(
+    resolvePostgresTransport('postgresql://db.example.supabase.co/silo', false, environment).ssl
+  ).toEqual({ rejectUnauthorized: true });
+  expect(
+    resolvePostgresTransport('postgresql://db.example.test/silo', true, environment).ssl
+  ).toEqual({ rejectUnauthorized: true });
+});
+
 test('uses the effective driver host and honors verified environment TLS', () => {
   expect(
     resolvePostgresTransport('postgresql://local/silo?host=db.example.supabase.co').ssl

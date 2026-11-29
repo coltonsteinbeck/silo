@@ -233,8 +233,7 @@ describe('OpenAIProvider image editing', () => {
     await provider.generateImage('make blue', {
       referenceImages: ['data:image/png;base64,aGVsbG8='],
       size: '1024x1536',
-      quality: 'medium',
-      inputFidelity: 'high'
+      quality: 'medium'
     });
     const body = edit.mock.calls[0]?.[0] as Record<string, unknown>;
     expect(body).toMatchObject({
@@ -258,20 +257,35 @@ describe('OpenAIProvider image editing', () => {
     expect(edit.mock.calls[0]?.[1]).toMatchObject({ maxRetries: 0 });
   });
   test.each(['gpt-image-1', 'gpt-image-1.5', 'gpt-image-2', 'gpt-image-2.5-flare'])(
-    'omits input fidelity for Flare and legacy models mapped to Flare: %s',
+    'rejects unsupported input fidelity before any edit call: %s',
     async model => {
       const provider = new OpenAIProvider('sk-test');
       const edit = mock(async (_body: unknown) => ({ data: [{ b64_json: 'edited-image' }] }));
       (provider as any).client = { images: { edit } };
-      await provider.generateImage('make blue', {
-        model,
-        inputFidelity: 'high',
-        referenceImages: ['data:image/png;base64,aGVsbG8=']
-      });
-      const body = edit.mock.calls[0]?.[0] as Record<string, unknown>;
-      expect(body).not.toHaveProperty('input_fidelity');
+      await expect(
+        provider.generateImage('make blue', {
+          model,
+          inputFidelity: 'high',
+          referenceImages: ['data:image/png;base64,aGVsbG8=']
+        })
+      ).rejects.toThrow('does not support the requested input fidelity');
+      expect(edit).not.toHaveBeenCalled();
     }
   );
+  test('forwards low input fidelity on the resolved image mini model', async () => {
+    const provider = new OpenAIProvider('sk-test');
+    const edit = mock(async (_body: unknown) => ({ data: [{ b64_json: 'edited-image' }] }));
+    (provider as any).client = { images: { edit } };
+    await provider.generateImage('make blue', {
+      model: 'gpt-image-1-mini',
+      inputFidelity: 'low',
+      referenceImages: ['data:image/png;base64,aGVsbG8=']
+    });
+    expect(edit.mock.calls[0]?.[0]).toMatchObject({
+      model: 'gpt-image-1-mini',
+      input_fidelity: 'low'
+    });
+  });
   test('does not submit unsafe reference URLs or retry ambiguous provider failures', async () => {
     const provider = new OpenAIProvider('sk-test');
     const edit = mock(async () => {

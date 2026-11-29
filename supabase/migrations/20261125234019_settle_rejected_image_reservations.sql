@@ -14,6 +14,8 @@
 -- 3. Restore the attempt-shape constraint and both expiry routines from
 --    027_atomic_quota_reservations.sql. Drop release_rejected_image_quota_usage,
 --    the settlement-version constraint, and the five columns added below.
+--    Keep the current expiry routines while any attempted image reservation
+--    lacks a measurement or a reviewed disposition.
 -- 4. Delete this filename from public.schema_migrations and commit.
 ALTER TABLE public.quota_usage_reservations
   ADD COLUMN IF NOT EXISTS rejection_provider TEXT,
@@ -21,6 +23,23 @@ ALTER TABLE public.quota_usage_reservations
   ADD COLUMN IF NOT EXISTS rejection_code TEXT,
   ADD COLUMN IF NOT EXISTS rejection_request_id TEXT,
   ADD COLUMN IF NOT EXISTS settlement_version INTEGER;
+
+DO $evidence_column_shape$
+BEGIN
+  IF (
+    SELECT count(*) FROM pg_attribute
+    WHERE attrelid = 'public.quota_usage_reservations'::regclass
+      AND NOT attisdropped AND NOT attnotnull AND atttypmod = -1
+      AND attgenerated = '' AND attidentity = ''
+      AND ((attname IN ('rejection_provider', 'rejection_code', 'rejection_request_id')
+            AND atttypid = 'text'::regtype)
+           OR (attname IN ('rejection_status', 'settlement_version')
+               AND atttypid = 'integer'::regtype))
+  ) <> 5 THEN
+    RAISE EXCEPTION 'Incompatible image rejection evidence columns';
+  END IF;
+END;
+$evidence_column_shape$;
 
 -- Expiry settles image attempts only when an actual amount was recorded.
 -- Unknown image attempts still require individual evidence review.

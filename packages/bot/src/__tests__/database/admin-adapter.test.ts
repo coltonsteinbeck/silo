@@ -169,6 +169,16 @@ describe('AdminAdapter cost helpers', () => {
     expect(insertCall?.[13]).toBeCloseTo(0.11); // estimated_cost_usd (0.002 + 0.008 + 0.1)
   });
 
+  test('missing rates stay unknown while explicit zero rates remain zero', async () => {
+    pool._setQueryResults([
+      { rows: [], rowCount: 0 },
+      { rows: [{ input_cost_per_1k: 0, output_cost_per_1k: 0 }], rowCount: 1 }
+    ]);
+    const usage = { provider: 'provider', model: 'model', inputTokens: 10 };
+    expect(await adapter.calculateEventCost(usage)).toBeNull();
+    expect(await adapter.calculateEventCost(usage)).toBe(0);
+  });
+
   test('prices direct image usage by input modality and keeps missing usage unknown', async () => {
     const row = {
       input_cost_per_1k: '0.005',

@@ -131,6 +131,9 @@ describe('SpeakCommand', () => {
       'bot muted before authorization',
       'success reply failed twice',
       'success reply was retried',
+      'left while replying',
+      'session ended while replying',
+      'provider rejected the connection',
       'speech in another channel',
       'attempt failed'
     ])('/speak rechecks access after quota admission: %s', async access => {
@@ -194,6 +197,8 @@ describe('SpeakCommand', () => {
           ({
             connect: async () => {
               activity.push('connect');
+              if (access === 'provider rejected the connection')
+                throw new Error('Rejected provider upgrade');
               if (access === 'left during connection') {
                 interaction.member.voice.channelId = 'another-channel';
               }
@@ -226,6 +231,15 @@ describe('SpeakCommand', () => {
       const priorKey = process.env.OPENAI_API_KEY;
       process.env.OPENAI_API_KEY = 'synthetic-fixture';
       try {
+        if (access === 'left while replying' || access === 'session ended while replying') {
+          interaction.editReply.mockImplementationOnce(async () => {
+            if (access === 'left while replying') {
+              interaction.member.voice.channelId = 'other-channel';
+            } else {
+              await manager.stopSpeaking(interaction.guildId, interaction.user.id);
+            }
+          });
+        }
         if (access === 'success reply failed twice' || access === 'success reply was retried') {
           interaction.editReply.mockRejectedValueOnce(new Error('Synthetic reply failure'));
           if (access === 'success reply failed twice') {
@@ -240,6 +254,22 @@ describe('SpeakCommand', () => {
           activity.length = 0;
         }
         await new SpeakCommand(mockAdminDb, quota, journal).execute(interaction as never);
+        if (access === 'left while replying' || access === 'session ended while replying') {
+          expect(interaction.editReply).toHaveBeenCalledTimes(2);
+          expect(interaction._getReplies()).toContainEqual({
+            content: expect.stringContaining('The voice session ended')
+          });
+          expect(sendGreeting).not.toHaveBeenCalled();
+          expect(record.mock.calls).toEqual([['voice-key', 1]]);
+          expect(manager.hasSession(interaction.guildId)).toBe(false);
+          return;
+        }
+        if (access === 'provider rejected the connection') {
+          expect(sendGreeting).not.toHaveBeenCalled();
+          expect(record.mock.calls).toEqual([['voice-key', 1]]);
+          expect(cancel).not.toHaveBeenCalled();
+          return;
+        }
         if (access === 'success reply failed twice') {
           expect(interaction.editReply).toHaveBeenCalledTimes(2);
           expect(sendGreeting).not.toHaveBeenCalled();

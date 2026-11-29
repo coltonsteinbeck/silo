@@ -23,7 +23,7 @@ export async function shutdownApplication({
   exit = process.exit,
   tracingShutdownTimeoutMs = 1000
 }: {
-  signal: 'SIGTERM' | 'SIGINT';
+  signal: 'SIGTERM' | 'SIGINT' | 'guild scope change';
   client: Client;
   db: PostgresAdapter;
   healthServer: HealthServer;
@@ -108,7 +108,7 @@ export async function shutdownApplication({
     log.warn('Failed to release process lock during shutdown', error);
   }
 
-  exit(0);
+  exit(signal === 'guild scope change' ? 1 : 0);
 }
 
 export function resetShutdownStateForTests(): void {

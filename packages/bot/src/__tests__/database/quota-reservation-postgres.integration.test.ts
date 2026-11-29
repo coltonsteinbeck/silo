@@ -847,6 +847,18 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     );
     try {
       await client.query('BEGIN');
+      const connection = client as unknown as Pool;
+      const guildId = `backend-quota-${randomUUID()}`;
+      const key = randomUUID();
+      await installFixture(connection, guildId, generousLimits);
+      await reserve(connection, {
+        key,
+        guildId,
+        userId: `user-${randomUUID()}`,
+        resource: 'text_tokens',
+        requested: 1,
+        minimum: 1
+      });
       const sql = 'SELECT database_id FROM public.voice_quota_database_identity WHERE singleton';
       const expected = (await client.query(sql)).rows;
       await client.query(`
@@ -856,18 +868,53 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         GRANT USAGE ON SCHEMA public TO silo_quota_backend_fixture;
         GRANT SELECT, UPDATE ON public.quota_usage_reservations TO silo_quota_backend_fixture;
         GRANT EXECUTE ON FUNCTION public.commit_quota_usage(text, integer) TO silo_quota_backend_fixture;
+        GRANT SELECT, UPDATE, INSERT ON public.guild_daily_usage, public.usage_tracking TO silo_quota_backend_fixture;
+        CREATE POLICY fixture_usage ON public.guild_daily_usage TO silo_quota_backend_fixture USING (TRUE);
+        CREATE POLICY fixture_usage ON public.usage_tracking TO silo_quota_backend_fixture USING (TRUE);
       `);
       await client.query(migration);
       await client.query('SET LOCAL ROLE silo_quota_backend_fixture');
       expect((await client.query(sql)).rows).toEqual(expected);
+      expect(
+        (
+          await client.query(
+            'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+            [key]
+          )
+        ).rows
+      ).toEqual([{ status: 'reserved' }]);
+      await client.query(
+        "UPDATE public.quota_usage_reservations SET status = 'attempted', attempted_at = NOW() WHERE idempotency_key = $1",
+        [key]
+      );
+      expect(
+        (await client.query('SELECT status FROM public.commit_quota_usage($1, 1)', [key])).rows
+      ).toEqual([{ status: 'committed' }]);
       const recovery = await client.query(`
         SELECT has_function_privilege(current_user,
           'public.recover_voice_quota_start(text, integer)', 'EXECUTE') AS allowed
       `);
       expect(recovery.rows).toEqual([{ allowed: true }]);
       await client.query('RESET ROLE');
+      expect(
+        (
+          await client.query(`
+        SELECT privilege_name FROM app_private.voice_quota_acl_receipts
+        WHERE role_id = 'silo_quota_backend_fixture'::regrole
+        ORDER BY privilege_name
+      `)
+        ).rows
+      ).toEqual([{ privilege_name: 'identity_select' }, { privilege_name: 'recovery_execute' }]);
       await client.query('SET LOCAL ROLE silo_quota_monitor_fixture');
       expect((await client.query(sql)).rows).toEqual([]);
+      expect(
+        (
+          await client.query(
+            'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+            [key]
+          )
+        ).rows
+      ).toEqual([]);
       await client.query('RESET ROLE');
       const api = await client.query(
         `SELECT has_table_privilege('anon', 'public.voice_quota_database_identity', 'SELECT') AS can_read`

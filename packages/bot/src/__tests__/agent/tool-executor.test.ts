@@ -1,8 +1,43 @@
 import { describe, expect, mock, test } from 'bun:test';
-import { QuotaMiddleware } from '../../middleware/quota';
+import { ImageQuotaSettlementPendingError, QuotaMiddleware } from '../../middleware/quota';
+import { ImageModelRejectedBeforeGenerationError } from '../../providers/image-rejection';
 import { createProviderToolExecutor } from '../../agent/tool-executor';
 
 describe('createProviderToolExecutor', () => {
+  test('returns the image-credit settlement outcome after the request aborts', async () => {
+    const controller = new AbortController();
+    const executor = createProviderToolExecutor({
+      registry: {} as never,
+      preferredProviderName: 'openai',
+      signal: controller.signal,
+      quota: {
+        middleware: {
+          executeReserved: async () => {
+            controller.abort(new Error('turn ended'));
+            throw new ImageQuotaSettlementPendingError(
+              new ImageModelRejectedBeforeGenerationError({
+                provider: 'openai',
+                status: 404,
+                code: 'model_not_found',
+                requestId: 'fixture-request'
+              })
+            );
+          }
+        } as never,
+        operationKey: 'turn',
+        guildId: 'guild',
+        userId: 'user',
+        member: {} as never,
+        referenceImageCount: 0
+      }
+    });
+    expect(await executor({ name: 'image_generation', input: { prompt: 'example' } })).toEqual({
+      name: 'image_generation',
+      status: 'error',
+      message: 'Image credit settlement needs review'
+    });
+  });
+
   test.each([
     { query: 'latest news' },
     { query: '', searchAuthorized: true },

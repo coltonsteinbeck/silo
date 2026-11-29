@@ -1,8 +1,4 @@
--- Distinguish historical releases that predate structured rejection evidence.
-UPDATE public.quota_usage_reservations
-SET reason = 'legacy_provider_model_not_found'
-WHERE reason = 'provider_model_not_found' AND rejection_request_id IS NULL;
-
+-- Install enforcement before rewriting historical rows in the validation migration.
 -- Normalize the expected expressions without changing installed checks.
 CREATE TEMP TABLE expected_quota_checks (LIKE public.quota_usage_reservations) ON COMMIT DROP;
 ALTER TABLE pg_temp.expected_quota_checks

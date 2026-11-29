@@ -856,7 +856,7 @@ export class AdminAdapter {
 
     if (priceResult.rows.length === 0) {
       logger.warn('Provider pricing row is missing', { provider, model });
-      return isFlare && images > 0 ? null : 0;
+      return null;
     }
 
     const price = priceResult.rows[0];

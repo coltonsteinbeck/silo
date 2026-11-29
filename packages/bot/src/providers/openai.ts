@@ -234,6 +234,15 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       size: toOpenAIImageSize(options?.size),
       quality: (options?.quality as 'auto' | 'high' | 'medium' | 'low') || 'auto'
     };
+    const fidelity = options?.inputFidelity;
+    if (
+      fidelity &&
+      (!references.length || params.model !== 'gpt-image-1-mini' || fidelity !== 'low')
+    ) {
+      throw new Error(
+        'This resolved OpenAI image model does not support the requested input fidelity.'
+      );
+    }
     const prepareSignal = options?.signal ?? AbortSignal.timeout(180_000);
     const images: Awaited<ReturnType<typeof toFile>>[] = [];
     for (const reference of references) {
@@ -262,10 +271,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
               {
                 ...params,
                 image: images,
-                ...(['gpt-image-1', 'gpt-image-1.5'].includes(params.model) &&
-                options?.inputFidelity
-                  ? { input_fidelity: options.inputFidelity }
-                  : {})
+                ...(fidelity ? { input_fidelity: fidelity } : {})
               },
               requestOptions
             )

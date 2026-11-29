@@ -66,13 +66,25 @@ export function renderReadableUserMentions(
   content: string,
   message?: Pick<Message<boolean>, 'mentions'>
 ): string {
-  const userIds = Array.from(content.matchAll(USER_MENTION), match => match[1]!);
-  const labels = distinctReadableNames(userIds, userId => {
+  const names = readableMentionNames(content, message);
+  return renderHistoricalUserMentions(
+    content,
+    distinctReadableNames(names.keys(), id => names.get(id))
+  );
+}
+
+export function readableMentionNames(
+  content: string,
+  message?: Pick<Message<boolean>, 'mentions'>
+): Map<string, string | undefined> {
+  const names = new Map<string, string | undefined>();
+  for (const [, userId] of content.matchAll(USER_MENTION)) {
+    if (!userId || names.has(userId)) continue;
     const member = message?.mentions?.members?.get(userId);
     const user = message?.mentions?.users?.get(userId);
-    return member?.displayName || user?.username;
-  });
-  return renderHistoricalUserMentions(content, labels);
+    names.set(userId, member?.displayName || user?.username);
+  }
+  return names;
 }
 
 export function readableMessageAuthor(

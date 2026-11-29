@@ -12,6 +12,7 @@ import { openLocalQuotaJournal } from '../database/local-quota-journal';
 const RETRY_INTERVAL_MS = 60_000;
 const COMMIT_TIMEOUT_MS = 5_000;
 const REPLAY_BATCH_SIZE = 25;
+const SHUTDOWN_SETTLEMENT_CONCURRENCY = 4;
 
 class ConflictingMeasurement extends Error {}
 
@@ -230,23 +231,34 @@ export class VoiceQuotaJournal {
   }
 
   private async flushUnjournaled(signal?: AbortSignal): Promise<void> {
-    const batch = [...this.unjournaled];
-    for (const [key, minutes] of signal ? batch : batch.slice(0, REPLAY_BATCH_SIZE)) {
-      if (signal?.aborted || (!signal && this.closing)) return;
-      try {
-        this.record(key, minutes);
-        // A measurement owned by this runtime can settle directly if SQLite is unavailable.
-        if (this.unjournaled.has(key) && this.ownedMeasurements.has(key)) {
-          await this.commit(key, minutes);
-          this.unjournaled.delete(key);
-          this.ownedMeasurements.delete(key);
-        }
-      } catch (error) {
-        if (this.unjournaled.delete(key)) this.unjournaled.set(key, minutes);
-        logger.warn('Unjournaled voice quota remains pending', {
-          errorType: error instanceof Error ? error.name : 'unknown'
-        });
+    const pending = [...this.unjournaled];
+    const batch = signal ? pending : pending.slice(0, REPLAY_BATCH_SIZE);
+    let next = 0;
+    const worker = async () => {
+      while (!signal?.aborted && (signal || !this.closing) && next < batch.length) {
+        const [key, minutes] = batch[next++]!;
+        await this.settleUnjournaled(key, minutes);
       }
+    };
+    const concurrency = signal ? SHUTDOWN_SETTLEMENT_CONCURRENCY : 1;
+    await Promise.all(Array.from({ length: Math.min(concurrency, batch.length) }, worker));
+  }
+
+  private async settleUnjournaled(key: string, minutes: number): Promise<void> {
+    if (this.unjournaled.get(key) !== minutes) return;
+    try {
+      this.record(key, minutes);
+      // A measurement owned by this runtime can settle directly if SQLite is unavailable.
+      if (this.unjournaled.has(key) && this.ownedMeasurements.has(key)) {
+        await this.commit(key, minutes);
+        this.unjournaled.delete(key);
+        this.ownedMeasurements.delete(key);
+      }
+    } catch (error) {
+      if (this.unjournaled.delete(key)) this.unjournaled.set(key, minutes);
+      logger.warn('Unjournaled voice quota remains pending', {
+        errorType: error instanceof Error ? error.name : 'unknown'
+      });
     }
   }
 

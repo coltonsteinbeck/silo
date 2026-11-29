@@ -1,5 +1,8 @@
--- A journaled provider attempt requires evidence of usage before expiry can
--- charge it. Legacy callers retain their existing settlement rules.
+-- SQL expiry alone never charges a journaled attempt without a measurement.
+-- Separate authorization replay may use the reserved amount after expiry for
+-- text, vision, and video when durable authorization exists and no
+-- measurement arrived. Unknown image attempts require evidence-based review.
+-- Legacy callers retain their existing settlement rules.
 -- To revert, stop provider admission and drain the journal. Resolve any
 -- journaled attempts before restoring the two expiry routines from
 -- 20261126202219_preserve_measured_voice_quota.sql. In the same transaction,
@@ -8,6 +11,21 @@
 
 ALTER TABLE public.quota_usage_reservations
   ADD COLUMN IF NOT EXISTS journaled_provider_start BOOLEAN NOT NULL DEFAULT FALSE;
+
+DO $journal_column_shape$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_attribute a
+    JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = 'public.quota_usage_reservations'::regclass
+      AND a.attname = 'journaled_provider_start' AND NOT a.attisdropped
+      AND a.atttypid = 'boolean'::regtype AND a.atttypmod = -1 AND a.attnotnull
+      AND a.attgenerated = '' AND pg_get_expr(d.adbin, d.adrelid) = 'false'
+  ) THEN
+    RAISE EXCEPTION 'Incompatible journaled provider flag definition';
+  END IF;
+END;
+$journal_column_shape$;
 
 CREATE OR REPLACE FUNCTION public.mark_journaled_provider_quota_attempted(p_key TEXT)
 RETURNS TABLE(
@@ -190,6 +208,7 @@ SET search_path = pg_catalog, public
 AS $reconcile_expired_quota_reservations$
 DECLARE
   v_candidate RECORD;
+  v_current public.quota_usage_reservations%ROWTYPE;
   v_lifecycle RECORD;
   v_processed INTEGER := 0;
   v_committed INTEGER := 0;
@@ -207,7 +226,7 @@ BEGIN
   END IF;
 
   FOR v_candidate IN
-    SELECT r.idempotency_key, r.status, r.reserved_amount, r.reported_actual_amount
+    SELECT r.idempotency_key, r.guild_id, r.usage_date
     FROM public.quota_usage_reservations r
     WHERE r.status IN ('reserved', 'attempted')
       AND r.expires_at <= NOW()
@@ -218,9 +237,26 @@ BEGIN
     ORDER BY r.expires_at, r.idempotency_key
     LIMIT p_limit
   LOOP
-    v_processed := v_processed + 1;
     BEGIN
-      IF v_candidate.status = 'reserved' THEN
+      -- Marking and committing take the guild/day lock before modifying a
+      -- reservation. Re-read eligibility while holding that same lock.
+      PERFORM 1 FROM public.guild_daily_usage
+      WHERE guild_id = v_candidate.guild_id AND usage_date = v_candidate.usage_date
+      FOR UPDATE SKIP LOCKED;
+      IF NOT FOUND THEN CONTINUE; END IF;
+
+      SELECT r.* INTO v_current FROM public.quota_usage_reservations r
+      WHERE r.idempotency_key = v_candidate.idempotency_key;
+      IF NOT FOUND OR v_current.expires_at > NOW()
+        OR v_current.status NOT IN ('reserved', 'attempted')
+        OR (v_current.status = 'attempted' AND v_current.reported_actual_amount IS NULL
+            AND (v_current.journaled_provider_start OR v_current.resource IN ('images', 'voice_minutes')))
+      THEN
+        CONTINUE;
+      END IF;
+
+      v_processed := v_processed + 1;
+      IF v_current.status = 'reserved' THEN
         SELECT *
         INTO v_lifecycle
         FROM public.release_quota_usage(
@@ -235,7 +271,7 @@ BEGIN
         INTO v_lifecycle
         FROM public.commit_quota_usage(
           v_candidate.idempotency_key,
-          COALESCE(v_candidate.reported_actual_amount, v_candidate.reserved_amount)
+          COALESCE(v_current.reported_actual_amount, v_current.reserved_amount)
         );
         IF v_lifecycle.status = 'committed' AND NOT v_lifecycle.idempotent THEN
           v_committed := v_committed + 1;

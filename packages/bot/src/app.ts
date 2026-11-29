@@ -717,10 +717,10 @@ export async function startBot(): Promise<void> {
   );
   await healthServer.start();
 
-  process.on('SIGTERM', () => {
+  const stopRuntime = (signal: 'SIGTERM' | 'SIGINT' | 'guild scope change') => {
     commandShutdown.abort();
-    void shutdownApplication({
-      signal: 'SIGTERM',
+    return shutdownApplication({
+      signal,
       client,
       db,
       healthServer,
@@ -732,23 +732,9 @@ export async function startBot(): Promise<void> {
         radioCommand instanceof RadioCommand ? () => radioCommand.stopAll('shutdown') : undefined,
       log: logger
     });
-  });
-  process.on('SIGINT', () => {
-    commandShutdown.abort();
-    void shutdownApplication({
-      signal: 'SIGINT',
-      client,
-      db,
-      healthServer,
-      releaseProcessLock,
-      releaseRuntimeLease: () => runtimeLease.release(),
-      shutdownTracing: shutdownLangfuseTracing,
-      drainQuota,
-      stopRadio:
-        radioCommand instanceof RadioCommand ? () => radioCommand.stopAll('shutdown') : undefined,
-      log: logger
-    });
-  });
+  };
+  process.on('SIGTERM', () => void stopRuntime('SIGTERM'));
+  process.on('SIGINT', () => void stopRuntime('SIGINT'));
   process.on('beforeExit', () => {
     void shutdownLangfuseTracing();
   });
@@ -762,6 +748,7 @@ export async function startBot(): Promise<void> {
   if (commandSyncMode !== 'none') costAggregator.start();
 
   const admitsEvent = (guildId: string | null | undefined): boolean =>
+    !commandShutdown.signal.aborted &&
     commandSyncMode !== 'none' &&
     scopedReady &&
     acceptsScopedGuildEvent(commandSyncMode, guildId, config.discord.guildId);
@@ -1094,9 +1081,9 @@ export async function startBot(): Promise<void> {
   // Handle guild join
   client.on(Events.GuildCreate, async guild => {
     if (!acceptsScopedGuildEvent(commandSyncMode, guild.id, config.discord.guildId)) {
-      commandShutdown.abort();
       logger.error('Scoped Discord runtime joined an unexpected guild');
-      process.exit(1);
+      await stopRuntime('guild scope change');
+      return;
     }
     if (!admitsEvent(guild.id)) return;
     if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
@@ -1151,9 +1138,8 @@ export async function startBot(): Promise<void> {
   client.on(Events.GuildDelete, async guild => {
     if (commandSyncMode !== 'legacy') {
       if (acceptsScopedGuildEvent(commandSyncMode, guild.id, config.discord.guildId)) {
-        commandShutdown.abort();
         logger.error('Scoped Discord runtime left its expected guild');
-        process.exit(1);
+        await stopRuntime('guild scope change');
       }
       return;
     }

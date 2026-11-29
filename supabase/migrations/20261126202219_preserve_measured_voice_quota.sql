@@ -1,6 +1,7 @@
 -- Voice settlement can arrive after an outage from the runtime journal.
 -- Keep expired voice attempts pending until an actual amount is available.
--- Application rollback keeps the expiry routines, identity, and migration ledger.
+-- For application-only rollback, drain pending measurements and voice starts
+-- using docs/QUOTA_RECOVERY.md. Keep the expiry routines, UUID, and ledger.
 -- To clear this migration from the ledger, pause voice admission and drain the
 -- journal. First roll back the later provider-attempt guard migration
 -- 20261129164803 so replay of this file cannot overwrite its expiry rules.

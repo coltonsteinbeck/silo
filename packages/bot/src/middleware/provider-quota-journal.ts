@@ -40,6 +40,7 @@ const retryOutcome = {
 export class ProviderQuotaJournal {
   private path?: string;
   private replaying?: Promise<void>;
+  private readonly settlingDeferred = new Set<string>();
   private closing = false;
   private readonly starting = new Set<string>();
   private readonly inFlight = new Set<string>();
@@ -250,6 +251,7 @@ export class ProviderQuotaJournal {
 
   async drainOnShutdown(signal: AbortSignal): Promise<void> {
     this.closing = true;
+    await this.flushDeferred(() => signal.aborted, true);
     await this.replaying;
     if (!signal.aborted) await this.replay(Date.now(), signal);
   }
@@ -372,25 +374,38 @@ export class ProviderQuotaJournal {
   }
 
   private async flushDeferred(stopped: () => boolean, drain: boolean): Promise<void> {
-    const batch = [...this.deferred.entries()];
-    for (const [key, row] of drain ? batch : batch.slice(0, REPLAY_BATCH_SIZE)) {
-      if (stopped()) return;
-      if (this.deferred.get(key) !== row) continue;
-      try {
-        try {
-          this.persist(row);
-        } catch {
-          await this.settle(row);
-          this.acknowledge(key, row.kind);
+    let progress: boolean;
+    do {
+      const batch = [...this.deferred.entries()].filter(([key]) => !this.settlingDeferred.has(key));
+      const limit = drain ? batch.length : Math.min(batch.length, REPLAY_BATCH_SIZE);
+      let next = 0;
+      progress = false;
+      const worker = async () => {
+        while (!stopped() && next < limit) {
+          const [key, row] = batch[next++]!;
+          if (this.deferred.get(key) !== row || this.settlingDeferred.has(key)) continue;
+          this.settlingDeferred.add(key);
+          try {
+            try {
+              this.persist(row);
+            } catch {
+              await this.settle(row);
+              this.acknowledge(key, row.kind);
+            }
+            if (this.deferred.get(key) === row) this.deferred.delete(key);
+          } catch {
+            if (this.deferred.get(key) === row) {
+              this.deferred.delete(key);
+              this.deferred.set(key, row);
+            }
+          } finally {
+            this.settlingDeferred.delete(key);
+            if (this.deferred.get(key) !== row) progress = true;
+          }
         }
-        if (this.deferred.get(key) === row) this.deferred.delete(key);
-      } catch {
-        if (this.deferred.get(key) === row) {
-          this.deferred.delete(key);
-          this.deferred.set(key, row);
-        }
-      }
-    }
+      };
+      await Promise.all(Array.from({ length: Math.min(drain ? 4 : 1, limit) }, worker));
+    } while (drain && progress && this.deferred.size && !stopped());
   }
 
   private async settle(row: PendingQuotaOutcome): Promise<void> {

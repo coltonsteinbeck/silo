@@ -71,9 +71,9 @@ export class VoiceSessionManager {
   /**
    * Check if a user is actively speaking in a guild
    */
-  isUserSpeaking(guildId: string, userId: string): boolean {
-    const session = this.sessions.get(guildId);
-    return session?.activeSpeakers.has(userId) ?? false;
+  isUserSpeaking(guildId: string, userId: string, expected?: RealtimeSession): boolean {
+    const speaker = this.sessions.get(guildId)?.activeSpeakers.get(userId);
+    return Boolean(speaker && (!expected || speaker.session === expected));
   }
 
   /**

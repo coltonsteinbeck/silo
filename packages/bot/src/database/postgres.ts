@@ -43,7 +43,10 @@ export function resolvePostgresTransport(
     NODE_TLS_REJECT_UNAUTHORIZED: process.env.NODE_TLS_REJECT_UNAUTHORIZED
   }
 ) {
-  const url = new URL(connectionString);
+  // Protect literal spaces before WHATWG parsing without re-encoding valid escapes.
+  const url = new URL(
+    connectionString.replace(/%(?![\da-f]{2})| /gi, value => encodeURIComponent(value))
+  );
   const host = url.searchParams.getAll('host').at(-1) || decodeURIComponent(url.hostname);
   if (url.protocol !== 'socket:' && !host && environment.PGHOST) {
     url.searchParams.set('host', environment.PGHOST);
@@ -66,7 +69,7 @@ export function resolvePostgresTransport(
   if (
     hostedSupabase ||
     ssl ||
-    (mode && mode !== 'disable') ||
+    (mode && mode !== 'disable' && mode !== 'allow') ||
     hasCertificate ||
     (urlSsl && !urlSslDisabled)
   ) {
@@ -80,6 +83,7 @@ export function resolvePostgresTransport(
     url.searchParams.delete('ssl');
     url.searchParams.set('sslmode', 'disable');
   }
+  if (mode === 'allow' && !tlsDisabled) url.searchParams.set('sslmode', 'disable');
   return { connectionString: url.toString(), ssl: false };
 }
 

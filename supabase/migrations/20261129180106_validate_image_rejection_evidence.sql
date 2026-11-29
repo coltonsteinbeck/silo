@@ -1,5 +1,9 @@
 -- The previous transaction installed the guard for new writes. Validate
 -- existing rows now without holding the earlier exclusive DDL lock.
+UPDATE public.quota_usage_reservations
+SET reason = 'legacy_provider_model_not_found'
+WHERE reason = 'provider_model_not_found' AND rejection_request_id IS NULL;
+
 ALTER TABLE public.quota_usage_reservations
   VALIDATE CONSTRAINT quota_usage_reservations_settlement_version,
   VALIDATE CONSTRAINT quota_usage_reservations_attempt_shape,

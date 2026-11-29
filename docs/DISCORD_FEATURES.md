@@ -7,6 +7,10 @@
 - Routine `/health` checks and Healthchecks.io success heartbeats do not create Discord noise. Discord health posts are reserved for sustained outage, shutdown, and recovery after an alerted outage.
 - The optional LangGraph message path is bounded and feature-flagged. It keeps natural-language Discord replies on a fixed graph with no autonomous tool loop.
 
+## Scoped command registration
+
+Use a dedicated development application with no global commands before enabling `guild-only`. If that application already has global commands, clear them through Discord's bulk overwrite global application commands endpoint with an empty list. Verify that listing global commands returns an empty list before switching modes. In `guild-only` mode, Silo writes only the configured guild's commands.
+
 ## Natural-Language Agent Path
 
 The current message path supports natural Discord conversation through direct provider generation by default. When `AGENT_GRAPH_ENABLED=true` and `AGENT_GRAPH_MODE=on` or `staging`, the message response is routed through the bounded graph:

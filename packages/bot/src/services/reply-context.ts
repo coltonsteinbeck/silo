@@ -3,8 +3,9 @@ import { sanitizeDiscordMassMentions } from '../security/output-sanitizer';
 import { sanitizeAssistantContextForPrompt } from './conversation-history-sanitizer';
 import {
   distinctReadableNames,
+  readableMentionNames,
   readableMessageAuthor,
-  renderReadableUserMentions
+  renderHistoricalUserMentions
 } from './readable-mentions';
 
 export interface ResolvedReplyMessage {
@@ -24,12 +25,6 @@ export interface ResolvedReplyContext {
   textContext: string;
 }
 
-function normalizeContent(message: Message<boolean>): string {
-  return sanitizeDiscordMassMentions(renderReadableUserMentions(message.content || '', message))
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 function getImageUrls(message: Message<boolean>): string[] {
   return message.attachments
     .filter(att => att.contentType?.startsWith('image/') && att.size <= 20 * 1024 * 1024)
@@ -40,7 +35,7 @@ export async function resolveReplyContext(
   message: Message<boolean>,
   maxDepth = 2
 ): Promise<ResolvedReplyContext> {
-  const chain: ResolvedReplyMessage[] = [];
+  const references: Message<boolean>[] = [];
   let cursor: Message<boolean> = message;
 
   for (let depth = 0; depth < maxDepth; depth += 1) {
@@ -59,28 +54,42 @@ export async function resolveReplyContext(
       break;
     }
 
+    references.push(referenced);
+    cursor = referenced;
+  }
+
+  const names = new Map<string, string | undefined>();
+  for (const referenced of references) {
+    for (const [id, name] of readableMentionNames(referenced.content || '', referenced)) {
+      if (!names.get(id)) names.set(id, name);
+    }
+  }
+  for (const referenced of [...references].reverse()) {
+    names.set(referenced.author?.id || 'unknown', readableMessageAuthor(referenced));
+  }
+  const labels = distinctReadableNames(names.keys(), id => names.get(id));
+  const chain: ResolvedReplyMessage[] = references.map(referenced => {
     const isBot = Boolean(referenced.author?.bot);
-    const normalizedContent = normalizeContent(referenced);
+    const normalizedContent = sanitizeDiscordMassMentions(
+      renderHistoricalUserMentions(referenced.content || '', labels)
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
     const contextSanitization = isBot
       ? sanitizeAssistantContextForPrompt(normalizedContent)
       : { content: normalizedContent, reason: null };
 
-    chain.push({
+    const userId = referenced.author?.id || 'unknown';
+    return {
       messageId: referenced.id,
-      userId: referenced.author?.id || 'unknown',
-      userName: readableMessageAuthor(referenced),
+      userId,
+      userName: labels.get(userId)!,
       content: contextSanitization.content,
       imageUrls: getImageUrls(referenced),
       isBot,
       omittedReason: contextSanitization.reason
-    });
-
-    cursor = referenced;
-  }
-
-  const authors = new Map(chain.map(({ userId, userName }) => [userId, userName]));
-  const labels = distinctReadableNames(authors.keys(), userId => authors.get(userId));
-  for (const reply of chain) reply.userName = labels.get(reply.userId)!;
+    };
+  });
   const directReply = chain[0] || null;
   const textContext = chain
     .map((item, index) => {

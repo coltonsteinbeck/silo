@@ -1,6 +1,6 @@
 import { calculateVideoQuotaCost } from '../services/media-quota';
 import type { GuildMember } from 'discord.js';
-import type { QuotaMiddleware } from '../middleware/quota';
+import { ImageQuotaSettlementPendingError, type QuotaMiddleware } from '../middleware/quota';
 import {
   ImageGenerationResponse,
   type ImageGenerationOptions,
@@ -92,7 +92,6 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
       model: model || undefined,
       referenceImages,
       action,
-      inputFidelity: action === 'edit' ? 'high' : 'low',
       signal: context.signal
     };
     const dispatch = provider.prepareImage
@@ -269,7 +268,7 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         ? result.value
         : { name: request.name, status: 'error', message: result.reason };
     } catch (error) {
-      context.signal?.throwIfAborted();
+      if (!(error instanceof ImageQuotaSettlementPendingError)) context.signal?.throwIfAborted();
       return {
         name: request.name,
         status: 'error',

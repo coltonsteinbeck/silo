@@ -246,6 +246,7 @@ export class SpeakCommand implements Command {
         },
         authorizeConnection: () => {
           requireParticipation();
+          // Quota starts at provider dispatch, with a one-minute minimum.
           journal.authorize(reserved.idempotencyKey, reserved.reservedAmount);
           providerStarted = true;
         },
@@ -295,15 +296,41 @@ export class SpeakCommand implements Command {
     const success = {
       content: `Voice session started in **${voiceChannel.name}**. Speak naturally and Silo will respond.\n\nUse \`/stopspeaking\` when you're done.`
     };
+    const ended = {
+      content: 'The voice session ended before you could join. Run `/speak` to try again.'
+    };
+    const canGreet = () =>
+      voiceSessionManager.isUserSpeaking(guildId, userId, session) &&
+      hasChannelAccess() &&
+      botCanParticipate();
+    const stopUnconfirmed = () =>
+      voiceSessionManager.stopSpeaking(guildId, userId, session).catch(error =>
+        logger.warn('[SpeakCommand] Could not stop the unconfirmed voice session', {
+          errorType: error instanceof Error ? error.name : 'unknown'
+        })
+      );
+    let reply = canGreet() ? success : ended;
     try {
-      await interaction.editReply(success).catch(() => interaction.editReply(success));
+      await interaction.editReply(reply).catch(() => {
+        reply = canGreet() ? success : ended;
+        return interaction.editReply(reply);
+      });
     } catch (error) {
       logger.warn('[SpeakCommand] Voice startup confirmation could not be delivered', {
         errorType: error instanceof Error ? error.name : 'unknown'
       });
-      await voiceSessionManager.stopSpeaking(guildId, userId, session).catch(cleanupError => {
-        logger.warn('[SpeakCommand] Could not stop the unconfirmed voice session', cleanupError);
-      });
+      await stopUnconfirmed();
+      return;
+    }
+    if (reply === ended || !canGreet()) {
+      await stopUnconfirmed();
+      if (reply === success) {
+        await interaction
+          .editReply(ended)
+          .catch(() =>
+            logger.warn('[SpeakCommand] Could not update the ended voice session reply')
+          );
+      }
       return;
     }
     session.sendGreeting();
