@@ -27,31 +27,30 @@ test('uses the effective driver host and honors verified environment TLS', () =>
     resolvePostgresTransport('postgresql://local/silo?host=db.example.supabase.co').ssl
   ).toEqual({ rejectUnauthorized: true });
   expect(
-    resolvePostgresTransport('postgresql://db.example.test/silo', false, 'verify-full').ssl
+    resolvePostgresTransport('postgresql://db.example.test/silo', false, {
+      PGSSLMODE: 'verify-full'
+    }).ssl
   ).toEqual({ rejectUnauthorized: true });
-  expect(resolvePostgresTransport('postgresql://dev.example.test/silo', false, 'disable').ssl).toBe(
-    false
-  );
+  expect(
+    resolvePostgresTransport('postgresql://dev.example.test/silo', false, { PGSSLMODE: 'disable' })
+      .ssl
+  ).toBe(false);
 });
 
 test('refuses TLS transports when process-wide certificate verification is disabled', () => {
-  const prior = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-  try {
-    for (const url of [
-      'postgresql://db.example.supabase.co/silo',
-      'postgresql://db.example.test/silo?sslmode=require',
-      'postgresql://db.example.test/silo?sslrootcert=local-ca.pem'
-    ]) {
-      expect(() => resolvePostgresTransport(url)).toThrow('server certificate verification');
-    }
-    expect(
-      resolvePostgresTransport('postgresql://db.example.test/silo', false, 'disable').ssl
-    ).toBe(false);
-  } finally {
-    if (prior === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prior;
+  const environment = { NODE_TLS_REJECT_UNAUTHORIZED: '0' };
+  for (const url of [
+    'postgresql://db.example.supabase.co/silo',
+    'postgresql://db.example.test/silo?sslmode=require',
+    'postgresql://db.example.test/silo?sslrootcert=local-ca.pem'
+  ]) {
+    expect(() => resolvePostgresTransport(url, false, environment)).toThrow(
+      'server certificate verification'
+    );
   }
+  expect(
+    resolvePostgresTransport('postgresql://db.example.test/silo', false, environment).ssl
+  ).toBe(false);
 });
 
 test.each(['?ssl=no-verify', '?sslmode=no-verify'])(

@@ -16,12 +16,15 @@ import {
 export function resolvePostgresTransport(
   connectionString: string,
   ssl?: boolean,
-  environmentMode = process.env.PGSSLMODE
+  environment: { PGSSLMODE?: string; NODE_TLS_REJECT_UNAUTHORIZED?: string } = {
+    PGSSLMODE: process.env.PGSSLMODE,
+    NODE_TLS_REJECT_UNAUTHORIZED: process.env.NODE_TLS_REJECT_UNAUTHORIZED
+  }
 ) {
   const url = new URL(connectionString);
   const host = url.searchParams.getAll('host').at(-1) || decodeURIComponent(url.hostname);
   const hostedSupabase = /\.(?:supabase\.co|pooler\.supabase\.com)\.?$/i.test(host);
-  const mode = url.searchParams.getAll('sslmode').at(-1) || environmentMode;
+  const mode = url.searchParams.getAll('sslmode').at(-1) || environment.PGSSLMODE;
   const urlSsl = url.searchParams.getAll('ssl').at(-1);
   const hasCertificate = ['sslcert', 'sslkey', 'sslrootcert'].some(name =>
     Boolean(url.searchParams.getAll(name).at(-1))
@@ -36,7 +39,7 @@ export function resolvePostgresTransport(
     (mode !== 'disable' && hasCertificate) ||
     (urlSsl && urlSsl !== '0')
   ) {
-    if (mode === 'disable' || urlSsl === '0' || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
+    if (mode === 'disable' || urlSsl === '0' || environment.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
       throw new Error('Database TLS requires server certificate verification.');
     }
     url.searchParams.set('sslmode', 'verify-full');
