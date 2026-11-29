@@ -32,11 +32,27 @@ describe('structured image rejection classification', () => {
     });
   });
 
+  test('accepts model-not-found responses whose parameter is null or omitted', () => {
+    const noParam = APIError.generate(
+      404,
+      { error: { code: 'model_not_found' } },
+      undefined,
+      new globalThis.Headers({ 'x-request-id': 'req_synthetic_1' })
+    );
+    for (const error of [imageApiError(404, 'model_not_found', null), noParam]) {
+      expect(classifyOpenAIImageModelRejection(error)?.evidence).toEqual({
+        provider: 'openai',
+        status: 404,
+        code: 'model_not_found',
+        requestId: 'req_synthetic_1'
+      });
+    }
+  });
+
   test.each([
     imageApiError(400, null),
     imageApiError(400, 'content_policy_violation'),
     imageApiError(400, 'model_not_found', 'prompt'),
-    imageApiError(400, 'model_not_found', null),
     imageApiError(404, 'model_not_found', 'model', null),
     imageApiError(404, 'model_not_found', 'model', 'invalid/request'),
     imageApiError(404, 'model_not_found', 'model', 'x'.repeat(129)),
@@ -165,7 +181,7 @@ describe('OpenAIProvider.generateImage error handling', () => {
     (provider as any).client = {
       images: {
         generate: mock(async () => {
-          throw imageApiError(404, 'model_not_found');
+          throw imageApiError(404, 'model_not_found', null);
         })
       }
     };
