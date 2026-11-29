@@ -100,6 +100,30 @@ describe('bounded current-status search', () => {
       `Prior topic: ${topic}\nFollow-up: Is it available yet?`
     );
     expect(currentStatusSearchQuery('Is it available yet?', [])).toBeNull();
+    expect(currentStatusSearchQuery('Is this available now?', [])).toBeNull();
+    for (const followup of [
+      'Has this been released yet?',
+      'Is this no longer available now?',
+      'Has this not already been launched yet?',
+      'Is this actually still available now?',
+      'Is it true that it is available now?',
+      'Is it true that this is not available now?',
+      'Has it been confirmed that they are available now?',
+      'Is it confirmed to be available now?'
+    ]) {
+      expect(currentStatusSearchQuery(followup, [topic])).toBe(
+        `Prior topic: ${topic}\nFollow-up: ${followup}`
+      );
+    }
+    expect(currentStatusSearchQuery('Is this a good idea?', [topic])).toBeNull();
+    const explicit = 'Is this new Firefox release available now?';
+    expect(currentStatusSearchQuery(explicit, [])).toBe(explicit);
+    const embedded = 'Is it true that ExampleOS 5 is available now?';
+    expect(currentStatusSearchQuery(embedded, [])).toBe(embedded);
+    expect(currentStatusSearchQuery(embedded, [topic])).toBe(embedded);
+    const namedDemonstrative = 'Is it true that this new Firefox release is available now?';
+    expect(currentStatusSearchQuery(namedDemonstrative, [topic])).toBe(namedDemonstrative);
+    expect(currentStatusSearchQuery('Is it true that it is available now?', [])).toBeNull();
     const canadaQuestion = 'Is it available now in Canada?';
     const betaQuestion = 'Is it available yet for beta users?';
     expect(
@@ -132,6 +156,21 @@ describe('bounded current-status search', () => {
         'user'
       )
     ).toEqual([topic]);
+  });
+
+  test('returns the fallback when quota admission or settlement outlives shutdown', async () => {
+    const shutdown = new AbortController();
+    const f = fixture({ shutdownSignal: shutdown.signal });
+    const { promise: reachedQuota, resolve } = Promise.withResolvers<void>();
+    f.executeReserved.mockImplementation(async () => {
+      resolve();
+      return new Promise(() => {});
+    });
+    const result = f.lookup(f.input);
+    await reachedQuota;
+    shutdown.abort();
+    expect((await result).searched).toBeFalse();
+    expect(f.searchWeb).not.toHaveBeenCalled();
   });
 
   test('returns a cited answer only after a bounded provider call, quota and final safety', async () => {
