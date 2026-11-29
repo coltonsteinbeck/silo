@@ -95,6 +95,7 @@ describe('SpeakCommand', () => {
       'permission revoked',
       'left channel',
       'left during reservation',
+      'speech in another channel',
       'attempt failed'
     ])('/speak rechecks access after quota admission: %s', async access => {
       const interaction = createVoiceInteraction();
@@ -133,9 +134,10 @@ describe('SpeakCommand', () => {
         flush: async () => {}
       } as unknown as VoiceQuotaJournal;
       const manager = new VoiceSessionManager({
-        joinVoice: (() => {
+        joinVoice: (({ channelId }: { channelId: string }) => {
           activity.push('join');
           return Object.assign(new EventEmitter(), {
+            joinConfig: { channelId },
             state: { status: 'ready' },
             destroy: mock()
           });
@@ -174,7 +176,24 @@ describe('SpeakCommand', () => {
       const priorKey = process.env.OPENAI_API_KEY;
       process.env.OPENAI_API_KEY = 'synthetic-fixture';
       try {
+        if (access === 'speech in another channel') {
+          await manager.joinChannel({
+            id: 'other-channel',
+            guild: interaction.member.voice.channel.guild
+          } as never);
+          activity.length = 0;
+        }
         await new SpeakCommand(mockAdminDb, quota, journal).execute(interaction as never);
+        if (access === 'speech in another channel') {
+          expect(activity).toEqual(['journal', 'reserve']);
+          expect(releaseUnattemptedQuota).toHaveBeenCalledTimes(1);
+          expect(record).not.toHaveBeenCalled();
+          expect(interaction._getReplies()).toContainEqual({
+            content:
+              'A voice conversation is already active in another channel. Join that channel or wait for it to end.'
+          });
+          return;
+        }
         if (access === 'left during reservation') {
           expect(activity).toEqual(['journal', 'reserve']);
           expect(releaseUnattemptedQuota).toHaveBeenCalledTimes(1);

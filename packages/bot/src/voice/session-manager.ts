@@ -42,9 +42,18 @@ const defaultRuntime: VoiceSessionRuntimeDependencies = {
   waitForState: (connection, status, timeoutMs) => entersState(connection, status, timeoutMs)
 };
 
+export class VoiceSessionConflictError extends Error {}
+
+function isReadyInChannel(connection: VoiceConnection, channelId: string): boolean {
+  return (
+    connection.state.status === VoiceConnectionStatus.Ready &&
+    connection.joinConfig.channelId === channelId
+  );
+}
+
 /**
  * Manages voice connections and realtime sessions across guilds.
- * Supports simultaneous multi-speaker conversations in the same channel.
+ * Each guild has one speaker and one subscribed audio player.
  */
 export class VoiceSessionManager {
   private sessions: Map<string, SessionInfo> = new Map(); // guildId -> SessionInfo
@@ -89,7 +98,9 @@ export class VoiceSessionManager {
     }
 
     if (existing) {
-      throw new Error('A voice conversation is already active in another channel.');
+      throw new VoiceSessionConflictError(
+        'A voice conversation is already active in another channel. Join that channel or wait for it to end.'
+      );
     }
 
     const reservation = guildVoiceCoordinator.reserveExclusive(guildId, 'speech', channel.id);
@@ -142,10 +153,12 @@ export class VoiceSessionManager {
       throw new Error('Failed to connect to Discord voice before the timeout.', { cause: error });
     }
 
-    if (this.shuttingDown) {
+    if (this.shuttingDown || !isReadyInChannel(connection, channel.id)) {
       guildVoiceCoordinator.release(guildId, reservation.token);
-      connection.destroy();
-      throw new Error('Voice is shutting down.');
+      if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
+      throw new Error(
+        this.shuttingDown ? 'Voice is shutting down.' : 'Discord voice connection changed channels.'
+      );
     }
 
     // Handle disconnection
@@ -207,9 +220,13 @@ export class VoiceSessionManager {
       throw new Error('No voice connection in this guild. Join a voice channel first.');
     }
 
-    // Check if user already has an active session
-    if (sessionInfo.activeSpeakers.has(userId)) {
-      throw new Error('You already have an active speaking session.');
+    if (sessionInfo.activeSpeakers.size > 0) {
+      throw new VoiceSessionConflictError(
+        'Voice chat already has an active speaker. Wait for that session to end.'
+      );
+    }
+    if (!isReadyInChannel(sessionInfo.connection, sessionInfo.channelId)) {
+      throw new Error('Voice connection changed before speech started.');
     }
 
     let startedAt: number | undefined;
@@ -271,7 +288,11 @@ export class VoiceSessionManager {
     sessionInfo.activeSpeakers.set(userId, speaker);
     try {
       await options?.beforeConnect?.();
-      if (stopping || this.sessions.get(guildId) !== sessionInfo) {
+      if (
+        stopping ||
+        this.sessions.get(guildId) !== sessionInfo ||
+        !isReadyInChannel(sessionInfo.connection, sessionInfo.channelId)
+      ) {
         throw new Error('Voice connection changed before speech started.');
       }
       options?.authorizeConnection?.();
@@ -284,16 +305,26 @@ export class VoiceSessionManager {
       if (
         stopping ||
         this.sessions.get(guildId) !== sessionInfo ||
-        sessionInfo.activeSpeakers.get(userId) !== speaker
+        sessionInfo.activeSpeakers.get(userId) !== speaker ||
+        !isReadyInChannel(sessionInfo.connection, sessionInfo.channelId)
       ) {
         throw new Error('Voice connection stopped before speech started.');
       }
+      realtimeSession.attachConnection(sessionInfo.connection);
       return realtimeSession;
     } catch (error) {
       await speaker.stop().catch(() => {});
       finish();
       throw error;
     }
+  }
+
+  handleBotVoiceState(guildId: string, channelId: string | null): void {
+    const sessionInfo = this.sessions.get(guildId);
+    if (!sessionInfo || sessionInfo.channelId === channelId) return;
+    const { connection } = sessionInfo;
+    this.cleanup(guildId, connection);
+    if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
   }
 
   /**

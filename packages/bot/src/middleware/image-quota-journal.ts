@@ -19,25 +19,32 @@ type PendingImageOutcome =
       status: 400 | 404;
       request_id: string;
     }
-  | { kind: 'actual'; key: string; actual_amount: number };
+  | { kind: 'actual'; key: string; actual_amount: number }
+  | { kind: 'unstarted'; key: string };
 
 const deleteOutcome = {
   rejected: 'DELETE FROM rejections WHERE key = ?',
-  actual: 'DELETE FROM measurements WHERE key = ?'
+  actual: 'DELETE FROM measurements WHERE key = ?',
+  unstarted: 'DELETE FROM starts WHERE key = ?'
 };
 const retryOutcome = {
   rejected: 'UPDATE rejections SET retry_at = ? WHERE key = ?',
-  actual: 'UPDATE measurements SET retry_at = ? WHERE key = ?'
+  actual: 'UPDATE measurements SET retry_at = ? WHERE key = ?',
+  unstarted: 'UPDATE starts SET retry_at = ? WHERE key = ?'
 };
 
 export class ImageQuotaJournal {
   private path?: string;
   private replaying = false;
+  private readonly starting = new Set<string>();
 
   constructor(
     private readonly store: Pick<
       AdminAdapter,
-      'releaseRejectedImageQuotaUsage' | 'recordQuotaUsageActual' | 'commitQuotaUsage'
+      | 'releaseRejectedImageQuotaUsage'
+      | 'recordQuotaUsageActual'
+      | 'commitQuotaUsage'
+      | 'recoverUnstartedImageQuota'
     >,
     private readonly applicationId: string,
     private readonly databaseId: () => Promise<string>,
@@ -73,12 +80,45 @@ export class ImageQuotaJournal {
           key TEXT PRIMARY KEY, actual_amount INTEGER NOT NULL CHECK (actual_amount BETWEEN 1 AND 2147483647),
           retry_at INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS starts (
+          key TEXT PRIMARY KEY, retry_at INTEGER NOT NULL DEFAULT 0,
+          recovering INTEGER NOT NULL DEFAULT 0
+        );
       `);
       return db;
     } catch (error) {
       db.close();
       throw error;
     }
+  }
+
+  beginStart(key: string): void {
+    if (!this.path) throw new Error('Image quota journal was not prepared');
+    const db = openLocalQuotaJournal(this.path);
+    try {
+      db.run('INSERT INTO starts (key) VALUES (?)', [key]);
+      this.starting.add(key);
+    } finally {
+      db.close();
+    }
+  }
+
+  authorizeStart(key: string): void {
+    if (!this.path || !this.starting.has(key)) throw new Error('Image quota start is missing');
+    const db = openLocalQuotaJournal(this.path);
+    try {
+      if (db.run('DELETE FROM starts WHERE key = ? AND recovering = 0', [key]).changes !== 1) {
+        throw new Error('Image quota start is missing');
+      }
+      this.starting.delete(key);
+    } finally {
+      db.close();
+    }
+  }
+
+  cancelStart(key: string): void {
+    this.starting.delete(key);
+    void this.flush();
   }
 
   recordRejected(
@@ -140,18 +180,30 @@ export class ImageQuotaJournal {
       const db = this.open(path);
       try {
         const pending = db
-          .query<PendingImageOutcome, [number, number]>(
+          .query<PendingImageOutcome, [number]>(
             `SELECT 'rejected' AS kind, key, guild, user, status, request_id,
                     NULL AS actual_amount, retry_at, rowid AS entry_order
-               FROM rejections WHERE retry_at <= ?
+               FROM rejections WHERE retry_at <= ?1
              UNION ALL
              SELECT 'actual' AS kind, key, NULL, NULL, NULL, NULL, actual_amount, retry_at, rowid
-               FROM measurements WHERE retry_at <= ?
+               FROM measurements WHERE retry_at <= ?1
+             UNION ALL
+             SELECT 'unstarted' AS kind, key, NULL, NULL, NULL, NULL, NULL, retry_at, rowid
+               FROM starts WHERE retry_at <= ?1
              ORDER BY retry_at, entry_order, kind LIMIT 25`
           )
-          .all(now, now);
+          .all(now)
+          // Exclude in-flight starts before any awaited settlement can authorize them.
+          .filter(row => row.kind !== 'unstarted' || !this.starting.has(row.key));
         for (const row of pending) {
           try {
+            // Claim the start before awaiting the database so a replaced worker cannot dispatch it.
+            if (
+              row.kind === 'unstarted' &&
+              db.run('UPDATE starts SET recovering = 1 WHERE key = ?', [row.key]).changes !== 1
+            ) {
+              continue;
+            }
             await this.settle(row);
             db.run(deleteOutcome[row.kind], [row.key]);
           } catch {
@@ -170,6 +222,12 @@ export class ImageQuotaJournal {
   }
 
   private async settle(row: PendingImageOutcome): Promise<void> {
+    if (row.kind === 'unstarted') {
+      if (!(await this.store.recoverUnstartedImageQuota(row.key))) {
+        throw new Error('Unconfirmed recovery of an unstarted image reservation');
+      }
+      return;
+    }
     if (row.kind === 'rejected') {
       const result = await this.store.releaseRejectedImageQuotaUsage(row.key, row.guild, row.user, {
         status: row.status,

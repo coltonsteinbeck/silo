@@ -34,6 +34,26 @@ test('uses the effective driver host and honors verified environment TLS', () =>
   );
 });
 
+test('refuses TLS transports when process-wide certificate verification is disabled', () => {
+  const prior = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  try {
+    for (const url of [
+      'postgresql://db.example.supabase.co/silo',
+      'postgresql://db.example.test/silo?sslmode=require',
+      'postgresql://db.example.test/silo?sslrootcert=local-ca.pem'
+    ]) {
+      expect(() => resolvePostgresTransport(url)).toThrow('server certificate verification');
+    }
+    expect(
+      resolvePostgresTransport('postgresql://db.example.test/silo', false, 'disable').ssl
+    ).toBe(false);
+  } finally {
+    if (prior === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prior;
+  }
+});
+
 test.each(['?ssl=no-verify', '?sslmode=no-verify'])(
   'rejects insecure TLS URL options %s',
   query => {

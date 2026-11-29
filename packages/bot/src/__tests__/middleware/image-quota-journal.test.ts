@@ -7,6 +7,38 @@ import type { AdminAdapter } from '../../database/admin-adapter';
 import { openLocalQuotaJournal } from '../../database/local-quota-journal';
 import { ImageQuotaJournal } from '../../middleware/image-quota-journal';
 
+test('a restarted worker claims recovery before the previous worker can authorize dispatch', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-image-start-claim-'));
+  const identity = async () => 'fixture-database';
+  const recovering = Promise.withResolvers<void>();
+  const settled = Promise.withResolvers<boolean>();
+  const recover = mock<AdminAdapter['recoverUnstartedImageQuota']>(() => {
+    recovering.resolve();
+    return settled.promise;
+  });
+  const store = {
+    recoverUnstartedImageQuota: recover,
+    releaseRejectedImageQuotaUsage: mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(),
+    recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
+    commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
+  };
+  const original = new ImageQuotaJournal(store, 'app', identity, directory);
+  const restarted = new ImageQuotaJournal(store, 'app', identity, directory);
+  try {
+    await original.prepare();
+    original.beginStart('start');
+    const replay = restarted.flush();
+    await recovering.promise;
+    expect(() => original.authorizeStart('start')).toThrow('Image quota start is missing');
+    settled.resolve(true);
+    await replay;
+    await restarted.flush();
+    expect(recover.mock.calls).toEqual([['start']]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('replays a prior-format rejection after a database outage and restart', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'silo-image-rejection-'));
   const identity = async () => 'fixture-database';
@@ -25,6 +57,7 @@ test('replays a prior-format rejection after a database outage and restart', asy
     idempotent: false
   }));
   const store = {
+    recoverUnstartedImageQuota: mock<AdminAdapter['recoverUnstartedImageQuota']>(),
     releaseRejectedImageQuotaUsage: release,
     recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
     commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()

@@ -1409,6 +1409,16 @@ export class AdminAdapter {
     return result.rows[0]?.settled === true;
   }
 
+  async recoverUnstartedImageQuota(key: string): Promise<boolean> {
+    const query = {
+      text: 'SELECT public.recover_unstarted_image_quota($1) AS settled',
+      values: [key],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query<{ settled: boolean }>(query);
+    return result.rows[0]?.settled === true;
+  }
+
   async recordQuotaUsageActual(idempotencyKey: string, actualAmount: number): Promise<void> {
     const query = {
       text: 'SELECT record_quota_usage_actual($1, $2) AS actual_amount',

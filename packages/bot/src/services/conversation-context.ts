@@ -208,6 +208,8 @@ const IMPLICIT_RELEASE_STATUS =
   /^(?:has|have|is|are|did)\b.{1,180}\b(?:releas(?:e|ed)|launch(?:ed)?|out yet|available yet)\b[?.!]*$/i;
 const CURRENT_STATUS_RECHECK =
   /^(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:check|look|verify|search)(?:\s+(?:that|it|this))?\s+again\s*[?.!]*$/i;
+const TEXT_TASK_REQUEST =
+  /^(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:translate|rewrite|paraphrase|proofread|edit|write|draft|compose)\s+/i;
 
 export function isCurrentDateQuestion(text: string): boolean {
   return CURRENT_DATE_QUESTION.test(text.replace(/\s+/g, ' ').trim());
@@ -218,6 +220,7 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
   if (CURRENT_STATUS_RECHECK.test(normalized)) {
     return !previousUserText || isCurrentStatusQuestion(previousUserText);
   }
+  if (TEXT_TASK_REQUEST.test(normalized)) return false;
   if (
     /\b(?:in|during|back in|from)\s+(?:19|20)\d{2}\b/i.test(normalized) &&
     !/\b(?:yet|now|current(?:ly)?|today)\b/i.test(normalized)

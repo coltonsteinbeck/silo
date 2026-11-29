@@ -12,6 +12,7 @@ const channel = {
 
 const connection = () =>
   Object.assign(new EventEmitter(), {
+    joinConfig: { channelId: channel.id },
     state: { status: VoiceConnectionStatus.Ready },
     destroy: mock(function (this: { state: { status: string } }) {
       this.state = { status: VoiceConnectionStatus.Destroyed };
@@ -110,7 +111,7 @@ describe('VoiceSessionManager guild voice coordination', () => {
       waitForState: mock(async value => value),
       createRealtimeSession: (_apiKey, _userId, options) => {
         providerClosed = options?.onClose;
-        return { connect, disconnect } as never;
+        return { connect, disconnect, attachConnection: mock() } as never;
       }
     });
 
@@ -139,7 +140,8 @@ describe('VoiceSessionManager guild voice coordination', () => {
     const manager = new VoiceSessionManager({
       joinVoice: mock(() => connection()) as never,
       waitForState: mock(async value => value),
-      createRealtimeSession: () => ({ connect: async () => {}, disconnect }) as never
+      createRealtimeSession: () =>
+        ({ connect: async () => {}, disconnect, attachConnection: mock() }) as never
     });
     await manager.joinChannel(channel as never);
     await manager.startSpeaking('guild', 'member', 'synthetic', { onEnd, maxDurationMs: 1 });
@@ -179,37 +181,99 @@ describe('VoiceSessionManager guild voice coordination', () => {
     expect(manager.isUserSpeaking('guild', 'member')).toBe(false);
   });
 
-  test('a speaker cannot become ready after its guild stops owning the session', async () => {
-    const closing = Promise.withResolvers<void>();
-    const connecting = Promise.withResolvers<void>();
-    const ready = Promise.withResolvers<void>();
+  test('a second speaker cannot replace the active subscription or enter quota authorization', async () => {
+    const created = connection();
+    const attachConnection = mock();
+    const connect = mock(async () => {});
+    const disconnect = mock(async () => {});
+    const authorize = mock();
+    const beforeConnect = mock(async () => {});
+    const onEnd = mock();
     const manager = new VoiceSessionManager({
-      joinVoice: mock(() => connection()) as never,
+      joinVoice: mock(() => created) as never,
       waitForState: async value => value,
-      createRealtimeSession: (_key, user) =>
-        (user === 'first'
-          ? { connect: async () => {}, disconnect: () => closing.promise }
-          : {
-              connect: () => {
-                connecting.resolve();
-                return ready.promise;
-              },
-              disconnect: async () => {}
-            }) as never
+      createRealtimeSession: () => ({ connect, disconnect, attachConnection }) as never
     });
     await manager.joinChannel(channel as never);
-    await manager.startSpeaking('guild', 'first', 'synthetic');
-    const starting = manager.startSpeaking('guild', 'second', 'synthetic');
-    await connecting.promise;
-    const leaving = manager.leaveGuild('guild');
-    try {
-      ready.resolve();
-      await expect(starting).rejects.toThrow('Voice connection stopped before speech started');
-    } finally {
-      closing.resolve();
-      await leaving;
-    }
+    const starting = manager.startSpeaking('guild', 'first', 'synthetic', { onEnd });
+    const second = () =>
+      manager.startSpeaking('guild', 'second', 'synthetic', {
+        beforeConnect,
+        authorizeConnection: authorize
+      });
+
+    await expect(second()).rejects.toThrow('already has an active speaker');
+    await starting;
+    await expect(second()).rejects.toThrow('already has an active speaker');
+    expect(beforeConnect).not.toHaveBeenCalled();
+    expect(authorize).not.toHaveBeenCalled();
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(attachConnection.mock.calls).toEqual([[created]]);
+    expect(disconnect).not.toHaveBeenCalled();
+    expect(manager.isUserSpeaking('guild', 'first')).toBe(true);
+
+    manager.handleBotVoiceState('guild', channel.id);
+    expect(created.destroy).not.toHaveBeenCalled();
+    manager.handleBotVoiceState('guild', 'other');
+    expect(created.destroy).toHaveBeenCalledTimes(1);
+    expect(manager.hasSession('guild')).toBe(false);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    expect(guildVoiceCoordinator.getActiveActivity('guild')).toBeNull();
   });
+
+  test('rejects a voice connection moved during its join', async () => {
+    const created = connection();
+    const manager = new VoiceSessionManager({
+      joinVoice: mock(() => created) as never,
+      waitForState: async value => {
+        created.joinConfig.channelId = 'other';
+        return value;
+      }
+    });
+    await expect(manager.joinChannel(channel as never)).rejects.toThrow(
+      'Discord voice connection changed channels'
+    );
+    expect(created.destroy).toHaveBeenCalledTimes(1);
+    expect(manager.hasSession('guild')).toBe(false);
+    expect(guildVoiceCoordinator.getActiveActivity('guild')).toBeNull();
+  });
+
+  test.each(['before provider', 'after provider'] as const)(
+    'stops speech when Discord changes %s connection',
+    async phase => {
+      const created = connection();
+      const authorize = mock();
+      const attachConnection = mock();
+      const onEnd = mock();
+      const connect = mock(async () => {
+        if (phase === 'after provider') created.joinConfig.channelId = 'other';
+      });
+      const manager = new VoiceSessionManager({
+        joinVoice: mock(() => created) as never,
+        waitForState: async value => value,
+        createRealtimeSession: () =>
+          ({ connect, attachConnection, disconnect: async () => {} }) as never
+      });
+      await manager.joinChannel(channel as never);
+
+      await expect(
+        manager.startSpeaking('guild', 'member', 'synthetic', {
+          beforeConnect: async () => {
+            if (phase === 'before provider')
+              created.state.status = VoiceConnectionStatus.Disconnected;
+          },
+          authorizeConnection: authorize,
+          onEnd
+        })
+      ).rejects.toThrow('before speech started');
+      expect(attachConnection).not.toHaveBeenCalled();
+      const authorized = phase === 'after provider' ? 1 : 0;
+      expect(authorize).toHaveBeenCalledTimes(authorized);
+      expect(connect).toHaveBeenCalledTimes(authorized);
+      expect(onEnd).toHaveBeenCalledTimes(authorized);
+      expect(manager.hasSession('guild')).toBe(false);
+    }
+  );
 
   test('the runtime records every active speaker before asynchronous shutdown', async () => {
     const disconnect = mock(async () => 0);
@@ -217,11 +281,16 @@ describe('VoiceSessionManager guild voice coordination', () => {
     const manager = new VoiceSessionManager({
       joinVoice: mock(() => connection()) as never,
       waitForState: mock(async value => value),
-      createRealtimeSession: () => ({ connect: async () => {}, disconnect }) as never
+      createRealtimeSession: () =>
+        ({ connect: async () => {}, disconnect, attachConnection: mock() }) as never
     });
     await manager.joinChannel(channel as never);
     await manager.startSpeaking('guild', 'first', 'synthetic', { onEnd });
-    await manager.startSpeaking('guild', 'second', 'synthetic', { onEnd });
+    await manager.joinChannel({
+      ...channel,
+      guild: { ...channel.guild, id: 'other-guild' }
+    } as never);
+    await manager.startSpeaking('other-guild', 'second', 'synthetic', { onEnd });
 
     manager.shutdown();
 
@@ -230,7 +299,7 @@ describe('VoiceSessionManager guild voice coordination', () => {
     await expect(manager.startSpeaking('guild', 'third', 'synthetic', { onEnd })).rejects.toThrow(
       'Voice is shutting down'
     );
-    await manager.stopSpeaking('guild', 'second');
+    await manager.stopSpeaking('other-guild', 'second');
     expect(onEnd).toHaveBeenCalledTimes(2);
   });
 

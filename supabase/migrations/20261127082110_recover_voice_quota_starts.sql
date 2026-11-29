@@ -3,15 +3,16 @@
 -- was never entered. Otherwise use the reserved amount if no measure exists.
 -- Expiry still leaves unmeasured voice attempts to the journal, which replays
 -- measured usage first and settles abandoned starts from their durable state.
--- To revert, first stop voice admission and drain both journal tables before
--- dropping the new function, and only if this migration committed. Do not
--- discard unsettled journal files. CREATE refuses an existing signature.
-CREATE FUNCTION public.recover_voice_quota_start(p_key TEXT, p_fallback INTEGER)
-RETURNS BOOLEAN
-LANGUAGE plpgsql
-SECURITY INVOKER
-SET search_path = pg_catalog, public
-AS $recover_voice_quota_start$
+-- To revert a committed migration, stop voice admission and drain both
+-- journal tables. Preserve any unsettled journal files. Then run:
+-- BEGIN;
+-- DROP FUNCTION public.recover_voice_quota_start(TEXT, INTEGER);
+-- DELETE FROM public.schema_migrations WHERE filename = '20261127082110_recover_voice_quota_starts.sql';
+-- COMMIT;
+DO $guard$
+DECLARE
+  v_existing regprocedure := pg_catalog.to_regprocedure('public.recover_voice_quota_start(text,integer)');
+  v_source TEXT := $recover_voice_quota_start$
 DECLARE
   v_guild_id TEXT;
   v_usage_date DATE;
@@ -53,6 +54,32 @@ BEGIN
   RETURN TRUE;
 END;
 $recover_voice_quota_start$;
+BEGIN
+  IF v_existing IS NULL THEN
+    EXECUTE pg_catalog.format(
+      'CREATE FUNCTION public.recover_voice_quota_start(p_key TEXT, p_fallback INTEGER)
+       RETURNS BOOLEAN LANGUAGE plpgsql SECURITY INVOKER
+       SET search_path = pg_catalog, public AS %L',
+      v_source
+    );
+  ELSIF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+    WHERE p.oid = v_existing
+      AND p.prosrc = v_source
+      AND p.proargnames = ARRAY['p_key', 'p_fallback']
+      AND p.proallargtypes IS NULL
+      AND p.pronargdefaults = 0
+      AND p.prokind = 'f' AND p.prorettype = 'boolean'::regtype AND NOT p.proretset
+      AND l.lanname = 'plpgsql' AND NOT p.prosecdef AND NOT p.proisstrict
+      AND p.provolatile = 'v' AND p.proparallel = 'u'
+      AND p.proconfig = ARRAY['search_path=pg_catalog, public']
+  ) THEN
+    RAISE EXCEPTION 'Incompatible definition of public.recover_voice_quota_start(text, integer)';
+  END IF;
+END;
+$guard$;
 
 REVOKE EXECUTE ON FUNCTION public.recover_voice_quota_start(TEXT, INTEGER)
 FROM PUBLIC, anon, authenticated;

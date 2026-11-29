@@ -95,7 +95,13 @@ export class QuotaMiddleware {
     permissions: PermissionManager,
     private imageQuotaJournal?: Pick<
       ImageQuotaJournal,
-      'prepare' | 'recordRejected' | 'recordActual' | 'acknowledge'
+      | 'prepare'
+      | 'beginStart'
+      | 'authorizeStart'
+      | 'cancelStart'
+      | 'recordRejected'
+      | 'recordActual'
+      | 'acknowledge'
     >
   ) {
     this.adminDb = adminDb;
@@ -340,6 +346,7 @@ export class QuotaMiddleware {
       try {
         await params.beforeAttempt?.();
         await imageJournal?.prepare();
+        imageJournal?.beginStart(reservation.idempotencyKey);
       } catch (error) {
         try {
           await this.releaseUnattemptedQuota(reservation, 'pre_attempt_check_failed');
@@ -356,7 +363,13 @@ export class QuotaMiddleware {
     }
     try {
       await this.markQuotaAttempted(reservation);
+      // Authorize and invoke the provider in the same turn.
+      imageJournal?.authorizeStart(reservation.idempotencyKey);
     } catch (error) {
+      if (imageJournal) {
+        imageJournal.cancelStart(reservation.idempotencyKey);
+        throw error;
+      }
       try {
         await this.releaseUnattemptedQuota(reservation, 'attempt_transition_failed');
       } catch (releaseError) {

@@ -429,6 +429,101 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('reapplies the voice recovery migration only for a matching function', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const migration = readFileSync(
+      new URL(
+        '../../../../../supabase/migrations/20261127082110_recover_voice_quota_starts.sql',
+        import.meta.url
+      ),
+      'utf8'
+    );
+    try {
+      await client.query('BEGIN');
+      await client.query(migration);
+      await client.query('ALTER FUNCTION public.recover_voice_quota_start(TEXT, INTEGER) STABLE');
+      await expect(client.query(migration)).rejects.toThrow(
+        'Incompatible definition of public.recover_voice_quota_start'
+      );
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
+  test('releases an abandoned image start after the database records the attempt', async () => {
+    const pool = await openPool();
+    const guildId = `quota-image-start-${randomUUID()}`;
+    const userId = `user-${randomUUID()}`;
+    const key = `draw-${randomUUID()}`;
+    const directory = mkdtempSync(join(tmpdir(), 'silo-image-quota-start-'));
+    const store = new AdminAdapter(pool);
+    const journal = () =>
+      new ImageQuotaJournal(store, 'fixture-app', () => store.getVoiceQuotaDatabaseId(), directory);
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      const request = {
+        key,
+        guildId,
+        userId,
+        resource: 'images',
+        requested: 1,
+        minimum: 1
+      } as const;
+      expect((await reserve(pool, request)).allowed).toBe(true);
+      const original = journal();
+      await original.prepare();
+      original.beginStart(key);
+      await lifecycle(pool, 'mark_quota_usage_attempted', key);
+      await pool.query(
+        `UPDATE public.quota_usage_reservations
+         SET created_at = NOW() - interval '2 hours', expires_at = NOW() - interval '1 hour'
+         WHERE idempotency_key = $1`,
+        [key]
+      );
+      await pool.query('SELECT * FROM public.reconcile_expired_quota_reservations()');
+      const restarted = journal();
+      await restarted.flush();
+      const read = async (reservationKey: string) =>
+        (
+          await pool.query(
+            `SELECT r.status, r.reason, r.attempted_at, ut.images_used, gdu.total_images
+             FROM public.quota_usage_reservations r
+             JOIN public.usage_tracking ut USING (guild_id, user_id, usage_date)
+             JOIN public.guild_daily_usage gdu USING (guild_id, usage_date)
+             WHERE r.idempotency_key = $1`,
+            [reservationKey]
+          )
+        ).rows[0];
+      expect(await read(key)).toEqual({
+        status: 'released',
+        reason: 'image_start_cancelled',
+        attempted_at: null,
+        images_used: 0,
+        total_images: 0
+      });
+      expect(await store.recoverUnstartedImageQuota(key)).toBe(true);
+
+      const measuredKey = `${key}:measured`;
+      expect((await reserve(pool, { ...request, key: measuredKey })).allowed).toBe(true);
+      await lifecycle(pool, 'mark_quota_usage_attempted', measuredKey);
+      await store.recordQuotaUsageActual(measuredKey, 1);
+      expect(await store.recoverUnstartedImageQuota(measuredKey)).toBe(false);
+      expect((await read(measuredKey)).status).toBe('attempted');
+      const voiceKey = `${key}:voice`;
+      expect(
+        (await reserve(pool, { ...request, key: voiceKey, resource: 'voice_minutes' })).allowed
+      ).toBe(true);
+      expect(await store.recoverUnstartedImageQuota(voiceKey)).toBe(false);
+    } finally {
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test('replays successful image usage exactly once after expiry', async () => {
     const pool = await openPool();
     const guildId = `quota-image-replay-${randomUUID()}`;

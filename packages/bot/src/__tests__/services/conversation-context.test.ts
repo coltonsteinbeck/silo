@@ -65,6 +65,13 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Check again.', 'Tell me about the 2004 launch')).toBe(false);
     expect(isCurrentStatusQuestion('When did Sample Game launch in 2004?')).toBe(false);
     expect(isCurrentStatusQuestion('Tell me a story about Sample Game')).toBe(false);
+    expect(isCurrentStatusQuestion('Translate "Is Product X available now?" into French.')).toBe(
+      false
+    );
+    expect(
+      isCurrentStatusQuestion('Could you please write a headline using "Available now"?')
+    ).toBe(false);
+    expect(isCurrentStatusQuestion('Is Product X available now?')).toBe(true);
     expect(currentStatusNeedsSource(true)).toContain('/search');
     expect(currentStatusNeedsSource(false)).not.toContain('/search');
     expect(currentStatusNeedsSource(true)).toContain('can’t verify');

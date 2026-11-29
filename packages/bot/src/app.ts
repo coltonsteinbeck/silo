@@ -1036,9 +1036,12 @@ export async function startBot(): Promise<void> {
   });
 
   client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
-    if (!(radioCommand instanceof RadioCommand)) return;
     const guildId = newState.guild.id || oldState.guild.id;
     if (!admitsEvent(guildId)) return;
+    if (newState.id === client.user?.id) {
+      voiceSessionManager.handleBotVoiceState(guildId, newState.channelId);
+    }
+    if (!(radioCommand instanceof RadioCommand)) return;
     const metadataInput = {
       guildId,
       channelId: newState.channelId || oldState.channelId,

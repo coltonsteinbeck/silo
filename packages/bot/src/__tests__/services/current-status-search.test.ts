@@ -158,6 +158,12 @@ describe('bounded current-status search', () => {
     ).toEqual([topic]);
   });
 
+  test('keeps an explicit translation request out of status search', () => {
+    expect(
+      currentStatusSearchQuery('Translate "Is Product X available now?" into French.', [topic])
+    ).toBeNull();
+  });
+
   test('resolves a demonstrative release follow-up against the previous subject', () => {
     const followup = 'Has that come out yet?';
     expect(currentStatusSearchQuery(followup, [topic])).toBe(

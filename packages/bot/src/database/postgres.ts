@@ -23,6 +23,9 @@ export function resolvePostgresTransport(
   const hostedSupabase = /\.(?:supabase\.co|pooler\.supabase\.com)\.?$/i.test(host);
   const mode = url.searchParams.getAll('sslmode').at(-1) || environmentMode;
   const urlSsl = url.searchParams.getAll('ssl').at(-1);
+  const hasCertificate = ['sslcert', 'sslkey', 'sslrootcert'].some(name =>
+    Boolean(url.searchParams.getAll(name).at(-1))
+  );
   if (mode === 'no-verify' || urlSsl === 'no-verify') {
     throw new Error('Database TLS requires server certificate verification.');
   }
@@ -30,10 +33,10 @@ export function resolvePostgresTransport(
     hostedSupabase ||
     ssl ||
     (mode && mode !== 'disable') ||
-    urlSsl === 'true' ||
-    urlSsl === '1'
+    (mode !== 'disable' && hasCertificate) ||
+    (urlSsl && urlSsl !== '0')
   ) {
-    if (mode === 'disable' || urlSsl === '0') {
+    if (mode === 'disable' || urlSsl === '0' || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
       throw new Error('Database TLS requires server certificate verification.');
     }
     url.searchParams.set('sslmode', 'verify-full');

@@ -8,6 +8,7 @@ import {
 import type { Command } from './types';
 import { logger } from '@silo/core';
 import { voiceSessionManager } from '../voice';
+import { VoiceSessionConflictError } from '../voice/session-manager';
 import { areGuildSafeguardsEnabled } from '../security/guild-safeguards';
 import { AdminAdapter } from '../database/admin-adapter';
 import {
@@ -211,7 +212,7 @@ export class SpeakCommand implements Command {
       if (!hasChannelAccess()) throw new Error('The requester lost access to the voice channel.');
 
       // Join the voice channel if not already connected
-      const connection = await voiceSessionManager.joinChannel(voiceChannel);
+      await voiceSessionManager.joinChannel(voiceChannel);
 
       // Start the realtime session for this user with custom instructions
       const voice = interaction.options.getString('voice') || 'alloy';
@@ -247,29 +248,14 @@ export class SpeakCommand implements Command {
         }
       });
 
-      // Configure voice preference and send greeting
-      if (session) {
-        session.attachConnection(connection);
-
-        // Send a greeting message when first speaker joins
-        const activeSpeakers = voiceSessionManager.getActiveSpeakerCount(guildId);
-        if (activeSpeakers === 1) {
-          // First speaker - send welcome greeting
-          session.sendGreeting();
-        }
-      }
-
-      const activeSpeakers = voiceSessionManager.getActiveSpeakerCount(guildId);
-      const speakerInfo =
-        activeSpeakers > 1
-          ? `There are now ${activeSpeakers} active speakers in this channel.`
-          : '';
+      session.sendGreeting();
 
       await interaction.editReply({
-        content: `Voice session started in **${voiceChannel.name}**. Speak naturally and Silo will respond. ${speakerInfo}\n\nUse \`/stopspeaking\` when you're done.`
+        content: `Voice session started in **${voiceChannel.name}**. Speak naturally and Silo will respond.\n\nUse \`/stopspeaking\` when you're done.`
       });
     } catch (error) {
-      logger.error('[SpeakCommand] Error:', error);
+      if (!(error instanceof VoiceSessionConflictError))
+        logger.error('[SpeakCommand] Error:', error);
 
       if (reservation && !providerStarted) {
         if (journaledStart) {
@@ -296,7 +282,10 @@ export class SpeakCommand implements Command {
       }
 
       await interaction.editReply({
-        content: 'Could not start a voice session in this channel. Try again in a moment.'
+        content:
+          error instanceof VoiceSessionConflictError
+            ? error.message
+            : 'Could not start a voice session in this channel. Try again in a moment.'
       });
     }
   }
