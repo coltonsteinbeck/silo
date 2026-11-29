@@ -1,6 +1,22 @@
+import { createHmac } from 'node:crypto';
 import type { Message } from 'discord.js';
 
 const USER_MENTION = /<@!?(\d{15,22})>/g;
+
+export function createConversationLabelSuffix(
+  botToken: string,
+  guildId: string,
+  channelId: string
+): (userId: string) => string {
+  // Channel-scoped aliases let stored text and the current turn agree. Derive
+  // a separate key so no token or Discord ID becomes part of a rendered label.
+  const key = createHmac('sha256', botToken).update('silo:discord-conversation-labels:v1').digest();
+  return userId =>
+    createHmac('sha256', key)
+      .update(JSON.stringify([guildId, channelId, userId]))
+      .digest('hex')
+      .slice(0, 16);
+}
 
 export function readableName(value: string | null | undefined): string {
   const name = Array.from(
@@ -17,7 +33,8 @@ export function readableName(value: string | null | undefined): string {
 
 export function conversationSpeakerLabels(
   messages: readonly { role: string; userId: string; content?: string }[],
-  resolveName: (userId: string) => string | null | undefined
+  resolveName: (userId: string) => string | null | undefined,
+  labelSuffix?: (userId: string) => string
 ): Map<string, string> {
   const ids = new Set<string>();
   for (const { role, userId, content } of messages) {
@@ -25,13 +42,14 @@ export function conversationSpeakerLabels(
     ids.add(userId);
     for (const [, mentionedId] of (content ?? '').matchAll(USER_MENTION)) ids.add(mentionedId!);
   }
-  return distinctReadableNames(ids, resolveName, true);
+  return distinctReadableNames(ids, resolveName, true, labelSuffix);
 }
 
 export function distinctReadableNames(
   userIds: Iterable<string>,
   resolveName: (userId: string) => string | null | undefined,
-  labelUnknown = false
+  labelUnknown = false,
+  labelSuffix?: (userId: string) => string
 ): Map<string, string> {
   const labels = new Map<string, string>();
   const nameCounts = new Map<string, number>();
@@ -40,6 +58,10 @@ export function distinctReadableNames(
     const key = name.toLowerCase();
     labels.set(id, name);
     nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+  if (labelSuffix) {
+    for (const [id, name] of labels) labels.set(id, name + ' #' + labelSuffix(id));
+    return labels;
   }
   let speaker = 0;
   for (const userId of [...labels.keys()].sort()) {
@@ -64,12 +86,13 @@ export function renderHistoricalUserMentions(
 /** Render only Discord-resolved user mentions; keep IDs in message metadata. */
 export function renderReadableUserMentions(
   content: string,
-  message?: Pick<Message<boolean>, 'mentions'>
+  message?: Pick<Message<boolean>, 'mentions'>,
+  labelSuffix?: (userId: string) => string
 ): string {
   const names = readableMentionNames(content, message);
   return renderHistoricalUserMentions(
     content,
-    distinctReadableNames(names.keys(), id => names.get(id))
+    distinctReadableNames(names.keys(), id => names.get(id), false, labelSuffix)
   );
 }
 

@@ -299,3 +299,62 @@ test('shutdown persists memory-only outcomes beyond the periodic replay batch', 
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('shutdown saves an outcome while the periodic PostgreSQL settlement is blocked', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-provider-drain-busy-'));
+  const identity = async () => 'database';
+  const started = Promise.withResolvers<void>();
+  const blocked = Promise.withResolvers<never>();
+  const release = mock<AdminAdapter['releaseRejectedImageQuotaUsage']>()
+    .mockImplementationOnce(() => {
+      started.resolve();
+      return blocked.promise;
+    })
+    .mockImplementation(async key => ({
+      idempotencyKey: key,
+      status: 'released',
+      reservedAmount: 1,
+      actualAmount: null,
+      usageDate: '2026-01-01',
+      idempotent: false
+    }));
+  const store = {
+    recoverUnstartedProviderQuota: mock<AdminAdapter['recoverUnstartedProviderQuota']>(),
+    settleAuthorizedProviderQuota: mock<AdminAdapter['settleAuthorizedProviderQuota']>(),
+    releaseRejectedImageQuotaUsage: release,
+    recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
+    commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
+  };
+  const journal = new ProviderQuotaJournal(store, 'app', identity, directory);
+  try {
+    await journal.prepare();
+    chmodSync(directory, 0o755);
+    expect(() =>
+      journal.recordRejected('pending', 'guild', 'user', {
+        provider: 'openai',
+        status: 404,
+        code: 'model_not_found',
+        requestId: 'req_fixture'
+      })
+    ).toThrow();
+    const periodic = journal.flush();
+    await started.promise;
+    chmodSync(directory, 0o700);
+    const controller = new AbortController();
+    const shutdown = journal.drainOnShutdown(controller.signal);
+    controller.abort();
+    expect(release).toHaveBeenCalledTimes(1);
+    blocked.reject(new Error('database unavailable'));
+    await Promise.all([periodic, shutdown]);
+
+    await new ProviderQuotaJournal(store, 'app', identity, directory).flush();
+    expect(release).toHaveBeenCalledTimes(2);
+    expect(release).toHaveBeenLastCalledWith('pending', 'guild', 'user', {
+      status: 404,
+      code: 'model_not_found',
+      requestId: 'req_fixture'
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

@@ -27,8 +27,15 @@
 
 Keep the schema and migration history in place during an application-only rollback. Preserve unknown image attempts for evidence-based review. Keep the image expiry guard during a schema rollback until every unmeasured attempt has an explicit disposition. SQL expiry only settles a journaled attempt when a measurement exists. Separately, a durable authorization record permits replay to charge the reserved quota for text, video, or vision after expiry when measured usage is unavailable. Authorization can survive a crash immediately before dispatch.
 
-The quota journal namespace depends on the database's singleton identity. When provisioning an additional quota backend login, grant that login `SELECT` on `public.voice_quota_database_identity` and `EXECUTE` on `public.recover_voice_quota_start(text, integer)` alongside its existing quota permissions. Use the same namespace after restoring the database when the existing journal must be replayed.
+The quota journal namespace depends on the database's singleton identity. Use the same namespace after restoring the database when the existing journal must be replayed.
 
-Provision the backend login's grants and row policies for the usage tables and quota routines. Verify a reservation and settlement using that login in a disposable database before using it to run Silo.
+When provisioning a login after the identity migration, grant the following privileges to the login or an inherited backend role. Replace `quota_backend` with the configured database role.
+
+```sql
+GRANT SELECT ON TABLE public.voice_quota_database_identity TO quota_backend;
+GRANT EXECUTE ON FUNCTION public.recover_voice_quota_start(text, integer) TO quota_backend;
+```
+
+Provision the backend login's grants and row policies for the usage tables and quota routines. Verify identity lookup, a reservation, and recovery using that login in a disposable database before using it to run Silo. If the identity migration reports public or API access, inspect the table and column grants and role memberships. Remove the unintended access through an operator-reviewed change before retrying.
 
 Voice quota starts at authorized provider dispatch. An attempt rejected after dispatch can still consume the one-minute minimum. Failures before authorization release the reservation without a debit.

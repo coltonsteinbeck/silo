@@ -251,6 +251,18 @@ export class ProviderQuotaJournal {
 
   async drainOnShutdown(signal: AbortSignal): Promise<void> {
     this.closing = true;
+    // A periodic settlement can outlive shutdown. Save its outcome locally
+    // if the journal has recovered, while leaving its PostgreSQL work in flight.
+    for (const [key, row] of this.deferred) {
+      if (signal.aborted) return;
+      if (!this.settlingDeferred.has(key)) continue;
+      try {
+        this.persist(row);
+        this.deferred.delete(key);
+      } catch {
+        // The existing settlement still owns this outcome.
+      }
+    }
     await this.flushDeferred(() => signal.aborted, true);
     await this.replaying;
     if (!signal.aborted) await this.replay(Date.now(), signal);

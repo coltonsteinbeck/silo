@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import type { Message } from 'discord.js';
 import {
   conversationSpeakerLabels,
+  createConversationLabelSuffix,
   readableMessageAuthor,
   readableName,
   renderHistoricalUserMentions,
@@ -43,6 +44,34 @@ test('live mentions distinguish colliding display names consistently when reorde
   });
   expect(renderReadableUserMentions(`<@${SECOND_ID}> and <@${FIRST_ID}>`, message)).toBe(
     'user “Alex #2” and user “Alex #1”'
+  );
+});
+
+test('a shared channel alias follows the same person across different mention groups', () => {
+  const third = '3'.repeat(17);
+  const message = mentionMessage({
+    [FIRST_ID]: { username: 'first', displayName: 'Alex' },
+    [SECOND_ID]: { username: 'second', displayName: 'Alex' },
+    [third]: { username: 'third', displayName: 'Alex' }
+  });
+  const suffix = createConversationLabelSuffix('fixture-key', 'guild', 'channel');
+  const firstTurn = renderReadableUserMentions(
+    `<@${FIRST_ID}> and <@${SECOND_ID}>`,
+    message,
+    suffix
+  );
+  const secondTurn = renderReadableUserMentions(`<@${SECOND_ID}> and <@${third}>`, message, suffix);
+  const author = conversationSpeakerLabels(
+    [{ role: 'user', userId: SECOND_ID }],
+    () => 'Alex',
+    suffix
+  );
+  expect(secondTurn.split(' and ')[0]).toBe(firstTurn.split(' and ')[1]);
+  expect(secondTurn).toContain(author.get(SECOND_ID)!);
+  expect(secondTurn).not.toContain(SECOND_ID);
+  expect(suffix(FIRST_ID)).not.toBe(suffix(SECOND_ID));
+  expect(suffix(SECOND_ID)).not.toBe(
+    createConversationLabelSuffix('fixture-key', 'guild', 'other-channel')(SECOND_ID)
   );
 });
 

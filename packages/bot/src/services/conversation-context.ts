@@ -212,7 +212,11 @@ const TEXT_TASK_REQUEST =
   /^(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:translate|rewrite|paraphrase|proofread|edit|write|draft|compose)\s+/i;
 
 export function isLinkedPageContextRequest(text: string): boolean {
-  return /\bhttps?:\/\/\S+/i.test(text) && /\b(summari[sz]e|read|explain|review)\b/i.test(text);
+  const urlPattern = /\bhttps?:\/\/\S+/gi;
+  return (
+    urlPattern.test(text) &&
+    /\b(summari[sz]e|read|explain|review)\b/i.test(text.replace(urlPattern, ' '))
+  );
 }
 
 export function isCurrentDateQuestion(text: string): boolean {

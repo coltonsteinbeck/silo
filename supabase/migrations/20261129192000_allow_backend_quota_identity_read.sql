@@ -37,13 +37,25 @@ CREATE POLICY voice_quota_existing_backend_read ON public.voice_quota_database_i
     AND has_function_privilege(current_user, 'public.commit_quota_usage(text,integer)', 'EXECUTE')
   );
 
-REVOKE ALL ON TABLE public.voice_quota_database_identity FROM PUBLIC;
-
 DO $quota_identity_acl$
 DECLARE
   v_role NAME;
   v_backend RECORD;
 BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM (
+      SELECT COALESCE(relacl, acldefault('r', relowner)) AS privileges
+      FROM pg_class WHERE oid = 'public.voice_quota_database_identity'::regclass
+      UNION ALL
+      SELECT attacl FROM pg_attribute
+      WHERE attrelid = 'public.voice_quota_database_identity'::regclass AND attacl IS NOT NULL
+    ) existing_acl
+    CROSS JOIN LATERAL aclexplode(existing_acl.privileges) grant_acl
+    WHERE grant_acl.grantee = 0
+  ) THEN
+    RAISE EXCEPTION 'Unexpected PUBLIC access to the quota journal identity';
+  END IF;
   FOR v_backend IN
     SELECT oid, rolname FROM pg_roles
     WHERE rolname NOT IN ('anon', 'authenticated', 'authenticator')
@@ -66,9 +78,10 @@ BEGIN
   FOR v_role IN SELECT rolname FROM pg_roles
     WHERE rolname IN ('anon', 'authenticated', 'authenticator')
   LOOP
-    EXECUTE format('REVOKE ALL ON TABLE public.voice_quota_database_identity FROM %I', v_role);
-    IF has_table_privilege(v_role, 'public.voice_quota_database_identity', 'SELECT')
-       OR has_any_column_privilege(v_role, 'public.voice_quota_database_identity', 'SELECT')
+    IF has_table_privilege(v_role, 'public.voice_quota_database_identity',
+         'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+       OR has_any_column_privilege(v_role, 'public.voice_quota_database_identity',
+         'SELECT, INSERT, UPDATE, REFERENCES')
        OR has_function_privilege(v_role, 'public.recover_voice_quota_start(text,integer)', 'EXECUTE') THEN
       RAISE EXCEPTION 'Unexpected API access to the quota journal identity';
     END IF;

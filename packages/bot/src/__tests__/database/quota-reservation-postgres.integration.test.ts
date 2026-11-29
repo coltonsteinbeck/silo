@@ -271,6 +271,47 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('quota admission times out in PostgreSQL without leaving a reservation', async () => {
+    const pool = await openPool();
+    const lock = await pool.connect();
+    const guildId = 'admission-timeout-' + randomUUID();
+    const key = randomUUID();
+    const request = {
+      idempotencyKey: key,
+      guildId,
+      userId: 'image-user',
+      roleTier: 'member',
+      resource: 'images',
+      requestedAmount: 1,
+      minimumAmount: 1
+    } as const;
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      await lock.query('BEGIN');
+      await lock.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('silo:quota-reservation:' || $1, 0))",
+        [key]
+      );
+      const admin = new AdminAdapter(pool);
+      await expect(admin.reserveQuotaUsage(request)).rejects.toMatchObject({ code: '57014' });
+      await lock.query('ROLLBACK');
+      const rows = await pool.query(
+        'SELECT 1 FROM quota_usage_reservations WHERE idempotency_key = $1',
+        [key]
+      );
+      expect(rows.rowCount).toBe(0);
+      expect(await admin.reserveQuotaUsage(request)).toMatchObject({
+        allowed: true,
+        status: 'reserved'
+      });
+    } finally {
+      await lock.query('ROLLBACK');
+      lock.release();
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
+    }
+  }, 15_000);
+
   test('recovers abandoned voice starts and preserves a lease-loss measurement', async () => {
     const pool = await openPool();
     const directory = mkdtempSync(join(tmpdir(), 'silo-voice-start-'));
@@ -931,6 +972,42 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         `SELECT has_table_privilege('anon', 'public.voice_quota_database_identity', 'SELECT') AS can_read`
       );
       expect(api.rows).toEqual([{ can_read: false }]);
+      await client.query(`
+        CREATE ROLE silo_quota_backend_late_fixture NOLOGIN INHERIT;
+        GRANT silo_quota_backend_fixture TO silo_quota_backend_late_fixture;
+        SET LOCAL ROLE silo_quota_backend_late_fixture;
+      `);
+      expect((await client.query(sql)).rows).toEqual(expected);
+      expect(
+        (
+          await client.query(`
+        SELECT has_function_privilege(current_user,
+          'public.recover_voice_quota_start(text, integer)', 'EXECUTE') AS allowed
+      `)
+        ).rows
+      ).toEqual([{ allowed: true }]);
+      await client.query('RESET ROLE');
+
+      const authenticator = await client.query(
+        "SELECT 1 FROM pg_roles WHERE rolname = 'authenticator'"
+      );
+      if (authenticator.rowCount === 0) await client.query('CREATE ROLE authenticator NOLOGIN');
+      await client.query(
+        'GRANT SELECT (database_id) ON public.voice_quota_database_identity TO authenticator'
+      );
+      await client.query('SAVEPOINT pre_existing_acl');
+      await expect(client.query(migration)).rejects.toThrow(
+        'Unexpected API access to the quota journal identity'
+      );
+      await client.query('ROLLBACK TO SAVEPOINT pre_existing_acl');
+      expect(
+        (
+          await client.query(`
+        SELECT has_column_privilege('authenticator',
+          'public.voice_quota_database_identity', 'database_id', 'SELECT') AS preserved
+      `)
+        ).rows
+      ).toEqual([{ preserved: true }]);
     } finally {
       await client.query('ROLLBACK');
       client.release();

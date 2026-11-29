@@ -31,7 +31,9 @@ const VOICE_PARTICIPATION_PERMISSIONS = [
 ];
 const BOT_VOICE_UNAVAILABLE =
   'Silo needs View Channel, Connect, and Speak permissions and must be unmuted and undeafened.';
-class BotVoiceParticipationError extends Error {}
+const REQUESTER_VOICE_UNAVAILABLE =
+  'Ask a moderator to remove your server mute or deafen before using /speak.';
+class VoiceParticipationError extends Error {}
 
 export class SpeakCommand implements Command {
   public readonly data = new SlashCommandBuilder()
@@ -113,6 +115,7 @@ export class SpeakCommand implements Command {
     const hasChannelAccess = () =>
       member.voice.channelId === voiceChannel.id &&
       voiceChannel.permissionsFor(interaction.user)?.has(VOICE_PARTICIPATION_PERMISSIONS);
+    const requesterCanSpeakAndHear = () => !member.voice.serverMute && !member.voice.serverDeaf;
     const botCanParticipate = () => {
       const bot = voiceChannel.guild.members.me;
       return Boolean(
@@ -133,13 +136,19 @@ export class SpeakCommand implements Command {
       });
       return;
     }
+    if (!requesterCanSpeakAndHear()) {
+      await interaction.editReply({ content: REQUESTER_VOICE_UNAVAILABLE });
+      return;
+    }
     if (!botCanParticipate()) {
       await interaction.editReply({ content: BOT_VOICE_UNAVAILABLE });
       return;
     }
     const requireParticipation = () => {
       requireChannelAccess();
-      if (!botCanParticipate()) throw new BotVoiceParticipationError(BOT_VOICE_UNAVAILABLE);
+      if (!requesterCanSpeakAndHear())
+        throw new VoiceParticipationError(REQUESTER_VOICE_UNAVAILABLE);
+      if (!botCanParticipate()) throw new VoiceParticipationError(BOT_VOICE_UNAVAILABLE);
     };
 
     const guildId = interaction.guildId!;
@@ -209,6 +218,7 @@ export class SpeakCommand implements Command {
         safeguardsEnabled
       );
 
+      requireParticipation();
       const admission = await quota.reserveQuota({
         operationKey: `discord:${interaction.id}:speak`,
         guildId,
@@ -262,7 +272,7 @@ export class SpeakCommand implements Command {
       });
     } catch (error) {
       const expectedError =
-        error instanceof VoiceSessionConflictError || error instanceof BotVoiceParticipationError;
+        error instanceof VoiceSessionConflictError || error instanceof VoiceParticipationError;
       if (!expectedError) logger.error('[SpeakCommand] Error:', error);
 
       if (reservation && !providerStarted) {
@@ -302,6 +312,7 @@ export class SpeakCommand implements Command {
     const canGreet = () =>
       voiceSessionManager.isUserSpeaking(guildId, userId, session) &&
       hasChannelAccess() &&
+      requesterCanSpeakAndHear() &&
       botCanParticipate();
     const stopUnconfirmed = () =>
       voiceSessionManager.stopSpeaking(guildId, userId, session).catch(error =>

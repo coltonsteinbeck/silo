@@ -1385,25 +1385,49 @@ export class AdminAdapter {
     requestedAmount: number;
     minimumAmount: number;
   }): Promise<QuotaReservationRow> {
-    const query = {
-      text: 'SELECT * FROM reserve_quota_usage($1, $2, $3, $4, $5, $6, $7)',
-      values: [
-        params.idempotencyKey,
-        params.guildId,
-        params.userId,
-        params.roleTier,
-        params.resource,
-        params.requestedAmount,
-        params.minimumAmount
-      ],
-      query_timeout: QUOTA_QUERY_TIMEOUT_MS
-    };
-    const result = await this.pool.query(query);
-
-    if (!result.rows[0]) {
-      throw new Error('Quota reservation returned no result');
+    const client = await this.pool.connect();
+    const controlTimeout = { query_timeout: QUOTA_QUERY_TIMEOUT_MS };
+    let transactionStarted = false;
+    let discardClient = false;
+    try {
+      await client.query({ text: 'BEGIN', ...controlTimeout });
+      transactionStarted = true;
+      await client.query({
+        text: "SELECT set_config('statement_timeout', $1, true)",
+        values: [String(QUOTA_QUERY_TIMEOUT_MS)],
+        ...controlTimeout
+      });
+      // Wait for the server's result so a client timer cannot abandon a live reservation.
+      const result = await client.query(
+        'SELECT * FROM public.reserve_quota_usage($1, $2, $3, $4, $5, $6, $7)',
+        [
+          params.idempotencyKey,
+          params.guildId,
+          params.userId,
+          params.roleTier,
+          params.resource,
+          params.requestedAmount,
+          params.minimumAmount
+        ]
+      );
+      if (!result.rows[0]) throw new Error('Quota reservation returned no result');
+      const reservation = mapQuotaReservationRow(result.rows[0]);
+      await client.query('COMMIT');
+      return reservation;
+    } catch (error) {
+      if (transactionStarted) {
+        try {
+          await client.query({ text: 'ROLLBACK', ...controlTimeout });
+        } catch {
+          discardClient = true;
+        }
+      } else {
+        discardClient = true;
+      }
+      throw error;
+    } finally {
+      client.release(discardClient);
     }
-    return mapQuotaReservationRow(result.rows[0]);
   }
 
   async markQuotaUsageAttempted(

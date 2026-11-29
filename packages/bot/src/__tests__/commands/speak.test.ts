@@ -30,7 +30,7 @@ function createVoiceInteraction() {
     id: 'fixture-member',
     permissions: { has: () => true },
     roles: { cache: new Map() },
-    voice: { channel: voice, channelId: voice.id }
+    voice: { channel: voice, channelId: voice.id, serverMute: false, serverDeaf: false }
   };
   return {
     ...createMockInteraction({ guildId: voice.guild.id, userId: member.id, member }),
@@ -120,6 +120,24 @@ describe('SpeakCommand', () => {
         join.mockRestore();
       }
     });
+
+    test.each(['serverMute', 'serverDeaf'] as const)(
+      'denies a requester with %s before using quota',
+      async restriction => {
+        const interaction = createVoiceInteraction();
+        interaction.member.voice[restriction] = true;
+        const reserveQuota = mock(async () => {});
+        await new SpeakCommand(mockAdminDb, { reserveQuota } as unknown as QuotaMiddleware).execute(
+          interaction as never
+        );
+        expect(interaction._getReplies()).toEqual([
+          {
+            content: 'Ask a moderator to remove your server mute or deafen before using /speak.'
+          }
+        ]);
+        expect(reserveQuota).not.toHaveBeenCalled();
+      }
+    );
 
     test.each([
       'allowed',

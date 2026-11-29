@@ -134,6 +134,7 @@ import {
 import { resolveReplyContext } from './services/reply-context';
 import {
   conversationSpeakerLabels,
+  createConversationLabelSuffix,
   renderHistoricalUserMentions,
   renderReadableUserMentions
 } from './services/readable-mentions';
@@ -1265,9 +1266,15 @@ export async function startBot(): Promise<void> {
           });
 
           const botMentionPattern = new RegExp(`<@!?${botUserId}>`, 'g');
+          const mentionLabelSuffix = createConversationLabelSuffix(
+            config.discord.token,
+            guildId,
+            message.channelId
+          );
           const userContent = renderReadableUserMentions(
             message.content.replace(botMentionPattern, '').trim(),
-            message
+            message,
+            mentionLabelSuffix
           );
           const imageAttachments = message.attachments.filter(
             att => att.contentType?.startsWith('image/') && att.size <= 20 * 1024 * 1024
@@ -2023,13 +2030,17 @@ export async function startBot(): Promise<void> {
             );
           }
 
-          const speakerLabels = conversationSpeakerLabels(historyForPrompt, userId => {
-            const historicalMember =
-              userId === message.author.id ? member : message.guild?.members.cache.get(userId);
-            return (
-              historicalMember?.displayName || message.client.users.cache.get(userId)?.username
-            );
-          });
+          const speakerLabels = conversationSpeakerLabels(
+            historyForPrompt,
+            userId => {
+              const historicalMember =
+                userId === message.author.id ? member : message.guild?.members.cache.get(userId);
+              return (
+                historicalMember?.displayName || message.client.users.cache.get(userId)?.username
+              );
+            },
+            mentionLabelSuffix
+          );
           const messages = historyForPrompt.map(msg => {
             if (msg.role !== 'user') {
               return { role: msg.role, content: sanitizeDiscordMassMentions(msg.content) };

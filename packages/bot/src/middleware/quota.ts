@@ -1001,7 +1001,11 @@ export class QuotaMiddleware {
     if (usageType === 'voice_minutes' && denialCode === 'role_disabled') {
       return 'Voice features require Trusted role or higher. Ask an admin for access.';
     }
-    if (usageType === 'images' && denialCode === 'role_disabled') {
+    if (
+      usageType === 'images' &&
+      (denialCode === 'role_disabled' ||
+        (denialCode === 'insufficient_quota' && detail?.userLimit === 0))
+    ) {
       return 'Image generation is unavailable for your role. Ask a server admin for access.';
     }
     if (usageType === 'images' && denialCode === 'insufficient_quota' && detail) {

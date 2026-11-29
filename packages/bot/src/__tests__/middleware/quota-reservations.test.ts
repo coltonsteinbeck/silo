@@ -206,6 +206,7 @@ describe('QuotaMiddleware', () => {
       });
     });
     test.each([
+      [1, 0, 0, 'unavailable for your role'],
       [2, 1, 1, 'full daily allowance is 1'],
       [2, 5, 1, 'only 1 remain under the daily limits']
     ])(
