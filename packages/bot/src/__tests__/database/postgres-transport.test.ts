@@ -35,6 +35,19 @@ test('rejects certificate settings when the environment explicitly disables TLS'
   ).toThrow('certificate settings conflict');
 });
 
+test('retains client authentication when serializing the settlement target', () => {
+  const client = new Client({
+    host: 'db.example.test',
+    ssl: { rejectUnauthorized: true, cert: 'fixture-certificate', key: 'fixture-key' }
+  });
+  expect(JSON.parse(JSON.stringify(client.ssl))).not.toHaveProperty('key');
+  expect(JSON.parse(JSON.stringify(getPostgresClientTarget(client))).ssl).toEqual({
+    rejectUnauthorized: true,
+    cert: 'fixture-certificate',
+    key: 'fixture-key'
+  });
+});
+
 test('enforces verified PostgreSQL TLS and preserves an explicit certificate path', () => {
   const options = resolvePostgresTransport(
     'postgresql://db.example.test/silo?sslmode=require&sslrootcert=local-ca.pem',

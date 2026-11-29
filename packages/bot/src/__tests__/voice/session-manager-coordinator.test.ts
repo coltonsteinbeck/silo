@@ -109,6 +109,23 @@ describe('VoiceSessionManager guild voice coordination', () => {
     }
   );
 
+  test('destroys a failed join once its reservation has expired without a successor', async () => {
+    const created = connection();
+    const waiting = Promise.withResolvers<void>();
+    const manager = new VoiceSessionManager({
+      joinVoice: mock(() => created) as never,
+      waitForState: async value => {
+        await waiting.promise;
+        return value;
+      }
+    });
+    const starting = manager.joinChannel(channel as never);
+    guildVoiceCoordinator.clear();
+    waiting.resolve();
+    await expect(starting).rejects.toThrow('ownership changed');
+    expect(created.destroy).toHaveBeenCalledTimes(1);
+  });
+
   test('committed speech session remains reusable and releases on leave', async () => {
     const created = connection();
     const joinVoice = mock(() => created);

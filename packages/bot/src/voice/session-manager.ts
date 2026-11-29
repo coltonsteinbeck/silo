@@ -128,8 +128,9 @@ export class VoiceSessionManager {
       throw error;
     }
     const abandon = () => {
+      const released = guildVoiceCoordinator.release(guildId, reservation.token);
       if (
-        guildVoiceCoordinator.release(guildId, reservation.token) &&
+        (released || !guildVoiceCoordinator.getActiveActivity(guildId)) &&
         connection.state.status !== VoiceConnectionStatus.Destroyed
       ) {
         connection.destroy();

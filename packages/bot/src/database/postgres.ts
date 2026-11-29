@@ -1,4 +1,4 @@
-import { Pool, PoolClient, type Client } from 'pg';
+import { Pool, PoolClient, type Client, type ClientConfig } from 'pg';
 import { readFileSync, readdirSync, existsSync, statSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import {
@@ -25,7 +25,11 @@ export function assertSessionLeaseTarget({ host, port }: Pick<Client, 'host' | '
 
 export function getPostgresClientTarget(client: Client) {
   const { host, port, user, password, database, ssl } = client;
-  return { host, port, user, password, database, ssl };
+  const transport = ssl as ClientConfig['ssl'];
+  // node-postgres hides the TLS key from object enumeration.
+  const workerSsl =
+    transport && typeof transport === 'object' ? { ...transport, key: transport.key } : transport;
+  return { host, port, user, password, database, ssl: workerSsl };
 }
 
 export function resolvePostgresTransport(
