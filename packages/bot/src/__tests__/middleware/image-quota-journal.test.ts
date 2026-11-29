@@ -263,3 +263,39 @@ test('shutdown retries confirmed provider outcomes without waiting for their ret
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('shutdown persists memory-only outcomes beyond the periodic replay batch', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-provider-drain-backlog-'));
+  const identity = async () => 'database';
+  const commit = mock<AdminAdapter['commitQuotaUsage']>(async (key, amount) => ({
+    idempotencyKey: key,
+    status: 'committed',
+    reservedAmount: 1,
+    actualAmount: amount,
+    usageDate: '2026-01-01',
+    idempotent: false
+  }));
+  const store = {
+    recoverUnstartedProviderQuota: mock<AdminAdapter['recoverUnstartedProviderQuota']>(),
+    settleAuthorizedProviderQuota: mock<AdminAdapter['settleAuthorizedProviderQuota']>(),
+    releaseRejectedImageQuotaUsage: mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(),
+    recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(async () => {}),
+    commitQuotaUsage: commit
+  };
+  const journal = new ProviderQuotaJournal(store, 'app', identity, directory);
+  try {
+    await journal.prepare();
+    chmodSync(directory, 0o755);
+    for (let index = 0; index < 26; index++) {
+      expect(() => journal.recordActual(`outcome-${index}`, 1)).toThrow();
+    }
+    chmodSync(directory, 0o700);
+    await journal.drainOnShutdown(new AbortController().signal);
+    const restarted = new ProviderQuotaJournal(store, 'app', identity, directory);
+    await restarted.flush();
+    expect(commit).toHaveBeenCalledTimes(26);
+    expect(commit).toHaveBeenCalledWith('outcome-25', 1);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

@@ -258,7 +258,7 @@ export class ProviderQuotaJournal {
     const stopped = () => (closingSignal ? closingSignal.aborted : this.closing);
     try {
       const path = await this.resolvePath();
-      await this.flushDeferred(stopped);
+      await this.flushDeferred(stopped, Boolean(closingSignal));
       if (stopped()) return;
       if (!existsSync(path)) {
         if (closingSignal) logger.info('No provider quota journal requires replay');
@@ -371,8 +371,9 @@ export class ProviderQuotaJournal {
     }
   }
 
-  private async flushDeferred(stopped: () => boolean): Promise<void> {
-    for (const [key, row] of [...this.deferred.entries()].slice(0, REPLAY_BATCH_SIZE)) {
+  private async flushDeferred(stopped: () => boolean, drain: boolean): Promise<void> {
+    const batch = [...this.deferred.entries()];
+    for (const [key, row] of drain ? batch : batch.slice(0, REPLAY_BATCH_SIZE)) {
       if (stopped()) return;
       if (this.deferred.get(key) !== row) continue;
       try {

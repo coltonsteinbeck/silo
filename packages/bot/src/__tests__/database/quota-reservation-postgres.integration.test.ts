@@ -851,6 +851,8 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       const expected = (await client.query(sql)).rows;
       await client.query(`
         CREATE ROLE silo_quota_backend_fixture NOLOGIN;
+        CREATE ROLE silo_quota_monitor_fixture NOLOGIN;
+        GRANT pg_read_all_data TO silo_quota_monitor_fixture;
         GRANT USAGE ON SCHEMA public TO silo_quota_backend_fixture;
         GRANT SELECT, UPDATE ON public.quota_usage_reservations TO silo_quota_backend_fixture;
         GRANT EXECUTE ON FUNCTION public.commit_quota_usage(text, integer) TO silo_quota_backend_fixture;
@@ -858,6 +860,14 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       await client.query(migration);
       await client.query('SET LOCAL ROLE silo_quota_backend_fixture');
       expect((await client.query(sql)).rows).toEqual(expected);
+      const recovery = await client.query(`
+        SELECT has_function_privilege(current_user,
+          'public.recover_voice_quota_start(text, integer)', 'EXECUTE') AS allowed
+      `);
+      expect(recovery.rows).toEqual([{ allowed: true }]);
+      await client.query('RESET ROLE');
+      await client.query('SET LOCAL ROLE silo_quota_monitor_fixture');
+      expect((await client.query(sql)).rows).toEqual([]);
       await client.query('RESET ROLE');
       const api = await client.query(
         `SELECT has_table_privilege('anon', 'public.voice_quota_database_identity', 'SELECT') AS can_read`

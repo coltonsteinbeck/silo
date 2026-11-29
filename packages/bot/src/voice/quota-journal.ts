@@ -21,6 +21,7 @@ export class VoiceQuotaJournal {
   private readonly unjournaled = new Map<string, number>();
   private readonly active = new Set<string>();
   private readonly ownedMeasurements = new Set<string>();
+  private readonly settlements = new Map<string, { minutes: number; done: Promise<void> }>();
   private replaying?: Promise<void>;
   private closing = false;
 
@@ -179,6 +180,18 @@ export class VoiceQuotaJournal {
   }
 
   private async commit(key: string, minutes: number): Promise<void> {
+    const existing = this.settlements.get(key);
+    if (existing) {
+      if (existing.minutes !== minutes)
+        throw new ConflictingMeasurement('Conflicting voice settlement');
+      return existing.done;
+    }
+    const done = this.commitMeasurement(key, minutes).finally(() => this.settlements.delete(key));
+    this.settlements.set(key, { minutes, done });
+    return done;
+  }
+
+  private async commitMeasurement(key: string, minutes: number): Promise<void> {
     const result = await this.store.commitQuotaUsage(key, minutes, COMMIT_TIMEOUT_MS);
     if (
       result.idempotencyKey !== key ||
@@ -207,7 +220,7 @@ export class VoiceQuotaJournal {
 
   async drainOnShutdown(signal: AbortSignal): Promise<void> {
     this.closing = true;
-    await this.replaying;
+    // Memory-only measurements must start before unrelated durable lookups finish.
     await this.flushUnjournaled(signal);
     if (this.unjournaled.size) {
       logger.warn('Voice measurements still require recovery after shutdown', {
@@ -261,6 +274,7 @@ export class VoiceQuotaJournal {
           try {
             await this.commit(key, minutes);
           } catch (error) {
+            if (this.closing) return;
             const reservation = await this.store.getVoiceQuotaReservation(key);
             if (reservation?.status === 'attempted') throw error;
             if (reservation?.status !== 'committed' || reservation.actualAmount !== minutes) {

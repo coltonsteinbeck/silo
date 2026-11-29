@@ -97,7 +97,7 @@ test('retries ambiguous acknowledgements for the same amount, then removes the j
   ]);
 });
 
-test('shutdown joins active replay and settles a new memory-only voice measurement', async () => {
+test('shutdown settles a new memory-only measurement before unrelated replay finishes', async () => {
   const entered = Promise.withResolvers<void>();
   const finishReplay = Promise.withResolvers<void>();
   const commit = mock(async (key: string, minutes: number) => {
@@ -128,9 +128,10 @@ test('shutdown joins active replay and settles a new memory-only voice measureme
   chmodSync(directory, 0o755);
   journal.record('late', 2);
   const drain = journal.drainOnShutdown(new AbortController().signal);
-  expect(commit).toHaveBeenCalledTimes(1);
+  await drain;
+  expect(commit).toHaveBeenCalledTimes(2);
   finishReplay.resolve();
-  await Promise.all([replay, drain]);
+  await replay;
   expect(commit.mock.calls.map(([key, minutes]) => [key, minutes])).toEqual([
     ['first', 1],
     ['late', 2]

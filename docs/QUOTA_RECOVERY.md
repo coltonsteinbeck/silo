@@ -13,4 +13,4 @@
 
 Keep the schema and migration history in place during an application-only rollback. Unknown image dispatches have no confirmed rejection or measurement. They are retained for evidence-based review. An expired authorized text, video, or vision dispatch can settle against its original quota reservation when billing cannot be determined.
 
-The quota journal namespace depends on the database's singleton identity. When provisioning an additional backend login, grant that login `SELECT` on `public.voice_quota_database_identity` alongside its existing quota permissions. Use the same namespace after restoring the database when the existing journal must be replayed.
+The quota journal namespace depends on the database's singleton identity. When provisioning an additional quota backend login, grant that login `SELECT` on `public.voice_quota_database_identity` and `EXECUTE` on `public.recover_voice_quota_start(text, integer)` alongside its existing quota permissions. Use the same namespace after restoring the database when the existing journal must be replayed.
