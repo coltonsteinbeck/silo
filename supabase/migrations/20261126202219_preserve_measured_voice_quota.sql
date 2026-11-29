@@ -1,10 +1,11 @@
 -- Voice settlement can arrive after an outage from the runtime journal.
 -- Keep expired voice attempts pending until an actual amount is available.
--- To revert the routines, first pause new voice starts and drain the journal.
--- Confirm no attempted voice reservations still need a terminal measurement.
--- Restore only the two CREATE OR REPLACE FUNCTION statements from
--- 20261125234019_settle_rejected_image_reservations.sql and delete the ledger
--- entry in the same transaction before committing:
+-- Application rollback keeps the expiry routines, identity, and migration ledger.
+-- To clear this migration from the ledger, pause voice admission and drain the
+-- journal. First roll back the later provider-attempt guard migration
+-- 20261129164803 so replay of this file cannot overwrite its expiry rules.
+-- The immediately preceding migration defined the same expiry routines, so
+-- retain them and delete this ledger entry in one transaction:
 -- DELETE FROM public.schema_migrations WHERE filename = '20261126202219_preserve_measured_voice_quota.sql';
 -- Keep the identity row so a later deployment can reopen the same journal.
 

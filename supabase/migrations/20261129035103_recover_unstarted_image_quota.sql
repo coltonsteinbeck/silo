@@ -1,7 +1,9 @@
 -- The image journal writes a start before the attempt transition and removes
 -- it before dispatch. Recovery is safe only for those durable start entries.
 -- To revert a committed migration, stop image admission and drain the image
--- journal, preserving any unsettled entries. Then run:
+-- journal, preserving any unsettled entries. Roll back the provider recovery
+-- wrapper from 20261129164803 first. Keep this helper while that wrapper is
+-- installed so image starts can still replay. Then run:
 -- BEGIN;
 -- DROP FUNCTION public.recover_unstarted_image_quota(TEXT);
 -- DELETE FROM public.schema_migrations WHERE filename = '20261129035103_recover_unstarted_image_quota.sql';
