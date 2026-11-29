@@ -54,6 +54,29 @@ async function runDiscordCheck(server: HealthServer): Promise<void> {
 }
 
 describe('HealthServer Discord health notifications', () => {
+  test('samples Discord after the database probe completes', async () => {
+    let started = false;
+    const client = { isReady: () => true, ws: { ping: 25 }, guilds: { cache: new Map() } };
+    const db = {
+      pool: {},
+      healthCheck: async () => {
+        started = true;
+        return true;
+      }
+    };
+    const server = new HealthServer(
+      client as never,
+      db as never,
+      3000,
+      () => true,
+      () => started
+    );
+    const status = await (
+      server as unknown as { getHealthStatus: () => Promise<unknown> }
+    ).getHealthStatus();
+    expect(status).toMatchObject({ status: 'healthy', discord: { ready: true, ping: 25 } });
+  });
+
   test('health requires a held runtime lease in addition to Discord and database readiness', async () => {
     let held = true;
     const client = { isReady: () => true, ws: { ping: 25 }, guilds: { cache: new Map() } };

@@ -496,7 +496,75 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           })
         ).toBeCloseTo(0.0685, 6);
       }
+      const receipts = await pool.query(`
+        SELECT receipt.applied_rate = to_jsonb(rate) AS matches
+          FROM app_private.pricing_migration_receipts receipt
+          JOIN public.provider_pricing rate ON rate.id = receipt.rate_id
+         WHERE receipt.migration_name = '20261129165058_seed_openai_flare_token_pricing.sql'
+      `);
+      expect(receipts.rows).toEqual([{ matches: true }, { matches: true }]);
     } finally {
+      await pool.end();
+    }
+  });
+
+  test('prices analytics at the event date and retains unknown costs in the summary', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const store = new AdminAdapter(client as unknown as Pool);
+    const guildId = `unknown-cost-${randomUUID()}`;
+    const model = 'gpt-image-2.5-flare';
+    const event = {
+      guildId,
+      userId: `user-${randomUUID()}`,
+      eventType: 'command',
+      command: 'draw',
+      provider: 'openai',
+      model,
+      success: true
+    } as const;
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `
+        INSERT INTO public.provider_pricing (provider, model, effective_from, image_cost)
+        VALUES ('openai', $1, DATE '2099-01-01', 0.123)
+      `,
+        [model]
+      );
+      expect(
+        await store.calculateEventCost({
+          provider: 'openai',
+          model,
+          inputTokens: 1100,
+          imageInputTokens: 1000,
+          outputTokens: 2000,
+          images: 1,
+          occurredAt: new Date('2026-11-29T00:00:00Z')
+        })
+      ).toBeCloseTo(0.0685, 6);
+      await store.logEvent(event);
+      await store.logEvent({
+        ...event,
+        inputTokens: 1100,
+        imageInputTokens: 1000,
+        outputTokens: 2000
+      });
+      expect(await store.getGuildCostAggregate(guildId)).toMatchObject({
+        images: 2,
+        totalCost: 0.0685,
+        imageCostUsd: 0.0685,
+        unknownCostEvents: 1
+      });
+      await store.upsertGuildCostSummary(guildId);
+      const summary = await client.query(
+        'SELECT image_cost_usd, unknown_cost_events FROM public.guild_cost_summary WHERE guild_id = $1',
+        [guildId]
+      );
+      expect(summary.rows).toEqual([{ image_cost_usd: '0.0685', unknown_cost_events: '1' }]);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
       await pool.end();
     }
   });
@@ -564,6 +632,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       await client.query(`
         UPDATE public.provider_pricing
         SET image_input_cost_per_1k = NULL,
+            effective_to = DATE '2026-12-31',
             input_cost_per_1k = CASE WHEN model = 'gpt-image-2.5-flare' THEN 0.005 ELSE 0.011 END
         WHERE provider = 'openai' AND model IN ('gpt-image-2.5-flare', 'gpt-image-2.5-flare-2026-09-08')
       `);
@@ -577,6 +646,12 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         { model: 'gpt-image-2.5-flare', image_input_cost_per_1k: '0.008000' },
         { model: 'gpt-image-2.5-flare-2026-09-08', image_input_cost_per_1k: null }
       ]);
+      const receipt = await client.query(`
+        SELECT applied_rate->>'effective_to' AS effective_to, applied_rate->'image_cost' AS image_cost
+          FROM app_private.pricing_migration_receipts
+         WHERE migration_name = '20261129173836_backfill_standard_flare_image_input_rates.sql'
+      `);
+      expect(receipt.rows).toEqual([{ effective_to: '2026-12-31', image_cost: null }]);
     } finally {
       await client.query('ROLLBACK');
       client.release();

@@ -561,7 +561,7 @@ export class PostgresAdapter implements DatabaseAdapter {
           logger.warn('Failed to release migration advisory lock', unlockError);
         }
 
-        client.release();
+        client.release(true);
       }
     }
   }

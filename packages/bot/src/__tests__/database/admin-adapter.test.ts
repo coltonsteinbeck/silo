@@ -112,6 +112,7 @@ describe('AdminAdapter cost helpers', () => {
     const cost = await adapter.calculateEventCost({
       provider: 'openai',
       model: 'gpt-4o',
+      occurredAt: new Date('2026-10-21T23:30:00-04:00'),
       inputTokens: 1000,
       outputTokens: 500,
       images: 2,
@@ -119,7 +120,7 @@ describe('AdminAdapter cost helpers', () => {
     });
 
     expect(pool.query).toHaveBeenCalledTimes(1);
-    expect(pool.query.mock.calls[0]?.[1]).toEqual(['openai', 'gpt-4o']);
+    expect(pool.query.mock.calls[0]?.[1]).toEqual(['openai', 'gpt-4o', '2026-10-22']);
     expect(cost).toBeCloseTo(0.37); // 0.01 + 0.01 + 0.2 + 0.15
   });
 

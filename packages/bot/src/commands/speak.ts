@@ -67,18 +67,18 @@ export class SpeakCommand implements Command {
       });
       return;
     }
+    await interaction.deferReply({ ephemeral: true });
     const selectedChannel = interaction.options.getChannel('channel');
 
     // Determine which voice channel to use
     let voiceChannel;
     if (selectedChannel) {
       // User specified a channel - fetch full channel from guild to get voiceAdapterCreator
-      const fetchedChannel = await interaction.guild!.channels.fetch(selectedChannel.id);
+      const fetchedChannel = await interaction.guild?.channels
+        .fetch(selectedChannel.id)
+        .catch(() => null);
       if (!fetchedChannel) {
-        await interaction.reply({
-          content: 'Could not find the specified channel.',
-          ephemeral: true
-        });
+        await interaction.editReply({ content: 'Could not find the specified channel.' });
         return;
       }
       voiceChannel = fetchedChannel;
@@ -89,19 +89,15 @@ export class SpeakCommand implements Command {
 
     // Check if user is in a voice channel (if no channel specified)
     if (!voiceChannel) {
-      await interaction.reply({
-        content: 'You need to be in a voice channel or specify a channel to join.',
-        ephemeral: true
+      await interaction.editReply({
+        content: 'You need to be in a voice channel or specify a channel to join.'
       });
       return;
     }
 
     // Check if it's a valid voice channel type
     if (voiceChannel.type !== ChannelType.GuildVoice) {
-      await interaction.reply({
-        content: 'Please select a regular voice channel.',
-        ephemeral: true
-      });
+      await interaction.editReply({ content: 'Please select a regular voice channel.' });
       return;
     }
 
@@ -118,9 +114,8 @@ export class SpeakCommand implements Command {
       if (!hasChannelAccess()) throw new Error('The requester lost access to the voice channel.');
     };
     if (!hasChannelAccess()) {
-      await interaction.reply({
-        content: 'Join the voice channel with View Channel, Connect, and Speak permissions first.',
-        ephemeral: true
+      await interaction.editReply({
+        content: 'Join the voice channel with View Channel, Connect, and Speak permissions first.'
       });
       return;
     }
@@ -130,9 +125,8 @@ export class SpeakCommand implements Command {
 
     // Check if user is already speaking
     if (voiceSessionManager.isUserSpeaking(guildId, userId)) {
-      await interaction.reply({
-        content: 'You already have an active voice session. Use `/stopspeaking` to end it first.',
-        ephemeral: true
+      await interaction.editReply({
+        content: 'You already have an active voice session. Use `/stopspeaking` to end it first.'
       });
       return;
     }
@@ -140,21 +134,19 @@ export class SpeakCommand implements Command {
     const quota = this.quotaMiddleware;
     const journal = this.voiceQuotaJournal;
     if (!quota || !journal) {
-      await interaction.reply({ content: 'Voice quota is unavailable.', ephemeral: true });
+      await interaction.editReply({ content: 'Voice quota is unavailable.' });
       return;
     }
 
     try {
-      journal.assertReady();
+      await journal.assertReady();
     } catch {
       logger.error('Voice quota journal is unavailable');
-      await interaction.reply({ content: 'Voice quota is unavailable.', ephemeral: true });
+      await interaction.editReply({ content: 'Voice quota is unavailable.' });
       return;
     }
 
-    await interaction.deferReply({ ephemeral: true });
-
-    const hadExistingGuildSession = voiceSessionManager.hasSession(guildId);
+    let rollbackUnusedConnection: (() => Promise<void>) | undefined;
     let reservation: QuotaReservationRow | undefined;
     let journaledStart = false;
     let providerStarted = false;
@@ -212,7 +204,9 @@ export class SpeakCommand implements Command {
       requireChannelAccess();
 
       // Join the voice channel if not already connected
-      await voiceSessionManager.joinChannel(voiceChannel);
+      await voiceSessionManager.joinChannel(voiceChannel, rollback => {
+        rollbackUnusedConnection = rollback;
+      });
 
       // Start the realtime session for this user with custom instructions
       const voice = interaction.options.getString('voice') || 'alloy';
@@ -263,12 +257,8 @@ export class SpeakCommand implements Command {
         }
       }
 
-      if (
-        !hadExistingGuildSession &&
-        voiceSessionManager.hasSession(guildId) &&
-        voiceSessionManager.getActiveSpeakerCount(guildId) === 0
-      ) {
-        await voiceSessionManager.leaveGuild(guildId).catch(cleanupError => {
+      if (rollbackUnusedConnection) {
+        await rollbackUnusedConnection().catch(cleanupError => {
           logger.warn(
             '[SpeakCommand] Failed to roll back an unused voice connection',
             cleanupError

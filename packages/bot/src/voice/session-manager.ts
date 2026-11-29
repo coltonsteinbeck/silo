@@ -87,7 +87,10 @@ export class VoiceSessionManager {
   /**
    * Join a voice channel and prepare for realtime sessions
    */
-  async joinChannel(channel: VoiceBasedChannel): Promise<VoiceConnection> {
+  async joinChannel(
+    channel: VoiceBasedChannel,
+    onCreated?: (rollbackIfUnused: () => Promise<void>) => void
+  ): Promise<VoiceConnection> {
     if (this.shuttingDown) throw new Error('Voice is shutting down.');
     const guildId = channel.guild.id;
 
@@ -199,6 +202,11 @@ export class VoiceSessionManager {
       this.cleanup(guildId, connection);
     });
 
+    onCreated?.(async () => {
+      if (this.sessions.get(guildId) === sessionInfo && sessionInfo.activeSpeakers.size === 0) {
+        await this.leaveGuild(guildId);
+      }
+    });
     return connection;
   }
 

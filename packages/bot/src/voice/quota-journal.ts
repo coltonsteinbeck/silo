@@ -17,6 +17,7 @@ class ConflictingMeasurement extends Error {}
 
 export class VoiceQuotaJournal {
   private path?: string;
+  private resolvingPath?: Promise<string>;
   private readonly unjournaled = new Map<string, number>();
   private readonly active = new Set<string>();
   private readonly ownedMeasurements = new Set<string>();
@@ -73,8 +74,20 @@ export class VoiceQuotaJournal {
     }
   }
 
-  assertReady(): void {
-    if (!this.path) void this.flush();
+  private async resolvePath(): Promise<string> {
+    if (this.path) return this.path;
+    const lookup = (this.resolvingPath ??= Promise.resolve()
+      .then(() => (typeof this.databaseId === 'function' ? this.databaseId() : this.databaseId))
+      .then(databaseId => (this.path = this.pathFor(databaseId))));
+    try {
+      return await lookup;
+    } finally {
+      if (this.resolvingPath === lookup) this.resolvingPath = undefined;
+    }
+  }
+
+  async assertReady(): Promise<void> {
+    await this.resolvePath();
     this.open().close();
   }
 
@@ -183,12 +196,8 @@ export class VoiceQuotaJournal {
     this.draining = true;
     let db: Database | undefined;
     try {
-      if (!this.path) {
-        const databaseId =
-          typeof this.databaseId === 'function' ? await this.databaseId() : this.databaseId;
-        this.path = this.pathFor(databaseId);
-      }
-      if (!this.unjournaled.size && !existsSync(this.path)) return;
+      const path = await this.resolvePath();
+      if (!this.unjournaled.size && !existsSync(path)) return;
       for (const [key, minutes] of [...this.unjournaled].slice(0, REPLAY_BATCH_SIZE)) {
         try {
           this.record(key, minutes);
@@ -205,7 +214,7 @@ export class VoiceQuotaJournal {
           });
         }
       }
-      if (!existsSync(this.path)) return;
+      if (!existsSync(path)) return;
       const journal = this.open();
       db = journal;
       const pending = journal

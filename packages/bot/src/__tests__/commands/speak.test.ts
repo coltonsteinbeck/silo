@@ -75,8 +75,24 @@ describe('SpeakCommand', () => {
       const interaction = createVoiceInteraction();
       Object.assign(interaction.member.voice.channel, { type: ChannelType.GuildStageVoice });
       await command.execute(interaction as never);
+      expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
       expect(interaction._getReplies()).toEqual([
-        { content: 'Please select a regular voice channel.', ephemeral: true }
+        { content: 'Please select a regular voice channel.' }
+      ]);
+    });
+
+    test('defers privately before fetching an explicitly selected channel', async () => {
+      const interaction = createVoiceInteraction();
+      interaction.options.getChannel.mockReturnValue({ id: 'selected-channel' });
+      const fetch = mock(async () => {
+        expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+        return null;
+      });
+      Object.assign(interaction, { guild: { channels: { fetch } } });
+      await command.execute(interaction as never);
+      expect(fetch).toHaveBeenCalledWith('selected-channel');
+      expect(interaction._getReplies()).toEqual([
+        { content: 'Could not find the specified channel.' }
       ]);
     });
 
@@ -84,17 +100,16 @@ describe('SpeakCommand', () => {
       const reserveQuota = mock(async () => {});
       const quota = { reserveQuota } as unknown as QuotaMiddleware;
       const journal = {
-        assertReady: () => {
+        assertReady: mock(async () => {
+          expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
           throw new Error('journal unavailable');
-        }
+        })
       } as unknown as VoiceQuotaJournal;
       const join = spyOn(voiceSessionManager, 'joinChannel');
+      const interaction = createVoiceInteraction();
       try {
-        const interaction = createVoiceInteraction();
         await new SpeakCommand(mockAdminDb, quota, journal).execute(interaction as never);
-        expect(interaction._getReplies()).toEqual([
-          { content: 'Voice quota is unavailable.', ephemeral: true }
-        ]);
+        expect(interaction._getReplies()).toEqual([{ content: 'Voice quota is unavailable.' }]);
         expect(reserveQuota).not.toHaveBeenCalled();
         expect(join).not.toHaveBeenCalled();
       } finally {
@@ -107,6 +122,7 @@ describe('SpeakCommand', () => {
       'permission revoked',
       'left channel',
       'left during reservation',
+      'other request joined during reservation',
       'left during connection',
       'speech in another channel',
       'attempt failed'
@@ -117,6 +133,12 @@ describe('SpeakCommand', () => {
       const quota = {
         reserveQuota: async () => {
           activity.push('reserve');
+          if (access === 'other request joined during reservation') {
+            await manager.joinChannel({
+              id: 'other-channel',
+              guild: interaction.member.voice.channel.guild
+            } as never);
+          }
           if (access === 'left during reservation')
             interaction.member.voice.channelId = 'another-channel';
           return {
@@ -202,8 +224,16 @@ describe('SpeakCommand', () => {
           activity.length = 0;
         }
         await new SpeakCommand(mockAdminDb, quota, journal).execute(interaction as never);
-        if (access === 'speech in another channel') {
-          expect(activity).toEqual(['journal', 'reserve']);
+        if (
+          access === 'speech in another channel' ||
+          access === 'other request joined during reservation'
+        ) {
+          expect(activity).toEqual(
+            access === 'speech in another channel'
+              ? ['journal', 'reserve']
+              : ['journal', 'reserve', 'join']
+          );
+          expect(manager.hasSession(interaction.guildId)).toBe(true);
           expect(releaseUnattemptedQuota).toHaveBeenCalledTimes(1);
           expect(record).not.toHaveBeenCalled();
           expect(interaction._getReplies()).toContainEqual({

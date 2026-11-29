@@ -6,13 +6,19 @@ export function resolveCommandSyncMode(
   rawMode: string | undefined,
   appEnvironment: string,
   nodeEnvironment: string | undefined,
-  expectedGuildId: string | undefined
+  expectedGuildId: string | undefined,
+  deploymentEnvironment: string
 ): CommandSyncMode {
   if (rawMode === undefined || rawMode === '') return 'legacy';
   if (rawMode !== 'none' && rawMode !== 'guild-only') {
     throw new Error('Invalid Discord command sync mode');
   }
-  if (appEnvironment !== 'development' || nodeEnvironment !== 'development' || !expectedGuildId) {
+  if (
+    appEnvironment !== 'development' ||
+    nodeEnvironment !== 'development' ||
+    deploymentEnvironment !== 'development' ||
+    !expectedGuildId
+  ) {
     throw new Error('Scoped Discord command sync requires an explicit development guild');
   }
   return rawMode;

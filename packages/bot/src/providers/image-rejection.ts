@@ -24,7 +24,7 @@ export function classifyOpenAIImageModelRejection(
   if (!(error instanceof APIError)) return null;
   if (error.status !== 400 && error.status !== 404) return null;
   if (error.code !== 'model_not_found') return null;
-  if (error.param != null && error.param !== 'model') return null;
+  if (error.param !== 'model') return null;
   if (!error.requestID || !/^[A-Za-z0-9_-]{1,128}$/.test(error.requestID)) return null;
   return new ImageModelRejectedBeforeGenerationError({
     provider: 'openai',

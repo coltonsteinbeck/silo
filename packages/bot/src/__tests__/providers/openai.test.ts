@@ -6,22 +6,27 @@ import {
   ImageModelRejectedBeforeGenerationError
 } from '../../providers/image-rejection';
 
-function imageApiError(status: number, code: string | null, param: string | null = 'model') {
+function imageApiError(
+  status: number,
+  code: string | null,
+  param: string | null = 'model',
+  requestId: string | null = 'req_synthetic_1'
+) {
   return APIError.generate(
     status,
     { error: { code, param, message: 'synthetic rejection' } },
     undefined,
-    new globalThis.Headers({ 'x-request-id': 'req_synthetic_1' })
+    new globalThis.Headers(requestId === null ? undefined : { 'x-request-id': requestId })
   );
 }
 
 describe('structured image rejection classification', () => {
-  test('accepts only a correlated model-not-found response', () => {
-    const rejected = classifyOpenAIImageModelRejection(imageApiError(400, 'model_not_found'));
+  test.each([400, 404])('accepts a correlated model-not-found response with status %d', status => {
+    const rejected = classifyOpenAIImageModelRejection(imageApiError(status, 'model_not_found'));
     expect(rejected).toBeInstanceOf(ImageModelRejectedBeforeGenerationError);
     expect(rejected?.evidence).toEqual({
       provider: 'openai',
-      status: 400,
+      status,
       code: 'model_not_found',
       requestId: 'req_synthetic_1'
     });
@@ -31,7 +36,12 @@ describe('structured image rejection classification', () => {
     imageApiError(400, null),
     imageApiError(400, 'content_policy_violation'),
     imageApiError(400, 'model_not_found', 'prompt'),
+    imageApiError(400, 'model_not_found', null),
+    imageApiError(404, 'model_not_found', 'model', null),
+    imageApiError(404, 'model_not_found', 'model', 'invalid/request'),
+    imageApiError(404, 'model_not_found', 'model', 'x'.repeat(129)),
     imageApiError(429, 'model_not_found'),
+    imageApiError(500, 'model_not_found'),
     new Error('400 The model does not exist')
   ])('does not infer non-generation from prose or other errors', error => {
     expect(classifyOpenAIImageModelRejection(error)).toBeNull();

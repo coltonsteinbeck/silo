@@ -16,17 +16,21 @@ export function readableName(value: string | null | undefined): string {
 }
 
 export function conversationSpeakerLabels(
-  messages: readonly { role: string; userId: string }[],
+  messages: readonly { role: string; userId: string; content?: string }[],
   resolveName: (userId: string) => string | null | undefined
 ): Map<string, string> {
   const labels = new Map<string, string>();
   const nameCounts = new Map<string, number>();
-  for (const { role, userId } of messages) {
-    if (role !== 'user' || labels.has(userId)) continue;
-    const name = readableName(resolveName(userId));
-    const key = name.toLowerCase();
-    labels.set(userId, name);
-    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  for (const { role, userId, content } of messages) {
+    if (role !== 'user') continue;
+    const ids = [userId, ...Array.from((content ?? '').matchAll(USER_MENTION), match => match[1]!)];
+    for (const id of ids) {
+      if (labels.has(id)) continue;
+      const name = readableName(resolveName(id));
+      const key = name.toLowerCase();
+      labels.set(id, name);
+      nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+    }
   }
   let speaker = 0;
   for (const [userId, name] of labels) {
@@ -35,6 +39,16 @@ export function conversationSpeakerLabels(
     }
   }
   return labels;
+}
+
+export function renderHistoricalUserMentions(
+  content: string,
+  labels: ReadonlyMap<string, string>
+): string {
+  return content.replace(
+    USER_MENTION,
+    (_mention, userId: string) => `user “${labels.get(userId) ?? 'someone'}”`
+  );
 }
 
 /** Render only Discord-resolved user mentions; keep IDs in message metadata. */

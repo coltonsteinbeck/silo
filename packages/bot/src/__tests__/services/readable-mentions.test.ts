@@ -4,6 +4,7 @@ import {
   conversationSpeakerLabels,
   readableMessageAuthor,
   readableName,
+  renderHistoricalUserMentions,
   renderReadableUserMentions
 } from '../../services/readable-mentions';
 
@@ -22,6 +23,17 @@ test('disambiguates repeated display names without emitting Discord IDs', () => 
     id => (id === 'unknown' ? undefined : id === 'unique' ? 'Jordan' : 'Alex')
   );
   expect([...labels.values()]).toEqual(['Alex #1', 'Alex #2', 'someone #3', 'Jordan']);
+});
+
+test('legacy mentions share the speaker labels across history without exposing their IDs', () => {
+  const content = `Contact <@${FIRST_ID}> or <@!${SECOND_ID}>. user “Jordan” has read this.`;
+  const labels = conversationSpeakerLabels(
+    [{ role: 'user', userId: FIRST_ID, content }],
+    () => undefined
+  );
+  expect(renderHistoricalUserMentions(content, labels)).toBe(
+    'Contact user “someone #1” or user “someone #2”. user “Jordan” has read this.'
+  );
 });
 
 function mentionMessage(

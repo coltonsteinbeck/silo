@@ -111,6 +111,46 @@ test('a restarted worker claims recovery before the previous worker can authoriz
   }
 });
 
+test('replay releases confirmed unstarted work and retains the unresolved dispatch receipt', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-provider-dispatch-'));
+  const identity = async () => 'fixture-database';
+  const recover = mock(async (_key: string) => true);
+  const store = {
+    recoverUnstartedProviderQuota: recover,
+    releaseRejectedImageQuotaUsage: mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(),
+    recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
+    commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
+  };
+  try {
+    const first = new ProviderQuotaJournal(store, 'app', identity, directory);
+    await first.prepare();
+    first.beginStart('unstarted');
+    first.beginStart('dispatch-uncertain');
+    first.authorizeStart('dispatch-uncertain');
+    const restarted = new ProviderQuotaJournal(store, 'app', identity, directory);
+    await restarted.flush();
+    expect(recover.mock.calls).toEqual([['unstarted']]);
+
+    const namespace = createHash('sha256')
+      .update(JSON.stringify(['app', 'fixture-database']))
+      .digest('hex');
+    const db = openLocalQuotaJournal(join(directory, `image-rejections-${namespace}.sqlite`));
+    try {
+      const receipts = () => db.query('SELECT key FROM authorized_starts').all();
+      expect(receipts()).toEqual([{ key: 'dispatch-uncertain' }]);
+      restarted.recordActual('dispatch-uncertain', 2);
+      expect(receipts()).toEqual([]);
+      expect(db.query('SELECT key, actual_amount FROM measurements').all()).toEqual([
+        { key: 'dispatch-uncertain', actual_amount: 2 }
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('replays a prior-format rejection after a database outage and restart', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'silo-image-rejection-'));
   const identity = async () => 'fixture-database';

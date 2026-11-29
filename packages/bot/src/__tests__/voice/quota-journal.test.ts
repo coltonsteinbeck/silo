@@ -125,7 +125,7 @@ test('failed abandoned starts back off so later reservations are recovered', asy
   expect(recover.mock.calls.map(([key]) => key)).toEqual(blocked);
 });
 
-test('rejects a journal directory that is open to other accounts', () => {
+test('rejects a journal directory that is open to other accounts', async () => {
   chmodSync(directory, 0o755);
   const journal = new VoiceQuotaJournal(
     {
@@ -139,7 +139,7 @@ test('rejects a journal directory that is open to other accounts', () => {
     database,
     directory
   );
-  expect(() => journal.assertReady()).toThrow('must be private');
+  await expect(journal.assertReady()).rejects.toThrow('must be private');
 });
 
 test('a failed identity read blocks voice until a later refresh succeeds', async () => {
@@ -162,11 +162,25 @@ test('a failed identity read blocks voice until a later refresh succeeds', async
     directory
   );
 
-  await journal.flush();
-  expect(() => journal.assertReady()).toThrow('Voice quota database identity is unavailable');
-  await Bun.sleep(0);
+  await expect(journal.assertReady()).rejects.toThrow('connection refused');
+  await expect(journal.assertReady()).resolves.toBeUndefined();
   expect(resolveDatabaseId).toHaveBeenCalledTimes(2);
-  expect(() => journal.assertReady()).not.toThrow();
+});
+
+test('startup replay and admission wait for the same database identity lookup', async () => {
+  const identity = Promise.withResolvers<string>();
+  const resolveDatabaseId = mock(() => identity.promise);
+  const journal = new VoiceQuotaJournal(
+    { recoverVoiceQuotaStart, getVoiceQuotaReservation, commitQuotaUsage: mock() },
+    'app',
+    resolveDatabaseId,
+    directory
+  );
+  const replay = journal.flush();
+  const ready = journal.assertReady();
+  identity.resolve(database);
+  await Promise.all([ready, replay]);
+  expect(resolveDatabaseId).toHaveBeenCalledTimes(1);
 });
 
 test('retains the measurement when the journal and database are temporarily unavailable', async () => {
@@ -188,7 +202,7 @@ test('retains the measurement when the journal and database are temporarily unav
     database,
     directory
   );
-  journal.assertReady();
+  await journal.assertReady();
   journal.begin('voice-reservation');
   journal.authorize('voice-reservation', 10);
   chmodSync(directory, 0o755);

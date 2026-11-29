@@ -165,11 +165,6 @@ export class HealthServer {
   private async getHealthStatus(): Promise<HealthStatus> {
     const uptime = Date.now() - this.startTime;
 
-    // Check Discord client
-    const discordReady = this.client.isReady() && this.hasCompletedStartup();
-    const ping = discordReady ? this.client.ws.ping : -1;
-    const guilds = discordReady ? this.client.guilds.cache.size : 0;
-
     // Check database
     let dbConnected = false;
     let dbResponseTime: number | undefined;
@@ -181,6 +176,9 @@ export class HealthServer {
       logger.error('Database health check failed:', error);
     }
 
+    const discordReady = this.client.isReady() && this.hasCompletedStartup();
+    const ping = discordReady ? this.client.ws.ping : -1;
+    const guilds = discordReady ? this.client.guilds.cache.size : 0;
     const leaderHeld = this.hasLeaderLease();
     const isHealthy = discordReady && dbConnected && leaderHeld;
 

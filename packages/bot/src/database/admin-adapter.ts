@@ -647,10 +647,12 @@ export class AdminAdapter {
   // Analytics
   async logEvent(event: Omit<AnalyticsEvent, 'id' | 'createdAt'>): Promise<void> {
     try {
+      const createdAt = new Date();
       const cost = event.provider
         ? await this.calculateEventCost({
             provider: event.provider,
             model: event.model,
+            occurredAt: createdAt,
             inputTokens: event.inputTokens,
             imageInputTokens: event.imageInputTokens,
             outputTokens: event.outputTokens,
@@ -664,8 +666,8 @@ export class AdminAdapter {
           : { ...event.metadata, imageInputTokens: event.imageInputTokens };
 
       await this.pool.query(
-        `INSERT INTO analytics_events (guild_id, user_id, event_type, command, provider, model, input_tokens, output_tokens, tokens_used, response_time_ms, duration_ms, success, metadata, estimated_cost_usd)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+        `INSERT INTO analytics_events (guild_id, user_id, event_type, command, provider, model, input_tokens, output_tokens, tokens_used, response_time_ms, duration_ms, success, metadata, estimated_cost_usd, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
         [
           event.guildId,
           event.userId,
@@ -680,7 +682,8 @@ export class AdminAdapter {
           event.durationMs ?? null,
           event.success,
           metadata ? JSON.stringify(metadata) : null,
-          cost
+          cost,
+          createdAt
         ]
       );
     } catch (error) {
@@ -723,6 +726,7 @@ export class AdminAdapter {
     textCostUsd: number;
     imageCostUsd: number;
     voiceCostUsd: number;
+    unknownCostEvents: number;
     totalVoiceMinutes: number;
     providerBreakdown: Record<string, number>;
   }> {
@@ -735,6 +739,7 @@ export class AdminAdapter {
          COALESCE(SUM(text_cost), 0) AS text_cost,
          COALESCE(SUM(image_cost), 0) AS image_cost,
          COALESCE(SUM(voice_cost), 0) AS voice_cost,
+         COALESCE(SUM(unknown_cost_events), 0) AS unknown_cost_events,
          COALESCE(SUM(voice_minutes), 0) AS voice_minutes,
          COALESCE(
            jsonb_object_agg(provider, provider_cost) FILTER (WHERE provider IS NOT NULL),
@@ -742,7 +747,8 @@ export class AdminAdapter {
          ) AS provider_breakdown
        FROM (
          SELECT provider,
-                COALESCE(SUM(COALESCE(estimated_cost_usd, 0)), 0) AS provider_cost,
+                COALESCE(SUM(estimated_cost_usd), 0) AS provider_cost,
+                COUNT(*) FILTER (WHERE provider IS NOT NULL AND estimated_cost_usd IS NULL) AS unknown_cost_events,
                 SUM(COALESCE(input_tokens, 0)) AS input_tokens,
                 SUM(COALESCE(output_tokens, 0)) AS output_tokens,
                 SUM(CASE WHEN command = 'draw' AND success AND provider IS NOT NULL THEN 1 ELSE 0 END) AS images,
@@ -767,6 +773,7 @@ export class AdminAdapter {
       textCostUsd: Number(row.text_cost) || 0,
       imageCostUsd: Number(row.image_cost) || 0,
       voiceCostUsd: Number(row.voice_cost) || 0,
+      unknownCostEvents: Number(row.unknown_cost_events) || 0,
       totalVoiceMinutes: Number(row.voice_minutes) || 0,
       providerBreakdown: row.provider_breakdown || {}
     };
@@ -781,8 +788,8 @@ export class AdminAdapter {
       `INSERT INTO guild_cost_summary (
          guild_id, period_start, period_end, total_input_tokens, total_output_tokens,
          total_images, total_voice_minutes, text_cost_usd, image_cost_usd, voice_cost_usd,
-         provider_breakdown, last_updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+         provider_breakdown, unknown_cost_events, last_updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
        ON CONFLICT (guild_id)
        DO UPDATE SET
          period_start = EXCLUDED.period_start,
@@ -795,6 +802,7 @@ export class AdminAdapter {
          image_cost_usd = EXCLUDED.image_cost_usd,
          voice_cost_usd = EXCLUDED.voice_cost_usd,
          provider_breakdown = EXCLUDED.provider_breakdown,
+         unknown_cost_events = EXCLUDED.unknown_cost_events,
          last_updated_at = NOW()`,
       [
         guildId,
@@ -807,7 +815,8 @@ export class AdminAdapter {
         agg.textCostUsd,
         agg.imageCostUsd,
         agg.voiceCostUsd,
-        JSON.stringify(agg.providerBreakdown)
+        JSON.stringify(agg.providerBreakdown),
+        agg.unknownCostEvents
       ]
     );
   }
@@ -816,6 +825,7 @@ export class AdminAdapter {
   async calculateEventCost(params: {
     provider?: string;
     model?: string;
+    occurredAt?: Date;
     inputTokens?: number | null;
     imageInputTokens?: number;
     outputTokens?: number | null;
@@ -832,14 +842,16 @@ export class AdminAdapter {
     const images = params.images ?? 0;
     const voice = params.voiceMinutes ?? 0;
 
-    // Fetch latest pricing for provider/model; fall back to zero if absent
+    const pricingDate = (params.occurredAt ?? new Date()).toISOString().slice(0, 10);
     const priceResult = await this.pool.query(
       `SELECT input_cost_per_1k, image_input_cost_per_1k, output_cost_per_1k, image_cost, voice_cost_per_minute
          FROM provider_pricing
         WHERE provider = $1 AND model = $2
+          AND effective_from <= $3::date
+          AND (effective_to IS NULL OR effective_to >= $3::date)
         ORDER BY effective_from DESC
         LIMIT 1`,
-      [provider, model]
+      [provider, model, pricingDate]
     );
 
     if (priceResult.rows.length === 0) {

@@ -26,7 +26,7 @@ ALTER TABLE public.quota_usage_reservations
   DROP CONSTRAINT IF EXISTS quota_usage_reservations_settlement_version,
   ALTER COLUMN settlement_version SET DEFAULT 1,
   ADD CONSTRAINT quota_usage_reservations_settlement_version
-    CHECK (settlement_version IS NULL OR settlement_version = 1);
+    CHECK (settlement_version IS NULL OR settlement_version = 1) NOT VALID;
 
 ALTER TABLE public.quota_usage_reservations
   DROP CONSTRAINT IF EXISTS quota_usage_reservations_attempt_shape,
@@ -37,7 +37,7 @@ ALTER TABLE public.quota_usage_reservations
       (rejection_request_id IS NOT NULL AND attempted_at IS NOT NULL)
       OR (rejection_request_id IS NULL AND attempted_at IS NULL)
     ))
-  );
+  ) NOT VALID;
 
 ALTER TABLE public.quota_usage_reservations
   DROP CONSTRAINT IF EXISTS quota_usage_reservations_rejection_evidence,
@@ -54,7 +54,7 @@ ALTER TABLE public.quota_usage_reservations
       AND rejection_status IN (400, 404)
       AND rejection_code = 'model_not_found'
       AND rejection_request_id ~ '^[A-Za-z0-9_-]{1,128}$')
-  );
+  ) NOT VALID;
 
 CREATE OR REPLACE FUNCTION public.release_rejected_image_quota_usage(
   p_idempotency_key TEXT,

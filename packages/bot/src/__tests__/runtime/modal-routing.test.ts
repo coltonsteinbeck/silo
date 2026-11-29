@@ -58,37 +58,46 @@ describe('runtime feedback modal routing', () => {
   });
 });
 
-test('a former administrator cannot save an already opened prompt editor', async () => {
-  let administrator = true;
-  const deferReply = mock(async () => {});
-  const fetchMember = mock(async () => {
-    expect(deferReply).toHaveBeenCalledTimes(1);
-    return { permissions: { has: () => administrator } };
-  });
-  const readPrompt = mock(() => 'synthetic prompt');
-  const setSystemPrompt = mock(async () => {});
-  const reply = mock(async () => {});
-  await handleModalSubmit(
-    {
-      customId: 'system_prompt_modal_voice',
-      guild: { id: 'guild-a', members: { fetch: fetchMember } },
-      user: { id: 'user-a' },
-      fields: { getTextInputValue: readPrompt },
-      deferReply,
-      editReply: reply
-    } as unknown as ModalSubmitInteraction,
-    {
-      getUserRole: async () => {
-        administrator = false;
-        return { roleTier: 'admin' };
-      },
-      setSystemPrompt
-    } as unknown as AdminAdapter
-  );
-  expect(fetchMember).toHaveBeenCalledWith({ user: 'user-a', force: true });
-  expect(readPrompt).not.toHaveBeenCalled();
-  expect(setSystemPrompt).not.toHaveBeenCalled();
-  expect(reply).toHaveBeenCalledWith(
-    expect.objectContaining({ content: expect.stringContaining('current server admin') })
-  );
-});
+test.each(['permission revoked', 'member left'])(
+  'prompt save is denied when %s during the last check',
+  async change => {
+    const member = { permissions: { has: () => true } };
+    const cache = new Map([['user-a', member]]);
+    let roleReads = 0;
+    const deferReply = mock(async () => {});
+    const fetchMember = mock(async () => {
+      expect(deferReply).toHaveBeenCalledTimes(1);
+      return member;
+    });
+    const readPrompt = mock(() => 'synthetic prompt');
+    const setSystemPrompt = mock(async () => {});
+    const reply = mock(async () => {});
+    await handleModalSubmit(
+      {
+        customId: 'system_prompt_modal_voice',
+        guild: { id: 'guild-a', members: { fetch: fetchMember, cache } },
+        user: { id: 'user-a' },
+        fields: { getTextInputValue: readPrompt },
+        deferReply,
+        editReply: reply
+      } as unknown as ModalSubmitInteraction,
+      {
+        getUserRole: async () => {
+          if (++roleReads === 2) {
+            if (change === 'member left') cache.delete('user-a');
+            else cache.set('user-a', { permissions: { has: () => false } });
+          }
+          return { roleTier: 'admin' };
+        },
+        setSystemPrompt
+      } as unknown as AdminAdapter
+    );
+    expect(fetchMember).toHaveBeenCalledWith({ user: 'user-a', force: true });
+    expect(readPrompt).toHaveBeenCalledTimes(1);
+    expect(fetchMember).toHaveBeenCalledTimes(2);
+    expect(setSystemPrompt).not.toHaveBeenCalled();
+    expect(reply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining('current server admin') })
+    );
+  }
+);

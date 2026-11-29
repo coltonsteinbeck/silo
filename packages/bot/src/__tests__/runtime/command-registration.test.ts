@@ -35,20 +35,34 @@ async function run(mode: CommandSyncMode, legacyGuildOnly = false) {
 
 describe('development command sync scope', () => {
   test('requires an explicit development environment and guild', () => {
-    expect(resolveCommandSyncMode(undefined, 'production', 'production', undefined)).toBe('legacy');
-    expect(resolveCommandSyncMode('none', 'development', 'development', guildId)).toBe('none');
-    expect(resolveCommandSyncMode('guild-only', 'development', 'development', guildId)).toBe(
-      'guild-only'
-    );
+    expect(
+      resolveCommandSyncMode(undefined, 'production', 'production', undefined, 'production')
+    ).toBe('legacy');
+    expect(
+      resolveCommandSyncMode('none', 'development', 'development', guildId, 'development')
+    ).toBe('none');
+    expect(
+      resolveCommandSyncMode('guild-only', 'development', 'development', guildId, 'development')
+    ).toBe('guild-only');
     for (const rawMode of ['none', 'guild-only']) {
-      expect(() => resolveCommandSyncMode(rawMode, 'production', 'development', guildId)).toThrow();
-      expect(() => resolveCommandSyncMode(rawMode, 'development', 'production', guildId)).toThrow();
       expect(() =>
-        resolveCommandSyncMode(rawMode, 'development', 'development', undefined)
+        resolveCommandSyncMode(rawMode, 'production', 'development', guildId, 'development')
+      ).toThrow();
+      expect(() =>
+        resolveCommandSyncMode(rawMode, 'development', 'production', guildId, 'development')
+      ).toThrow();
+      expect(() =>
+        resolveCommandSyncMode(rawMode, 'development', 'development', guildId, 'production')
+      ).toThrow();
+      expect(() =>
+        resolveCommandSyncMode(rawMode, 'development', 'development', guildId, 'self-hosted')
+      ).toThrow();
+      expect(() =>
+        resolveCommandSyncMode(rawMode, 'development', 'development', undefined, 'development')
       ).toThrow();
     }
     expect(() =>
-      resolveCommandSyncMode('unknown', 'development', 'development', guildId)
+      resolveCommandSyncMode('unknown', 'development', 'development', guildId, 'development')
     ).toThrow();
   });
 

@@ -44,6 +44,7 @@ import {
   guildManager,
   contentSanitizer,
   inactivityScheduler,
+  detectEnvironment,
   deploymentDetector,
   systemPromptManager,
   evaluateCustomSystemPromptGuardrails,
@@ -133,6 +134,7 @@ import {
 import { resolveReplyContext } from './services/reply-context';
 import {
   conversationSpeakerLabels,
+  renderHistoricalUserMentions,
   renderReadableUserMentions
 } from './services/readable-mentions';
 import { shouldHandleAssistantMessage } from './services/message-trigger';
@@ -424,9 +426,9 @@ export async function handleModalSubmit(
         const member = await guild.members.fetch({ user: interaction.user.id, force: true });
         return (
           (await permissions.isAdmin(guild.id, interaction.user.id, member)) &&
-          (guild.members.cache?.get(interaction.user.id) ?? member).permissions.has(
-            PermissionFlagsBits.Administrator
-          )
+          guild.members.cache
+            .get(interaction.user.id)
+            ?.permissions.has(PermissionFlagsBits.Administrator)
         );
       };
       const denyEdit = () =>
@@ -558,7 +560,8 @@ export async function startBot(): Promise<void> {
     process.env.DISCORD_COMMAND_SYNC_MODE,
     config.app.environment,
     process.env.NODE_ENV,
-    config.discord.guildId
+    config.discord.guildId,
+    detectEnvironment()
   );
   configureLangfuseMetadataDefaults({
     appName: config.app.name,
@@ -2034,7 +2037,7 @@ export async function startBot(): Promise<void> {
             }
             return {
               role: msg.role,
-              content: `[User: ${speakerLabels.get(msg.userId)}] ${sanitizeDiscordMassMentions(renderReadableUserMentions(msg.content))}`
+              content: `[User: ${speakerLabels.get(msg.userId)}] ${sanitizeDiscordMassMentions(renderHistoricalUserMentions(msg.content, speakerLabels))}`
             };
           });
           const recentAssistantMessages = prunedHistoryForPrompt

@@ -1,24 +1,35 @@
-import { joinVoiceChannel, type VoiceConnection } from '@discordjs/voice';
+import {
+  joinVoiceChannel,
+  type DiscordGatewayAdapterLibraryMethods,
+  type VoiceConnection
+} from '@discordjs/voice';
 
 export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
   let connection: VoiceConnection | undefined;
-  let waitingForStatePacket = false;
+  let lastState:
+    Parameters<DiscordGatewayAdapterLibraryMethods['onVoiceStateUpdate']>[0] | undefined;
+  let serverHasEndpoint = false;
   connection = joinVoiceChannel({
     ...options,
     adapterCreator: methods =>
       options.adapterCreator({
         ...methods,
         onVoiceServerUpdate(packet) {
-          const previous = connection?.state;
+          serverHasEndpoint = Boolean(packet.endpoint);
           methods.onVoiceServerUpdate(packet);
-          waitingForStatePacket = Boolean(packet.endpoint) && previous === connection?.state;
         },
         onVoiceStateUpdate(packet) {
+          const previous = lastState;
+          lastState = packet;
           methods.onVoiceStateUpdate(packet);
-          // Backport discordjs/discord.js#11581 until the stable voice package includes it.
-          if (packet.channel_id && waitingForStatePacket && connection) {
-            waitingForStatePacket = false;
-            connection.configureNetworking();
+          // Rebind if the server packet arrived before the current channel or session.
+          if (
+            serverHasEndpoint &&
+            packet.channel_id &&
+            (packet.channel_id !== previous?.channel_id ||
+              packet.session_id !== previous.session_id)
+          ) {
+            connection?.configureNetworking();
           }
         }
       })

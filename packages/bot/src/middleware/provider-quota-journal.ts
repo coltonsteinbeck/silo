@@ -89,6 +89,9 @@ export class ProviderQuotaJournal {
           key TEXT PRIMARY KEY, retry_at INTEGER NOT NULL DEFAULT 0,
           recovering INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS authorized_starts (
+          key TEXT PRIMARY KEY, authorized_at INTEGER NOT NULL
+        );
       `);
       return db;
     } catch (error) {
@@ -116,9 +119,16 @@ export class ProviderQuotaJournal {
     if (!this.path || !this.starting.has(key)) throw new Error('Provider quota start is missing');
     const db = openLocalQuotaJournal(this.path);
     try {
-      if (db.run('DELETE FROM starts WHERE key = ? AND recovering = 0', [key]).changes !== 1) {
-        throw new Error('Provider quota start is missing');
-      }
+      db.transaction(() => {
+        if (db.run('DELETE FROM starts WHERE key = ? AND recovering = 0', [key]).changes !== 1) {
+          throw new Error('Provider quota start is missing');
+        }
+        // A crash at dispatch cannot prove that the provider call was never sent.
+        db.run('INSERT INTO authorized_starts (key, authorized_at) VALUES (?, ?)', [
+          key,
+          Date.now()
+        ]);
+      })();
       this.starting.delete(key);
     } finally {
       db.close();
@@ -170,18 +180,21 @@ export class ProviderQuotaJournal {
     if (!this.path) throw new Error('Provider quota journal was not prepared');
     const db = openLocalQuotaJournal(this.path);
     try {
-      if (row.kind === 'actual') {
-        db.run(
-          'INSERT INTO measurements (key, actual_amount) VALUES (?, ?) ON CONFLICT (key) DO NOTHING',
-          [row.key, row.actual_amount]
-        );
-      } else {
-        db.run(
-          `INSERT INTO rejections (key, guild, user, status, request_id) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT (key) DO NOTHING`,
-          [row.key, row.guild, row.user, row.status, row.request_id]
-        );
-      }
+      db.transaction(() => {
+        if (row.kind === 'actual') {
+          db.run(
+            'INSERT INTO measurements (key, actual_amount) VALUES (?, ?) ON CONFLICT (key) DO NOTHING',
+            [row.key, row.actual_amount]
+          );
+        } else {
+          db.run(
+            `INSERT INTO rejections (key, guild, user, status, request_id) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (key) DO NOTHING`,
+            [row.key, row.guild, row.user, row.status, row.request_id]
+          );
+        }
+        db.run('DELETE FROM authorized_starts WHERE key = ?', [row.key]);
+      })();
     } finally {
       db.close();
     }
@@ -192,7 +205,10 @@ export class ProviderQuotaJournal {
     if (!this.path || !existsSync(this.path)) return;
     const db = openLocalQuotaJournal(this.path);
     try {
-      db.run(deleteOutcome[outcome], [key]);
+      db.transaction(() => {
+        db.run(deleteOutcome[outcome], [key]);
+        db.run('DELETE FROM authorized_starts WHERE key = ?', [key]);
+      })();
     } finally {
       db.close();
     }
@@ -266,6 +282,7 @@ export class ProviderQuotaJournal {
           this.persist(row);
         } catch {
           await this.settle(row);
+          this.acknowledge(key, row.kind);
         }
         if (this.deferred.get(key) === row) this.deferred.delete(key);
       } catch {
