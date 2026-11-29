@@ -19,7 +19,7 @@ import { FeedbackCommand } from './feedback';
 import { HelpCommand } from './help';
 import { SearchCommand } from './search';
 import { createAgentGraphRuntimeConfig } from '../agent/config';
-import { DatabaseAdapter, Config } from '@silo/core';
+import { DatabaseAdapter, Config, type RateLimiter } from '@silo/core';
 import { ProviderRegistry } from '../providers/registry';
 import { AdminAdapter } from '../database/admin-adapter';
 import { PermissionManager } from '../permissions/manager';
@@ -35,7 +35,8 @@ export function createCommands(
   quotaMiddleware?: QuotaMiddleware,
   shutdownSignal?: AbortSignal,
   resolvePromptHash?: (guildId: string) => Promise<string>,
-  voiceQuotaJournal?: VoiceQuotaJournal
+  voiceQuotaJournal?: VoiceQuotaJournal,
+  searchLimiter?: RateLimiter
 ): Collection<string, Command> {
   const commands = new Collection<string, Command>();
 
@@ -105,7 +106,13 @@ export function createCommands(
     createAgentGraphRuntimeConfig().searchEnabled &&
     (registry.getWebSearchProvider('openai') || registry.getWebSearchProvider('xai'))
   ) {
-    const search = new SearchCommand(registry, quotaMiddleware, permissions, shutdownSignal);
+    const search = new SearchCommand(
+      registry,
+      quotaMiddleware,
+      permissions,
+      shutdownSignal,
+      searchLimiter
+    );
     commands.set(search.data.name, search);
   }
 

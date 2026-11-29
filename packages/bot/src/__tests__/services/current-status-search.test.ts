@@ -1,5 +1,6 @@
 import { describe, expect, mock, test } from 'bun:test';
 import { GuildMember } from 'discord.js';
+import { RateLimiter } from '@silo/core';
 import {
   createCurrentStatusSearch,
   currentStatusSearchQuery,
@@ -20,6 +21,7 @@ function fixture(
     response?: typeof sourced;
     providerError?: Error;
     shutdownSignal?: AbortSignal;
+    limiter?: RateLimiter;
   } = {}
 ) {
   const member = Object.assign(Object.create(GuildMember.prototype), {
@@ -54,6 +56,7 @@ function fixture(
     quota: { executeReserved } as any,
     permissions: { getRateLimits } as any,
     enabled: options.enabled ?? true,
+    limiter: options.limiter,
     shutdownSignal: options.shutdownSignal,
     moderate: moderate as any,
     evaluate: evaluate as any
@@ -70,6 +73,16 @@ function fixture(
 }
 
 describe('bounded current-status search', () => {
+  test('honors search allowance already consumed by a slash command', async () => {
+    const limiter = new RateLimiter(1);
+    const { lookup, input, executeReserved, searchWeb } = fixture({ limiter });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect(limiter.check('guild:user', 3).allowed).toBe(true);
+    }
+    expect(await lookup(input)).toMatchObject({ searched: false });
+    expect(executeReserved).not.toHaveBeenCalled();
+    expect(searchWeb).not.toHaveBeenCalled();
+  });
   test('returns the fallback when shutdown interrupts a stalled rate-limit lookup', async () => {
     const shutdown = new AbortController();
     const { lookup, input, getRateLimits, executeReserved, searchWeb } = fixture({
@@ -115,6 +128,18 @@ describe('bounded current-status search', () => {
         `Prior topic: ${topic}\nFollow-up: ${followup}`
       );
     }
+    for (const followup of ['Is it out?', 'Did that launch?', 'Did it release?']) {
+      expect(currentStatusSearchQuery(followup, [])).toBeNull();
+      expect(currentStatusSearchQuery(followup, [topic])).toBe(
+        `Prior topic: ${topic}\nFollow-up: ${followup}`
+      );
+    }
+    expect(
+      currentStatusSearchQuery('Did it launch before Product Y launched?', [topic])
+    ).toBeNull();
+    expect(currentStatusSearchQuery('Has Product X launched already?', [])).toBe(
+      'Has Product X launched already?'
+    );
     expect(currentStatusSearchQuery('Is this a good idea?', [topic])).toBeNull();
     const explicit = 'Is this new Firefox release available now?';
     expect(currentStatusSearchQuery(explicit, [])).toBe(explicit);

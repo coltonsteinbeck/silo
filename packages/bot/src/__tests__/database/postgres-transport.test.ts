@@ -1,5 +1,39 @@
 import { expect, test } from 'bun:test';
-import { resolvePostgresTransport } from '../../database/postgres';
+import { Client } from 'pg';
+import {
+  assertSessionLeaseTarget,
+  getPostgresClientTarget,
+  resolvePostgresTransport
+} from '../../database/postgres';
+
+test('requires verification for the effective host and checks the effective lease port', () => {
+  const transport = resolvePostgresTransport('postgresql:///silo?port=6543', false, {
+    PGHOST: 'db.example.pooler.supabase.com'
+  });
+  expect(transport.ssl).toEqual({ rejectUnauthorized: true });
+  const client = new Client(transport);
+  expect(getPostgresClientTarget(client)).toMatchObject({
+    host: 'db.example.pooler.supabase.com',
+    port: 6543,
+    database: 'silo'
+  });
+  expect(() => assertSessionLeaseTarget(client)).toThrow('session-mode pooler');
+  expect(() =>
+    assertSessionLeaseTarget(
+      new Client(
+        resolvePostgresTransport('postgresql://db.example.pooler.supabase.com:6543/silo?port=5432')
+      )
+    )
+  ).not.toThrow();
+});
+
+test('rejects certificate settings when the environment explicitly disables TLS', () => {
+  expect(() =>
+    resolvePostgresTransport('postgresql://db.example.test/silo?sslrootcert=fixture.pem', false, {
+      PGSSLMODE: 'disable'
+    })
+  ).toThrow('certificate settings conflict');
+});
 
 test('enforces verified PostgreSQL TLS and preserves an explicit certificate path', () => {
   const options = resolvePostgresTransport(

@@ -674,6 +674,7 @@ describe('QuotaMiddleware', () => {
         beginStart: mock(),
         authorizeStart: mock(),
         cancelStart: mock(),
+        finish: mock(),
         recordRejected: mock(() => {}),
         recordActual: mock(() => {}),
         acknowledge: mock(() => {})
@@ -721,6 +722,7 @@ describe('QuotaMiddleware', () => {
         beginStart: mock(),
         authorizeStart: mock(),
         cancelStart: mock(),
+        finish: mock(),
         recordRejected: mock(() => {}),
         recordActual: mock(() => {}),
         acknowledge: mock(() => {})
@@ -761,6 +763,7 @@ describe('QuotaMiddleware', () => {
           beginStart: mock(),
           authorizeStart: mock(),
           cancelStart: mock(),
+          finish: mock(),
           recordRejected: mock(() => {}),
           recordActual: mock(() => {}),
           acknowledge: mock(() => {})

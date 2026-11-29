@@ -824,6 +824,9 @@ export class AdminAdapter {
   }): Promise<number | null> {
     const provider = params.provider || 'unknown';
     const model = params.model || 'unknown';
+    const isFlare =
+      provider === 'openai' &&
+      (model === 'gpt-image-2.5-flare' || model === 'gpt-image-2.5-flare-2026-09-08');
     const input = params.inputTokens ?? 0;
     const output = params.outputTokens ?? 0;
     const images = params.images ?? 0;
@@ -840,13 +843,20 @@ export class AdminAdapter {
     );
 
     if (priceResult.rows.length === 0) {
-      logger.warn(
-        `Pricing not found for provider="${provider}" model="${model}"; falling back to cost=$0`
-      );
-      return 0;
+      logger.warn('Provider pricing row is missing', { provider, model });
+      return isFlare && images > 0 ? null : 0;
     }
 
     const price = priceResult.rows[0];
+    if (
+      images > 0 &&
+      isFlare &&
+      (price.input_cost_per_1k == null ||
+        price.image_input_cost_per_1k == null ||
+        price.output_cost_per_1k == null)
+    ) {
+      return null;
+    }
     if (
       images > 0 &&
       price.image_input_cost_per_1k != null &&

@@ -1,8 +1,18 @@
 -- Only a structured provider model-not-found response may release an attempted
 -- image reservation. Unmeasured attempts remain held for evidence-based review.
--- Application rollback retains these forward-compatible columns and routines.
--- The previous attempt constraint cannot represent evidence-backed releases.
--- Preserve these rows and their evidence before any separate schema downgrade.
+-- Application rollback retains the schema and its ledger entries.
+-- For a schema downgrade, stop provider admission and drain both quota
+-- journals before reversing dependent migrations in reverse order. Archive
+-- the evidenced releases (including key, attempted_at and rejection fields)
+-- in protected storage and verify the archive. In a single transaction:
+-- 1. Drop quota_usage_reservations_rejection_evidence and the current
+--    quota_usage_reservations_attempt_shape constraints.
+-- 2. Clear attempted_at for released rows with archived rejection evidence.
+--    Keep their released status and leave usage counters untouched.
+-- 3. Restore the attempt-shape constraint and both expiry routines from
+--    027_atomic_quota_reservations.sql. Drop release_rejected_image_quota_usage,
+--    the settlement-version constraint, and the five columns added below.
+-- 4. Delete this filename from public.schema_migrations and commit.
 ALTER TABLE public.quota_usage_reservations
   ADD COLUMN IF NOT EXISTS rejection_provider TEXT,
   ADD COLUMN IF NOT EXISTS rejection_status INTEGER,

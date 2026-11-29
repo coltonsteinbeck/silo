@@ -213,96 +213,110 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
     prompt: string,
     options?: ImageGenerationOptions
   ): Promise<ImageGenerationResponse> {
-    if (!this.client) {
-      throw new Error('OpenAI provider not configured');
+    return (await this.prepareImage(prompt, options))();
+  }
+
+  async prepareImage(
+    prompt: string,
+    options?: ImageGenerationOptions
+  ): Promise<() => Promise<ImageGenerationResponse>> {
+    const client = this.client;
+    if (!client) throw new Error('OpenAI provider not configured');
+
+    const references = options?.referenceImages || [];
+
+    if (references.length > this.capabilities.maxImageReferences)
+      throw new Error('Too many reference images');
+    const params = {
+      model: resolveOpenAIImageModel(options?.model || this.defaultImageModel),
+      prompt,
+      n: 1,
+      size: toOpenAIImageSize(options?.size),
+      quality: (options?.quality as 'auto' | 'high' | 'medium' | 'low') || 'auto'
+    };
+    const prepareSignal = options?.signal ?? AbortSignal.timeout(180_000);
+    const images: Awaited<ReturnType<typeof toFile>>[] = [];
+    for (const reference of references) {
+      const media = await downloadMedia(reference, {
+        maxBytes: 20 * 1024 * 1024,
+        signal: prepareSignal
+      });
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(media.contentType))
+        throw new Error('Unsupported reference image');
+      images.push(
+        await toFile(media.bytes, 'reference.' + media.contentType.split('/')[1], {
+          type: media.contentType
+        })
+      );
     }
-
-    try {
-      const references = options?.referenceImages || [];
-
-      if (references.length > this.capabilities.maxImageReferences)
-        throw new Error('Too many reference images');
-      const params = {
-        model: resolveOpenAIImageModel(options?.model || this.defaultImageModel),
-        prompt,
-        n: 1,
-        size: toOpenAIImageSize(options?.size),
-        quality: (options?.quality as 'auto' | 'high' | 'medium' | 'low') || 'auto'
-      };
+    return async () => {
       const signal = AbortSignal.any([
         AbortSignal.timeout(180_000),
         ...(options?.signal ? [options.signal] : [])
       ]);
+      signal.throwIfAborted();
       const requestOptions = { signal, maxRetries: 0 };
-      const images = [];
-      for (const reference of references) {
-        const media = await downloadMedia(reference, { maxBytes: 20 * 1024 * 1024, signal });
-        if (!['image/png', 'image/jpeg', 'image/webp'].includes(media.contentType))
-          throw new Error('Unsupported reference image');
-        images.push(
-          await toFile(media.bytes, 'reference.' + media.contentType.split('/')[1], {
-            type: media.contentType
-          })
-        );
-      }
-      const response = references.length
-        ? await this.client.images.edit(
-            {
-              ...params,
-              image: images,
-              ...(['gpt-image-1', 'gpt-image-1.5'].includes(params.model) && options?.inputFidelity
-                ? { input_fidelity: options.inputFidelity }
-                : {})
-            },
-            requestOptions
-          )
-        : await this.client.images.generate(params, requestOptions);
+      try {
+        const response = references.length
+          ? await client.images.edit(
+              {
+                ...params,
+                image: images,
+                ...(['gpt-image-1', 'gpt-image-1.5'].includes(params.model) &&
+                options?.inputFidelity
+                  ? { input_fidelity: options.inputFidelity }
+                  : {})
+              },
+              requestOptions
+            )
+          : await client.images.generate(params, requestOptions);
 
-      // Response received successfully
+        // Response received successfully
 
-      if (!response.data || response.data.length === 0) {
-        throw new Error('No image data from OpenAI');
-      }
+        if (!response.data || response.data.length === 0) {
+          throw new Error('No image data from OpenAI');
+        }
 
-      const image = response.data[0];
-      if (!image) {
-        throw new Error('No image in response');
-      }
-      const usage = response.usage;
-      const imageUsage = usage?.input_tokens_details && {
-        inputTokens: usage.input_tokens,
-        imageInputTokens: usage.input_tokens_details.image_tokens,
-        outputTokens: usage.output_tokens
-      };
+        const image = response.data[0];
+        if (!image) {
+          throw new Error('No image in response');
+        }
+        const usage = response.usage;
+        const imageUsage = usage?.input_tokens_details && {
+          inputTokens: usage.input_tokens,
+          imageInputTokens: usage.input_tokens_details.image_tokens,
+          outputTokens: usage.output_tokens
+        };
 
-      // GPT image models return base64-encoded images, not URLs
-      if (image.b64_json) {
+        // GPT image models return base64-encoded images, not URLs
+        if (image.b64_json) {
+          return {
+            url: `data:image/png;base64,${image.b64_json}`,
+            revisedPrompt: image.revised_prompt,
+            model: params.model,
+            ...(imageUsage && { imageUsage })
+          };
+        }
+
+        // dall-e models return URLs
+        if (!image.url) {
+          throw new Error('No image URL from OpenAI');
+        }
+
         return {
-          url: `data:image/png;base64,${image.b64_json}`,
+          url: image.url,
           revisedPrompt: image.revised_prompt,
           model: params.model,
           ...(imageUsage && { imageUsage })
         };
+      } catch (error) {
+        const rejectedModel = classifyOpenAIImageModelRejection(error);
+        if (rejectedModel) throw rejectedModel;
+        const message = redactSecrets(error instanceof Error ? error.message : String(error));
+        logger.error('[OpenAI] Image generation failed:', message);
+        throw new Error(`OpenAI image generation failed: ${message}`, { cause: error });
       }
-
-      // dall-e models return URLs
-      if (!image.url) {
-        throw new Error('No image URL from OpenAI');
-      }
-
-      return {
-        url: image.url,
-        revisedPrompt: image.revised_prompt,
-        model: params.model,
-        ...(imageUsage && { imageUsage })
-      };
-    } catch (error) {
-      const rejectedModel = classifyOpenAIImageModelRejection(error);
-      if (rejectedModel) throw rejectedModel;
-      const message = redactSecrets(error instanceof Error ? error.message : String(error));
-      logger.error('[OpenAI] Image generation failed:', message);
-      throw new Error(`OpenAI image generation failed: ${message}`, { cause: error });
-    }
+    };
   }
 
   async searchWeb(query: string, options?: WebSearchOptions): Promise<WebSearchResponse> {

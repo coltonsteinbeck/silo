@@ -10,12 +10,15 @@ type QuotaReconciliationStore = Pick<
 export class QuotaReservationReconciler {
   private interval: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  private removeAbortListener?: () => void;
 
   constructor(private readonly store: QuotaReconciliationStore) {}
 
   start(signal: AbortSignal): void {
     if (this.interval || signal.aborted) return;
-    signal.addEventListener('abort', () => this.stop(), { once: true });
+    const onAbort = () => this.stop();
+    signal.addEventListener('abort', onAbort, { once: true });
+    this.removeAbortListener = () => signal.removeEventListener('abort', onAbort);
     void this.runOnce();
     this.interval = setInterval(() => void this.runOnce(), 15 * 60 * 1000);
   }
@@ -23,6 +26,8 @@ export class QuotaReservationReconciler {
   stop(): void {
     if (this.interval) clearInterval(this.interval);
     this.interval = null;
+    this.removeAbortListener?.();
+    this.removeAbortListener = undefined;
   }
 
   async runOnce(): Promise<void> {

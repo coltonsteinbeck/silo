@@ -525,6 +525,65 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('reapplies the image recovery migration only for a matching function', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const migration = readFileSync(
+      new URL(
+        '../../../../../supabase/migrations/20261129035103_recover_unstarted_image_quota.sql',
+        import.meta.url
+      ),
+      'utf8'
+    );
+    try {
+      await client.query('BEGIN');
+      await client.query(migration);
+      await client.query('ALTER FUNCTION public.recover_unstarted_image_quota(TEXT) STABLE');
+      await expect(client.query(migration)).rejects.toThrow(
+        'Incompatible definition of public.recover_unstarted_image_quota'
+      );
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
+  test('backfills the standard Flare split and leaves custom rates intact', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const migration = readFileSync(
+      new URL(
+        '../../../../../supabase/migrations/20261129173836_backfill_standard_flare_image_input_rates.sql',
+        import.meta.url
+      ),
+      'utf8'
+    );
+    try {
+      await client.query('BEGIN');
+      await client.query(`
+        UPDATE public.provider_pricing
+        SET image_input_cost_per_1k = NULL,
+            input_cost_per_1k = CASE WHEN model = 'gpt-image-2.5-flare' THEN 0.005 ELSE 0.011 END
+        WHERE provider = 'openai' AND model IN ('gpt-image-2.5-flare', 'gpt-image-2.5-flare-2026-09-08')
+      `);
+      await client.query(migration);
+      const result = await client.query(`
+        SELECT model, image_input_cost_per_1k FROM public.provider_pricing
+        WHERE provider = 'openai' AND model IN ('gpt-image-2.5-flare', 'gpt-image-2.5-flare-2026-09-08')
+        ORDER BY model
+      `);
+      expect(result.rows).toEqual([
+        { model: 'gpt-image-2.5-flare', image_input_cost_per_1k: '0.008000' },
+        { model: 'gpt-image-2.5-flare-2026-09-08', image_input_cost_per_1k: null }
+      ]);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
   test.each(['images', 'text_tokens', 'video_tokens', 'vision_tokens'] as const)(
     'releases an abandoned %s start after expiry and protects measured usage',
     async resource => {
@@ -718,7 +777,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
            WHERE idempotency_key = $1`,
           [key]
         )
-      ).rejects.toThrow('quota_usage_reservations_attempt_shape');
+      ).rejects.toThrow('quota_rejection_reason_requires_evidence');
       await pool.query(
         `UPDATE public.quota_usage_reservations
          SET created_at = NOW() - interval '2 hours', expires_at = NOW() - interval '1 hour'
@@ -749,9 +808,15 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         requested: 1,
         minimum: 1
       });
+      await expect(
+        pool.query('SELECT * FROM public.release_quota_usage($1, $2)', [
+          legacy,
+          'provider_model_not_found'
+        ])
+      ).rejects.toThrow('quota_rejection_reason_requires_evidence');
       await pool.query('SELECT * FROM public.release_quota_usage($1, $2)', [
         legacy,
-        'provider_model_not_found'
+        'legacy_provider_model_not_found'
       ]);
       const imageMigration = readFileSync(
         new URL(
@@ -767,7 +832,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       );
       expect(legacyRow.rows[0]).toEqual({
         attempted_at: null,
-        reason: 'provider_model_not_found',
+        reason: 'legacy_provider_model_not_found',
         rejection_request_id: null
       });
       expect((await rejected()).rows[0]?.idempotent).toBe(true);

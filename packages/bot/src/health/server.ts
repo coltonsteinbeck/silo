@@ -50,7 +50,8 @@ export class HealthServer {
     private client: Client,
     private db: PostgresAdapter,
     private port: number = 3000,
-    private readonly hasLeaderLease: () => boolean = () => false
+    private readonly hasLeaderLease: () => boolean = () => false,
+    private readonly hasCompletedStartup: () => boolean = () => true
   ) {
     // Support both HEALTHCHECKS_URL and HEALTH_CHECK_SECRET for healthcheck.io URL
     this.healthchecksUrl = process.env.HEALTHCHECKS_URL || process.env.HEALTH_CHECK_SECRET || null;
@@ -165,7 +166,7 @@ export class HealthServer {
     const uptime = Date.now() - this.startTime;
 
     // Check Discord client
-    const discordReady = this.client.isReady();
+    const discordReady = this.client.isReady() && this.hasCompletedStartup();
     const ping = discordReady ? this.client.ws.ping : -1;
     const guilds = discordReady ? this.client.guilds.cache.size : 0;
 

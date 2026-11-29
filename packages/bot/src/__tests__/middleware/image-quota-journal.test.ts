@@ -1,11 +1,83 @@
 import { expect, mock, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdminAdapter } from '../../database/admin-adapter';
 import { openLocalQuotaJournal } from '../../database/local-quota-journal';
 import { ProviderQuotaJournal } from '../../middleware/provider-quota-journal';
+
+test('replays measured and rejected outcomes after both stores recover', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-quota-fallback-'));
+  let databaseAvailable = false;
+  const record = mock(async () => {
+    if (!databaseAvailable) throw new Error('database unavailable');
+  });
+  const commit = mock(async (key: string, amount: number) => ({
+    idempotencyKey: key,
+    status: 'committed' as const,
+    reservedAmount: 3,
+    actualAmount: amount,
+    usageDate: '2026-01-01',
+    idempotent: false
+  }));
+  const release = mock(async (key: string) => {
+    if (!databaseAvailable) throw new Error('database unavailable');
+    return {
+      idempotencyKey: key,
+      status: 'released' as const,
+      reservedAmount: 1,
+      actualAmount: null,
+      usageDate: '2026-01-01',
+      idempotent: false
+    };
+  });
+  const journal = new ProviderQuotaJournal(
+    {
+      recoverUnstartedProviderQuota: mock(async () => true),
+      releaseRejectedImageQuotaUsage: release,
+      recordQuotaUsageActual: record,
+      commitQuotaUsage: commit
+    },
+    'app',
+    async () => 'fixture',
+    directory
+  );
+  try {
+    await journal.prepare();
+    for (const key of ['measured', 'rejected']) {
+      journal.beginStart(key);
+      journal.authorizeStart(key);
+    }
+    chmodSync(directory, 0o755);
+    expect(() => journal.recordActual('measured', 2)).toThrow();
+    expect(() =>
+      journal.recordRejected('rejected', 'guild', 'user', {
+        provider: 'openai',
+        status: 404,
+        code: 'model_not_found',
+        requestId: 'req_fixture'
+      })
+    ).toThrow();
+    journal.finish('measured');
+    journal.finish('rejected');
+    await journal.flush();
+    expect(commit).not.toHaveBeenCalled();
+    chmodSync(directory, 0o700);
+    databaseAvailable = true;
+    await journal.flush();
+    await journal.flush();
+    expect(commit.mock.calls).toEqual([['measured', 2]]);
+    expect(release).toHaveBeenCalledTimes(2);
+    expect(release).toHaveBeenLastCalledWith('rejected', 'guild', 'user', {
+      status: 404,
+      code: 'model_not_found',
+      requestId: 'req_fixture'
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test('a restarted worker claims recovery before the previous worker can authorize dispatch', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'silo-image-start-claim-'));

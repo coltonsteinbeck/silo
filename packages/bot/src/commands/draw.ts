@@ -473,7 +473,8 @@ export class DrawCommand implements Command {
           'images',
           quotaCost,
           signal,
-          () => provider.generateImage(session.prompt, options)
+          () => provider.generateImage(session.prompt, options),
+          provider.prepareImage?.bind(provider, session.prompt, options)
         );
 
         generation?.update({

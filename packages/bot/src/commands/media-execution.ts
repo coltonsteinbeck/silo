@@ -15,7 +15,8 @@ export async function executeCommandMedia<T>(
   usageType: 'images' | 'video_tokens',
   amount: number,
   signal: AbortSignal,
-  execute: () => Promise<T>
+  execute: () => Promise<T>,
+  prepare?: () => Promise<() => Promise<T>>
 ): Promise<T> {
   signal.throwIfAborted();
   if (
@@ -27,6 +28,7 @@ export async function executeCommandMedia<T>(
   ) {
     throw new Error('Media quota admission is unavailable');
   }
+  let dispatch = execute;
   const result = await quota.executeReserved({
     operationKey: `discord:${interaction.id}:media`,
     guildId: interaction.guildId,
@@ -36,10 +38,14 @@ export async function executeCommandMedia<T>(
     requestedAmount: amount,
     minimumAmount: amount,
     signal,
-    beforeAttempt: () => signal.throwIfAborted(),
+    beforeAttempt: async () => {
+      signal.throwIfAborted();
+      if (prepare) dispatch = await prepare();
+      signal.throwIfAborted();
+    },
     execute: async () => {
       signal.throwIfAborted();
-      return execute();
+      return dispatch();
     },
     getActualAmount: () => amount
   });

@@ -79,6 +79,36 @@ describe('VoiceSessionManager guild voice coordination', () => {
     expect(guildVoiceCoordinator.reserveExclusive('guild', 'radio', 'music').acquired).toBe(true);
   });
 
+  test.each(['ready', 'timeout'] as const)(
+    'a superseded speech join does not destroy the successor after %s',
+    async result => {
+      const connectionInUse = connection();
+      const waiting = Promise.withResolvers<void>();
+      const original = new VoiceSessionManager({
+        joinVoice: mock(() => connectionInUse) as never,
+        waitForState: async value => {
+          await waiting.promise;
+          if (result === 'timeout') throw new Error('timeout');
+          return value;
+        }
+      });
+      const successor = new VoiceSessionManager({
+        joinVoice: mock(() => connectionInUse) as never,
+        waitForState: async value => value
+      });
+      const originalJoin = original.joinChannel(channel as never);
+      guildVoiceCoordinator.clear();
+      await successor.joinChannel(channel as never);
+      waiting.resolve();
+      await expect(originalJoin).rejects.toThrow(
+        result === 'ready' ? 'ownership changed' : 'before the timeout'
+      );
+      expect(connectionInUse.destroy).not.toHaveBeenCalled();
+      expect(successor.hasSession('guild')).toBe(true);
+      await successor.leaveGuild('guild');
+    }
+  );
+
   test('committed speech session remains reusable and releases on leave', async () => {
     const created = connection();
     const joinVoice = mock(() => created);

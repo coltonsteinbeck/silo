@@ -152,7 +152,7 @@ export class SpeakCommand implements Command {
       return;
     }
 
-    await interaction.deferReply();
+    await interaction.deferReply({ ephemeral: true });
 
     const hadExistingGuildSession = voiceSessionManager.hasSession(guildId);
     let reservation: QuotaReservationRow | undefined;

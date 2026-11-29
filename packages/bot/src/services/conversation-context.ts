@@ -201,7 +201,7 @@ export function buildCurrentTimeInstruction(now: Date, configuredTimeZone?: stri
 const CURRENT_DATE_QUESTION =
   /^(?:(?:please\s+)?(?:tell me\s+)?(?:what(?:'s| is)\s+(?:(?:today'?s|the current)\s+date|the\s+date(?:\s+(?:today|right now))?)|what\s+(?:day|date)\s+is\s+it(?:\s+(?:today|now|right now))?|what\s+day\s+of\s+the\s+week\s+is\s+it(?:\s+today)?|tell me\s+today'?s\s+date))\s*[?.!]*$/i;
 const CURRENT_STATUS_CUE =
-  /\b(?:today|now|current|currently|latest|recent|yet|still|this week|right now|up[- ]to[- ]date)\b/i;
+  /\b(?:today|now|current|currently|latest|recent|yet|already|still|this week|right now|up[- ]to[- ]date)\b/i;
 const CURRENT_STATUS_SUBJECT =
   /\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|come out|out now|available|status|updates?|news)\b/i;
 const IMPLICIT_RELEASE_STATUS =
@@ -215,20 +215,21 @@ export function isCurrentDateQuestion(text: string): boolean {
   return CURRENT_DATE_QUESTION.test(text.replace(/\s+/g, ' ').trim());
 }
 
+export function hasHistoricalStatusReference(text: string): boolean {
+  return (
+    /\b(?:(?:in|during|back in|from)\s+(?:19|20)\d{2}|before|after|prior to|earlier than|later than)\b/i.test(
+      text
+    ) && !/\b(?:yet|now|current(?:ly)?|today)\b/i.test(text)
+  );
+}
+
 export function isCurrentStatusQuestion(text: string, previousUserText?: string | null): boolean {
   const normalized = text.replace(/\s+/g, ' ').trim();
   if (CURRENT_STATUS_RECHECK.test(normalized)) {
     return !previousUserText || isCurrentStatusQuestion(previousUserText);
   }
   if (TEXT_TASK_REQUEST.test(normalized)) return false;
-  if (
-    /\b(?:(?:in|during|back in|from)\s+(?:19|20)\d{2}|before|after|prior to|earlier than|later than)\b/i.test(
-      normalized
-    ) &&
-    !/\b(?:yet|now|current(?:ly)?|today)\b/i.test(normalized)
-  ) {
-    return false;
-  }
+  if (hasHistoricalStatusReference(normalized)) return false;
   return (
     (CURRENT_STATUS_CUE.test(normalized) && CURRENT_STATUS_SUBJECT.test(normalized)) ||
     IMPLICIT_RELEASE_STATUS.test(normalized)

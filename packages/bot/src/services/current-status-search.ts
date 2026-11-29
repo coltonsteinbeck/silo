@@ -8,7 +8,7 @@ import { evaluateSafetyDecision } from '../security/safety-decision';
 import { withLangfuseGeneration } from '../telemetry/langfuse-client';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
 import { formatSearchAnswer } from '../commands/search';
-import { isCurrentStatusQuestion } from './conversation-context';
+import { hasHistoricalStatusReference, isCurrentStatusQuestion } from './conversation-context';
 import { selectLatestTaskDefiningUserText } from './response-quality';
 
 const RECHECK =
@@ -18,7 +18,7 @@ const EMBEDDED_CLAUSE =
   /^(?:(?:is|was) it (?:(?:really|actually) )?(?:true|correct|confirmed|possible|the case)|has it been (?:confirmed|reported|announced)) that\s+(?=\S)/i;
 const TOPIC_PRONOUN = /^(it|they|that|this|those|these)\b\s*/i;
 const STATUS_PREDICATE =
-  /^(?:(?:is|are|was|were|has|have|will|can|be|been|being|not|no longer|still|already|currently|right now|now|apparently|actually|definitely|really|ever)\s+)*(?:available|released|out|come out|live|launched|delayed|coming|supported)\b/i;
+  /^(?:(?:is|are|was|were|has|have|will|can|be|been|being|not|no longer|still|already|currently|right now|now|apparently|actually|definitely|really|ever)\s+)*(?:available|releas(?:e|ed)|out|come out|live|launch(?:ed)?|delayed|coming|supported)\b/i;
 const UNVERIFIED = 'I can’t verify that current status from fresh sources right now.';
 
 async function beforeDeadline<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -45,16 +45,17 @@ export function ownPriorUserTexts(
 export function isCurrentStatusFollowup(text: string): boolean {
   const normalized = text.replace(/\s+/g, ' ').trim();
   if (RECHECK.test(normalized)) return true;
-  if (!isCurrentStatusQuestion(normalized)) return false;
+  if (hasHistoricalStatusReference(normalized)) return false;
   const prefix = EMBEDDED_CLAUSE.exec(normalized) ?? QUESTION_AUXILIARY.exec(normalized);
   if (!prefix) return false;
   const clause = normalized.slice(prefix[0].length);
   const subject = TOPIC_PRONOUN.exec(clause);
   if (!subject) return false;
-  const pronoun = subject[1]?.toLowerCase();
-  if (pronoun === 'it' || pronoun === 'they') return true;
   // A demonstrative can modify a named subject. Require a status predicate after it.
-  return STATUS_PREDICATE.test(clause.slice(subject[0].length));
+  return (
+    STATUS_PREDICATE.test(clause.slice(subject[0].length)) ||
+    (/^(?:it|they)$/i.test(subject[1] ?? '') && isCurrentStatusQuestion(normalized))
+  );
 }
 
 export function currentStatusSearchQuery(
@@ -99,11 +100,12 @@ export function createCurrentStatusSearch(options: {
   quota: Pick<QuotaMiddleware, 'executeReserved'>;
   permissions: Pick<PermissionManager, 'getRateLimits'>;
   enabled: boolean;
+  limiter?: RateLimiter;
   shutdownSignal?: AbortSignal;
   moderate?: typeof moderateCommandPrompt;
   evaluate?: typeof evaluateSafetyDecision;
 }) {
-  const limiter = new RateLimiter(1);
+  const limiter = options.limiter ?? new RateLimiter(1);
   const moderate = options.moderate ?? moderateCommandPrompt;
   const evaluate = options.evaluate ?? evaluateSafetyDecision;
 

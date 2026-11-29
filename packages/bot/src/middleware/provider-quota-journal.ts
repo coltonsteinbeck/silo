@@ -8,6 +8,8 @@ import { openLocalQuotaJournal } from '../database/local-quota-journal';
 import type { ImageModelRejectionEvidence } from '../providers/image-rejection';
 
 const REPLAY_INTERVAL_MS = 60_000;
+const REPLAY_BATCH_SIZE = 25;
+const MAX_OUTSTANDING_OUTCOMES = 256;
 
 type ImageOutcome = 'rejected' | 'actual';
 type PendingQuotaOutcome =
@@ -21,6 +23,7 @@ type PendingQuotaOutcome =
     }
   | { kind: 'actual'; key: string; actual_amount: number }
   | { kind: 'unstarted'; key: string };
+type TerminalQuotaOutcome = Exclude<PendingQuotaOutcome, { kind: 'unstarted' }>;
 
 const deleteOutcome = {
   rejected: 'DELETE FROM rejections WHERE key = ?',
@@ -37,6 +40,8 @@ export class ProviderQuotaJournal {
   private path?: string;
   private replaying = false;
   private readonly starting = new Set<string>();
+  private readonly inFlight = new Set<string>();
+  private readonly deferred = new Map<string, TerminalQuotaOutcome>();
 
   constructor(
     private readonly store: Pick<
@@ -93,11 +98,15 @@ export class ProviderQuotaJournal {
   }
 
   beginStart(key: string): void {
+    if (this.inFlight.size + this.deferred.size >= MAX_OUTSTANDING_OUTCOMES) {
+      throw new Error('Provider quota settlement queue is full');
+    }
     if (!this.path) throw new Error('Provider quota journal was not prepared');
     const db = openLocalQuotaJournal(this.path);
     try {
       db.run('INSERT INTO starts (key) VALUES (?)', [key]);
       this.starting.add(key);
+      this.inFlight.add(key);
     } finally {
       db.close();
     }
@@ -121,39 +130,65 @@ export class ProviderQuotaJournal {
     void this.flush();
   }
 
+  finish(key: string): void {
+    this.inFlight.delete(key);
+  }
+
   recordRejected(
     key: string,
     guild: string,
     user: string,
     evidence: ImageModelRejectionEvidence
   ): void {
-    if (!this.path) throw new Error('Provider quota journal was not prepared');
-    const db = openLocalQuotaJournal(this.path);
-    try {
-      db.run(
-        `INSERT INTO rejections (key, guild, user, status, request_id) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (key) DO NOTHING`,
-        [key, guild, user, evidence.status, evidence.requestId]
-      );
-    } finally {
-      db.close();
-    }
+    this.record({
+      kind: 'rejected',
+      key,
+      guild,
+      user,
+      status: evidence.status,
+      request_id: evidence.requestId
+    });
   }
 
   recordActual(key: string, actualAmount: number): void {
+    this.record({ kind: 'actual', key, actual_amount: actualAmount });
+  }
+
+  private record(row: TerminalQuotaOutcome): void {
+    try {
+      this.persist(row);
+    } catch (error) {
+      // Admission reserves room for each in-flight call's terminal outcome.
+      if (this.inFlight.has(row.key) || this.deferred.size < MAX_OUTSTANDING_OUTCOMES) {
+        this.deferred.set(row.key, row);
+      }
+      throw error;
+    }
+  }
+
+  private persist(row: TerminalQuotaOutcome): void {
     if (!this.path) throw new Error('Provider quota journal was not prepared');
     const db = openLocalQuotaJournal(this.path);
     try {
-      db.run(
-        'INSERT INTO measurements (key, actual_amount) VALUES (?, ?) ON CONFLICT (key) DO NOTHING',
-        [key, actualAmount]
-      );
+      if (row.kind === 'actual') {
+        db.run(
+          'INSERT INTO measurements (key, actual_amount) VALUES (?, ?) ON CONFLICT (key) DO NOTHING',
+          [row.key, row.actual_amount]
+        );
+      } else {
+        db.run(
+          `INSERT INTO rejections (key, guild, user, status, request_id) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (key) DO NOTHING`,
+          [row.key, row.guild, row.user, row.status, row.request_id]
+        );
+      }
     } finally {
       db.close();
     }
   }
 
   acknowledge(key: string, outcome: ImageOutcome): void {
+    if (this.deferred.get(key)?.kind === outcome) this.deferred.delete(key);
     if (!this.path || !existsSync(this.path)) return;
     const db = openLocalQuotaJournal(this.path);
     try {
@@ -176,6 +211,7 @@ export class ProviderQuotaJournal {
     this.replaying = true;
     try {
       const path = await this.resolvePath();
+      await this.flushDeferred();
       if (!existsSync(path)) return;
       const db = this.open(path);
       try {
@@ -191,7 +227,7 @@ export class ProviderQuotaJournal {
              SELECT 'unstarted' AS kind, key, NULL, NULL, NULL, NULL, NULL, retry_at, rowid
                FROM starts WHERE retry_at <= ?1
                  AND key NOT IN (SELECT value FROM json_each(?2))
-             ORDER BY retry_at, entry_order, kind LIMIT 25`
+             ORDER BY retry_at, entry_order, kind LIMIT ${REPLAY_BATCH_SIZE}`
           )
           .all(now, JSON.stringify([...this.starting]));
         for (const row of pending) {
@@ -219,6 +255,25 @@ export class ProviderQuotaJournal {
       logger.warn('Provider quota journal could not replay');
     } finally {
       this.replaying = false;
+    }
+  }
+
+  private async flushDeferred(): Promise<void> {
+    for (const [key, row] of [...this.deferred.entries()].slice(0, REPLAY_BATCH_SIZE)) {
+      if (this.deferred.get(key) !== row) continue;
+      try {
+        try {
+          this.persist(row);
+        } catch {
+          await this.settle(row);
+        }
+        if (this.deferred.get(key) === row) this.deferred.delete(key);
+      } catch {
+        if (this.deferred.get(key) === row) {
+          this.deferred.delete(key);
+          this.deferred.set(key, row);
+        }
+      }
     }
   }
 

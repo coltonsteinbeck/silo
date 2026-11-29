@@ -27,7 +27,11 @@ import { routeAgentIntent } from './agent/intent-router';
 import { createProviderToolExecutor } from './agent/tool-executor';
 import { filterRequestedAgentTools, shouldClarifyDisabledMediaIntent } from './agent/tool-gates';
 import { resolveToolCapabilities, toAgentProviderCapabilities } from './agent/tool-capabilities';
-import { PostgresAdapter } from './database/postgres';
+import {
+  assertSessionLeaseTarget,
+  getPostgresClientTarget,
+  PostgresAdapter
+} from './database/postgres';
 import { AdminAdapter } from './database/admin-adapter';
 import { PermissionManager } from './permissions/manager';
 import { createCommands } from './commands';
@@ -76,6 +80,7 @@ import { CostAggregator } from './services/cost-aggregator';
 import { selectMemoryContext } from './services/memory-selector';
 import {
   createCurrentStatusSearch,
+  currentStatusSearchQuery,
   isCurrentStatusFollowup,
   ownPriorUserTexts
 } from './services/current-status-search';
@@ -126,7 +131,10 @@ import {
   type IntegerRangeResponse
 } from './services/integer-range';
 import { resolveReplyContext } from './services/reply-context';
-import { readableName, renderReadableUserMentions } from './services/readable-mentions';
+import {
+  conversationSpeakerLabels,
+  renderReadableUserMentions
+} from './services/readable-mentions';
 import { shouldHandleAssistantMessage } from './services/message-trigger';
 import { fetchUrlContextBlock, hasUrlContextCandidate } from './services/url-context';
 import {
@@ -399,14 +407,14 @@ export async function handleModalSubmit(
       interaction.customId === 'system_prompt_modal_text' ||
       interaction.customId === 'system_prompt_modal_voice'
     ) {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const forVoice = interaction.customId === 'system_prompt_modal_voice';
       const typeLabel = forVoice ? 'Voice' : 'Text';
 
       const guild = interaction.guild;
       if (!guild) {
-        await interaction.reply({
-          content: 'This can only be used in a server.',
-          flags: MessageFlags.Ephemeral
+        await interaction.editReply({
+          content: 'This can only be used in a server.'
         });
         return;
       }
@@ -415,15 +423,16 @@ export async function handleModalSubmit(
       const canEditPrompt = async () => {
         const member = await guild.members.fetch({ user: interaction.user.id, force: true });
         return (
-          member.permissions.has(PermissionFlagsBits.Administrator) &&
-          (await permissions.isAdmin(guild.id, interaction.user.id, member))
+          (await permissions.isAdmin(guild.id, interaction.user.id, member)) &&
+          (guild.members.cache?.get(interaction.user.id) ?? member).permissions.has(
+            PermissionFlagsBits.Administrator
+          )
         );
       };
       const denyEdit = () =>
-        interaction.reply({
+        interaction.editReply({
           content:
-            'You need current server admin permissions, including Discord Administrator, to save this prompt.',
-          flags: MessageFlags.Ephemeral
+            'You need current server admin permissions, including Discord Administrator, to save this prompt.'
         });
       if (!(await canEditPrompt())) {
         await denyEdit();
@@ -438,9 +447,8 @@ export async function handleModalSubmit(
           forVoice,
           error: validation.errors[0] || 'Invalid content'
         });
-        await interaction.reply({
-          content: `⚠️ The system prompt was rejected: ${validation.errors[0] || 'Invalid content.'}`,
-          flags: MessageFlags.Ephemeral
+        await interaction.editReply({
+          content: `⚠️ The system prompt was rejected: ${validation.errors[0] || 'Invalid content.'}`
         });
         return;
       }
@@ -474,9 +482,8 @@ export async function handleModalSubmit(
           customPromptGuardrails.category === 'guardrails/api_error_fail_closed'
             ? '⚠️ The system prompt could not be validated because safety systems are unavailable. Please try again shortly.'
             : `⚠️ The system prompt was blocked by safety checks${reasonSuffix}. Remove policy-override or unsafe instructions and try again.`;
-        await interaction.reply({
-          content: blockedMessage,
-          flags: MessageFlags.Ephemeral
+        await interaction.editReply({
+          content: blockedMessage
         });
         return;
       }
@@ -492,14 +499,12 @@ export async function handleModalSubmit(
       });
 
       if (sanitizedPrompt) {
-        await interaction.reply({
-          content: `✅ ${typeLabel} system prompt saved! (${sanitizedPrompt.length} characters)\n\nThe AI will now use this prompt when responding.`,
-          flags: MessageFlags.Ephemeral
+        await interaction.editReply({
+          content: `✅ ${typeLabel} system prompt saved! (${sanitizedPrompt.length} characters)\n\nThe AI will now use this prompt when responding.`
         });
       } else {
-        await interaction.reply({
-          content: `🗑️ ${typeLabel} system prompt cleared.`,
-          flags: MessageFlags.Ephemeral
+        await interaction.editReply({
+          content: `🗑️ ${typeLabel} system prompt cleared.`
         });
       }
       return;
@@ -512,7 +517,9 @@ export async function handleModalSubmit(
     });
   } catch (error) {
     logger.error('Error handling modal submit:', error);
-    if (!interaction.replied) {
+    if (interaction.deferred && !interaction.replied) {
+      await interaction.editReply({ content: 'An error occurred.' });
+    } else if (!interaction.replied) {
       await interaction.reply({
         content: 'An error occurred.',
         flags: MessageFlags.Ephemeral
@@ -565,14 +572,6 @@ export async function startBot(): Promise<void> {
   logger.info('Configuration loaded successfully');
 
   // Initialize database
-  const databaseTarget = new URL(config.database.url);
-  if (
-    databaseTarget.port === '6543' &&
-    (databaseTarget.hostname.endsWith('.supabase.co') ||
-      databaseTarget.hostname.endsWith('.pooler.supabase.com'))
-  ) {
-    throw new Error('Runtime leader lease requires a direct connection or session-mode pooler');
-  }
   const db = new PostgresAdapter(config.database.url, {
     ssl: config.database.ssl,
     maxConnections: config.database.maxConnections
@@ -583,22 +582,21 @@ export async function startBot(): Promise<void> {
   commandShutdown.signal.addEventListener('abort', () => voiceSessionManager.shutdown(), {
     once: true
   });
+  const leaseClient = new PostgresClient({
+    ...db.pool.options,
+    connectionTimeoutMillis: 5000,
+    application_name: 'silo-runtime-leader'
+  });
+  assertSessionLeaseTarget(leaseClient);
   const runtimeLease = await RuntimeLeaderLease.acquire(
-    new PostgresClient({
-      ...db.pool.options,
-      connectionTimeoutMillis: 5000,
-      application_name: 'silo-runtime-leader'
-    }),
+    leaseClient,
     config.discord.clientId,
     () => {
       commandShutdown.abort();
       logger.error('Runtime leader lease lost; terminating to prevent duplicate bot activity');
       try {
         voiceQuotaJournal?.finishOnLeaseLoss(measurements =>
-          settleVoiceQuotaOnLeaseLoss(
-            { connectionString: db.pool.options.connectionString, ssl: db.pool.options.ssl },
-            measurements
-          )
+          settleVoiceQuotaOnLeaseLoss(getPostgresClientTarget(leaseClient), measurements)
         );
       } finally {
         process.exit(1);
@@ -642,10 +640,12 @@ export async function startBot(): Promise<void> {
   const available = providers.getAvailableProviders();
   logger.info('Available providers:', available);
   const agentGraphConfig = createAgentGraphRuntimeConfig();
+  const searchLimiter = new RateLimiter(1);
   const lookupCurrentStatus = createCurrentStatusSearch({
     registry: providers,
     quota: quotaMiddleware,
     permissions,
+    limiter: searchLimiter,
     enabled: agentGraphConfig.searchEnabled,
     shutdownSignal: commandShutdown.signal
   });
@@ -673,7 +673,8 @@ export async function startBot(): Promise<void> {
       return (await resolveRuntimePrompt(guildId, runtimeConfig.systemPrompt)).promptPolicy
         .promptHash;
     },
-    voiceQuotaJournal
+    voiceQuotaJournal,
+    searchLimiter
   );
   const drawCommand = commands.get('draw');
   const radioCommand = commands.get('radio');
@@ -697,7 +698,14 @@ export async function startBot(): Promise<void> {
   });
 
   // Initialize health server
-  const healthServer = new HealthServer(client, db, 3000, () => runtimeLease.isHeld());
+  let scopedReady = commandSyncMode === 'legacy';
+  const healthServer = new HealthServer(
+    client,
+    db,
+    3000,
+    () => runtimeLease.isHeld(),
+    () => scopedReady
+  );
   await healthServer.start();
 
   process.on('SIGTERM', () => {
@@ -742,7 +750,6 @@ export async function startBot(): Promise<void> {
   // process guild activity or start jobs that can send Discord messages.
   if (commandSyncMode !== 'none') costAggregator.start();
 
-  let scopedReady = commandSyncMode === 'legacy';
   const admitsEvent = (guildId: string | null | undefined): boolean =>
     commandSyncMode !== 'none' &&
     scopedReady &&
@@ -1460,7 +1467,8 @@ export async function startBot(): Promise<void> {
           const promptSentiment =
             deterministicRangeRequest ||
             deterministicDateRequest ||
-            isCurrentStatusQuestion(processedContent)
+            isCurrentStatusQuestion(processedContent) ||
+            isCurrentStatusFollowup(processedContent)
               ? classifyPromptDeterministic(processedContent)
               : await sentimentClassifier.classifyPrompt(processedContent);
           const sentimentApplied = shouldApplySentiment(promptSentiment);
@@ -1722,11 +1730,14 @@ export async function startBot(): Promise<void> {
             modelCircuitKey,
             promptHash
           );
-          const lowContextHistoryDisabled = !shouldIncludeConversationHistoryForPrompt({
-            latestUserText: conversationContext.mergedUserContent,
-            hasReplyContext: Boolean(conversationContext.directReplyMessageId),
-            hasVisionTargets: conversationContext.visionTargets.length > 0
-          });
+          const statusFollowup = isCurrentStatusFollowup(processedContent);
+          const lowContextHistoryDisabled =
+            !statusFollowup &&
+            !shouldIncludeConversationHistoryForPrompt({
+              latestUserText: conversationContext.mergedUserContent,
+              hasReplyContext: Boolean(conversationContext.directReplyMessageId),
+              hasVisionTargets: conversationContext.visionTargets.length > 0
+            });
           const contextReuseDisabledForTurn =
             Boolean(deterministicRangeResponse) ||
             inheritedContextDisabled ||
@@ -1737,7 +1748,8 @@ export async function startBot(): Promise<void> {
           const skipMemoryForCurrentInformation =
             contextReuseDisabledForTurn ||
             deterministicDateRequest ||
-            isCurrentStatusQuestion(processedContent);
+            isCurrentStatusQuestion(processedContent) ||
+            statusFollowup;
           const memoryPromise = skipMemoryForCurrentInformation
             ? Promise.resolve({
                 context: '',
@@ -1975,10 +1987,8 @@ export async function startBot(): Promise<void> {
             !lowContextHistoryDisabled;
           const historyForPrompt = includeConversationHistory ? prunedHistoryForPrompt : [];
           const priorOwnUserTexts = ownPriorUserTexts(historyForPrompt, message.author.id);
-          const previousUserTask = selectLatestTaskDefiningUserText(
-            priorOwnUserTexts.filter(text => !isCurrentStatusFollowup(text))
-          );
-          const currentStatusQuestion = isCurrentStatusQuestion(processedContent, previousUserTask);
+          const currentStatusQuestion =
+            currentStatusSearchQuery(processedContent, priorOwnUserTexts) !== null;
           const currentStatusSearchResult =
             currentImageUrls.length === 0 &&
             inputSafetyDecision?.action === 'allow' &&
@@ -2011,19 +2021,20 @@ export async function startBot(): Promise<void> {
             );
           }
 
+          const speakerLabels = conversationSpeakerLabels(historyForPrompt, userId => {
+            const historicalMember =
+              userId === message.author.id ? member : message.guild?.members.cache.get(userId);
+            return (
+              historicalMember?.displayName || message.client.users.cache.get(userId)?.username
+            );
+          });
           const messages = historyForPrompt.map(msg => {
             if (msg.role !== 'user') {
               return { role: msg.role, content: sanitizeDiscordMassMentions(msg.content) };
             }
-            const historicalMember =
-              msg.userId === message.author.id
-                ? member
-                : message.guild?.members.cache.get(msg.userId);
-            const historicalUser = message.client.users.cache.get(msg.userId);
-            const name = readableName(historicalMember?.displayName || historicalUser?.username);
             return {
               role: msg.role,
-              content: `[User: ${name}] ${sanitizeDiscordMassMentions(renderReadableUserMentions(msg.content))}`
+              content: `[User: ${speakerLabels.get(msg.userId)}] ${sanitizeDiscordMassMentions(renderReadableUserMentions(msg.content))}`
             };
           });
           const recentAssistantMessages = prunedHistoryForPrompt

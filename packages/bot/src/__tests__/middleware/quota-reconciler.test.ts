@@ -1,7 +1,38 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { QuotaReservationReconciler } from '../../middleware/quota-reconciler';
 
 describe('QuotaReservationReconciler', () => {
+  test('a stopped run no longer responds to its previous abort signal', () => {
+    const reconciler = new QuotaReservationReconciler({
+      reconcileQuotaUsageReservations: async () => ({
+        processed: 0,
+        committed: 0,
+        released: 0,
+        failed: 0
+      }),
+      getQuotaReservationBacklog: async () => ({
+        reserved: 0,
+        attempted: 0,
+        staleAttempted: 0,
+        oldestAttemptedSeconds: 0
+      })
+    });
+    const original = new AbortController();
+    const replacement = new AbortController();
+    const stop = spyOn(reconciler, 'stop');
+    try {
+      reconciler.start(original.signal);
+      reconciler.stop();
+      reconciler.start(replacement.signal);
+      original.abort();
+      expect(stop).toHaveBeenCalledTimes(1);
+      replacement.abort();
+      expect(stop).toHaveBeenCalledTimes(2);
+    } finally {
+      reconciler.stop();
+      stop.mockRestore();
+    }
+  });
   test('runs a bounded batch and reads aggregate backlog only', async () => {
     const reconcileQuotaUsageReservations = mock(async () => ({
       processed: 1,

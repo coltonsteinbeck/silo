@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { Message } from 'discord.js';
 import {
+  conversationSpeakerLabels,
   readableMessageAuthor,
   readableName,
   renderReadableUserMentions
@@ -8,6 +9,20 @@ import {
 
 const FIRST_ID = '1'.repeat(17);
 const SECOND_ID = '2'.repeat(17);
+
+test('disambiguates repeated display names without emitting Discord IDs', () => {
+  const labels = conversationSpeakerLabels(
+    [
+      { role: 'user', userId: FIRST_ID },
+      { role: 'user', userId: SECOND_ID },
+      { role: 'user', userId: FIRST_ID },
+      { role: 'user', userId: 'unknown' },
+      { role: 'user', userId: 'unique' }
+    ],
+    id => (id === 'unknown' ? undefined : id === 'unique' ? 'Jordan' : 'Alex')
+  );
+  expect([...labels.values()]).toEqual(['Alex #1', 'Alex #2', 'someone #3', 'Jordan']);
+});
 
 function mentionMessage(
   users: Record<string, { username: string; globalName?: string | null; displayName?: string }>

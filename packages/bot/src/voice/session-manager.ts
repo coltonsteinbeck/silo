@@ -107,8 +107,8 @@ export class VoiceSessionManager {
     if (!reservation.acquired) {
       const activityName =
         reservation.conflictType === 'radio' ? 'radio playback' : 'another voice session';
-      throw new Error(
-        `Cannot start voice chat because ${activityName} is active in <#${reservation.channelId}>.`
+      throw new VoiceSessionConflictError(
+        `Cannot start voice chat because ${activityName} is active. Wait for it to end and try again.`
       );
     }
 
@@ -127,6 +127,14 @@ export class VoiceSessionManager {
       guildVoiceCoordinator.release(guildId, reservation.token);
       throw error;
     }
+    const abandon = () => {
+      if (
+        guildVoiceCoordinator.release(guildId, reservation.token) &&
+        connection.state.status !== VoiceConnectionStatus.Destroyed
+      ) {
+        connection.destroy();
+      }
+    };
 
     logger.debug('[VoiceSessionManager] Joining Discord voice', { state: connection.state.status });
     connection.on('stateChange', (oldState, newState) => {
@@ -148,18 +156,29 @@ export class VoiceSessionManager {
       logger.error('[VoiceSessionManager] Discord voice did not become ready', {
         state: connection.state.status
       });
-      guildVoiceCoordinator.release(guildId, reservation.token);
-      if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
+      abandon();
       throw new Error('Failed to connect to Discord voice before the timeout.', { cause: error });
     }
 
     if (this.shuttingDown || !isReadyInChannel(connection, channel.id)) {
-      guildVoiceCoordinator.release(guildId, reservation.token);
-      if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
+      abandon();
       throw new Error(
         this.shuttingDown ? 'Voice is shutting down.' : 'Discord voice connection changed channels.'
       );
     }
+
+    const sessionInfo: SessionInfo = {
+      connection,
+      activeSpeakers: new Map(),
+      guildId,
+      channelId: channel.id,
+      leaseToken: reservation.token
+    };
+    if (!guildVoiceCoordinator.commit(guildId, reservation.token, sessionInfo)) {
+      abandon();
+      throw new Error('Voice session ownership changed before the connection became ready.');
+    }
+    this.sessions.set(guildId, sessionInfo);
 
     // Handle disconnection
     connection.on(VoiceConnectionStatus.Disconnected, async () => {
@@ -178,20 +197,6 @@ export class VoiceSessionManager {
     connection.on(VoiceConnectionStatus.Destroyed, () => {
       this.cleanup(guildId, connection);
     });
-
-    const sessionInfo: SessionInfo = {
-      connection,
-      activeSpeakers: new Map(),
-      guildId,
-      channelId: channel.id,
-      leaseToken: reservation.token
-    };
-    if (!guildVoiceCoordinator.commit(guildId, reservation.token, sessionInfo)) {
-      connection.destroy();
-      guildVoiceCoordinator.release(guildId, reservation.token);
-      throw new Error('Voice session ownership changed before the connection became ready.');
-    }
-    this.sessions.set(guildId, sessionInfo);
 
     return connection;
   }

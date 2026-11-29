@@ -1,4 +1,4 @@
-import { Pool, PoolClient } from 'pg';
+import { Pool, PoolClient, type Client } from 'pg';
 import { readFileSync, readdirSync, existsSync, statSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import {
@@ -13,17 +13,37 @@ import {
   logger
 } from '@silo/core';
 
+function isHostedPostgres(host: string): boolean {
+  return /\.(?:supabase\.co|pooler\.supabase\.com)\.?$/i.test(host);
+}
+
+export function assertSessionLeaseTarget({ host, port }: Pick<Client, 'host' | 'port'>): void {
+  if (isHostedPostgres(host) && port === 6543) {
+    throw new Error('Runtime leader lease requires a direct connection or session-mode pooler');
+  }
+}
+
+export function getPostgresClientTarget(client: Client) {
+  const { host, port, user, password, database, ssl } = client;
+  return { host, port, user, password, database, ssl };
+}
+
 export function resolvePostgresTransport(
   connectionString: string,
   ssl?: boolean,
-  environment: { PGSSLMODE?: string; NODE_TLS_REJECT_UNAUTHORIZED?: string } = {
+  environment: { PGHOST?: string; PGSSLMODE?: string; NODE_TLS_REJECT_UNAUTHORIZED?: string } = {
+    PGHOST: process.env.PGHOST,
     PGSSLMODE: process.env.PGSSLMODE,
     NODE_TLS_REJECT_UNAUTHORIZED: process.env.NODE_TLS_REJECT_UNAUTHORIZED
   }
 ) {
   const url = new URL(connectionString);
   const host = url.searchParams.getAll('host').at(-1) || decodeURIComponent(url.hostname);
-  const hostedSupabase = /\.(?:supabase\.co|pooler\.supabase\.com)\.?$/i.test(host);
+  if (url.protocol !== 'socket:' && !host && environment.PGHOST) {
+    url.searchParams.set('host', environment.PGHOST);
+  }
+  const hostedSupabase =
+    url.protocol !== 'socket:' && isHostedPostgres(host || environment.PGHOST || '');
   const mode = url.searchParams.getAll('sslmode').at(-1) || environment.PGSSLMODE;
   const urlSsl = url.searchParams.getAll('ssl').at(-1);
   const hasCertificate = ['sslcert', 'sslkey', 'sslrootcert'].some(name =>
@@ -31,6 +51,9 @@ export function resolvePostgresTransport(
   );
   if (mode === 'no-verify' || urlSsl === 'no-verify') {
     throw new Error('Database TLS requires server certificate verification.');
+  }
+  if (mode === 'disable' && hasCertificate) {
+    throw new Error('Database TLS certificate settings conflict with disabled TLS.');
   }
   if (
     hostedSupabase ||
@@ -45,7 +68,7 @@ export function resolvePostgresTransport(
     url.searchParams.set('sslmode', 'verify-full');
     return { connectionString: url.toString(), ssl: { rejectUnauthorized: true } };
   }
-  return { connectionString, ssl: false };
+  return { connectionString: url.toString(), ssl: false };
 }
 
 // Type for database rows returned from queries

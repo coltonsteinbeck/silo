@@ -59,7 +59,12 @@ describe('runtime feedback modal routing', () => {
 });
 
 test('a former administrator cannot save an already opened prompt editor', async () => {
-  const fetchMember = mock(async () => ({ permissions: { has: () => false } }));
+  let administrator = true;
+  const deferReply = mock(async () => {});
+  const fetchMember = mock(async () => {
+    expect(deferReply).toHaveBeenCalledTimes(1);
+    return { permissions: { has: () => administrator } };
+  });
   const readPrompt = mock(() => 'synthetic prompt');
   const setSystemPrompt = mock(async () => {});
   const reply = mock(async () => {});
@@ -69,9 +74,16 @@ test('a former administrator cannot save an already opened prompt editor', async
       guild: { id: 'guild-a', members: { fetch: fetchMember } },
       user: { id: 'user-a' },
       fields: { getTextInputValue: readPrompt },
-      reply
+      deferReply,
+      editReply: reply
     } as unknown as ModalSubmitInteraction,
-    { getUserRole: async () => ({ roleTier: 'admin' }), setSystemPrompt } as unknown as AdminAdapter
+    {
+      getUserRole: async () => {
+        administrator = false;
+        return { roleTier: 'admin' };
+      },
+      setSystemPrompt
+    } as unknown as AdminAdapter
   );
   expect(fetchMember).toHaveBeenCalledWith({ user: 'user-a', force: true });
   expect(readPrompt).not.toHaveBeenCalled();

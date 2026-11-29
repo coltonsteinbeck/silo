@@ -100,13 +100,13 @@ export class SearchCommand {
         .setMinLength(1)
         .setMaxLength(2000)
     );
-  private readonly limiter = new RateLimiter(1);
 
   constructor(
     private registry: ProviderRegistry,
     private quota: QuotaMiddleware,
     private permissions: PermissionManager,
-    private shutdownSignal?: AbortSignal
+    private shutdownSignal?: AbortSignal,
+    private readonly limiter = new RateLimiter(1)
   ) {}
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {

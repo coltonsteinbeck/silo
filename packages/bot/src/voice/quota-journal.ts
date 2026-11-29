@@ -304,7 +304,10 @@ export class VoiceQuotaJournal {
 }
 
 export function settleVoiceQuotaOnLeaseLoss(
-  config: Pick<ClientConfig, 'connectionString' | 'ssl'>,
+  config: Pick<
+    ClientConfig,
+    'connectionString' | 'host' | 'port' | 'user' | 'password' | 'database' | 'ssl'
+  >,
   measurements: [string, number][]
 ): void {
   // Keep the bot event loop stopped until exit. The child can only settle quota.

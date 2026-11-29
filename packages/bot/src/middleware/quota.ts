@@ -99,6 +99,7 @@ export class QuotaMiddleware {
       | 'beginStart'
       | 'authorizeStart'
       | 'cancelStart'
+      | 'finish'
       | 'recordRejected'
       | 'recordActual'
       | 'acknowledge'
@@ -345,6 +346,21 @@ export class QuotaMiddleware {
 
     const { reservation } = decision;
     const journal = params.usageType === 'voice_minutes' ? undefined : this.providerQuotaJournal;
+    return this.runReserved(params, reservation, journal).finally(() =>
+      journal?.finish(reservation.idempotencyKey)
+    );
+  }
+
+  private async runReserved<T>(
+    params: QuotaReservationRequest & {
+      beforeAttempt?: () => void | Promise<void>;
+      signal?: AbortSignal;
+      execute: (reservedAmount: number) => Promise<T>;
+      getActualAmount: (value: T) => number;
+    },
+    reservation: QuotaReservationRow,
+    journal: QuotaMiddleware['providerQuotaJournal']
+  ): Promise<ReservedQuotaExecution<T>> {
     if (params.beforeAttempt || journal) {
       try {
         await params.beforeAttempt?.();

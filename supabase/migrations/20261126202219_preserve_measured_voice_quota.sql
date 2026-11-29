@@ -7,7 +7,12 @@
 -- The immediately preceding migration defined the same expiry routines, so
 -- retain them and delete this ledger entry in one transaction:
 -- DELETE FROM public.schema_migrations WHERE filename = '20261126202219_preserve_measured_voice_quota.sql';
--- Keep the identity row so a later deployment can reopen the same journal.
+-- To also remove the identity table, stop both voice and provider admissions
+-- and drain both journals first. Back up the singleton database_id in
+-- protected storage. In the ledger transaction above, drop
+-- public.voice_quota_database_identity to also remove its grants and policy.
+-- Before restarting a later installation, restore that exact UUID into the
+-- singleton row if the existing journal files must be reopened.
 
 CREATE TABLE IF NOT EXISTS public.voice_quota_database_identity (
   singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),

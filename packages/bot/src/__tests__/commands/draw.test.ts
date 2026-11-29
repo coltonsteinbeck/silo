@@ -332,6 +332,32 @@ describe('DrawCommand', () => {
       expect(interaction.deferReply).toHaveBeenCalled();
     });
 
+    test('leaves quota unattempted if a provider cannot prepare references', async () => {
+      const prepareImage = mock(async () => {
+        throw new Error('fixture download failed');
+      });
+      const generateImage = mock(async () => ({ url: 'https://images.example.test/image.png' }));
+      const markAttempted = mock(() => {});
+      mockRegistry.getImageProvider.mockReturnValue({
+        name: 'openai',
+        prepareImage,
+        generateImage
+      });
+      const quota = {
+        executeReserved: async (request: any) => {
+          await request.beforeAttempt();
+          markAttempted();
+          return { allowed: true, value: await request.execute() };
+        }
+      };
+      command = new DrawCommand(mockRegistry, quota as any);
+      const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
+      await command.execute(interaction as any);
+      expect(prepareImage).toHaveBeenCalledTimes(1);
+      expect(markAttempted).not.toHaveBeenCalled();
+      expect(generateImage).not.toHaveBeenCalled();
+    });
+
     test('records provider usage with the actual image model and token counts', async () => {
       const imageUsage = { inputTokens: 100, imageInputTokens: 70, outputTokens: 400 };
       const logEvent = mock(async () => {});
