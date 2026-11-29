@@ -31,6 +31,7 @@ BEGIN
     WHERE attrelid = 'public.quota_usage_reservations'::regclass
       AND NOT attisdropped AND NOT attnotnull AND atttypmod = -1
       AND attgenerated = '' AND attidentity = ''
+      AND (attname = 'settlement_version' OR NOT atthasdef)
       AND ((attname IN ('rejection_provider', 'rejection_code', 'rejection_request_id')
             AND atttypid = 'text'::regtype)
            OR (attname IN ('rejection_status', 'settlement_version')

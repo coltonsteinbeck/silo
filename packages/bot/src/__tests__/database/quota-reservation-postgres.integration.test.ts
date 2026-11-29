@@ -828,6 +828,17 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           .filter(row => /rejection|attempt_shape|settlement_version/.test(row.conname))
           .every(row => row.convalidated)
       ).toBe(true);
+      await client.query(`
+        ALTER TABLE public.quota_usage_reservations
+        ALTER COLUMN rejection_provider SET DEFAULT 'openai'
+      `);
+      const migration = readFileSync(
+        new URL(`../../../../../supabase/migrations/${guardFiles[0]}`, import.meta.url),
+        'utf8'
+      );
+      await expect(client.query(migration)).rejects.toThrow(
+        'Incompatible image rejection evidence columns'
+      );
     } finally {
       await client.query('ROLLBACK');
       client.release();
