@@ -356,7 +356,7 @@ export class RadioManager {
           });
           phase = 'audio_resource';
           const resource = this.source.createAudioResource(prepared, firstTrack);
-          this.assertStartupOwner(guildId, pending);
+          this.assertStartupCurrent(guildId, pending);
           if (!hasHumanListeners(channel)) {
             throw new RadioError('EMPTY_VOICE_CHANNEL', EMPTY_VOICE_CHANNEL_MESSAGE);
           }
@@ -432,7 +432,7 @@ export class RadioManager {
             pending.controller.signal,
             'VOICE_CONNECTION_READY_TIMEOUT'
           );
-          this.assertStartupOwner(guildId, pending);
+          this.assertStartupCurrent(guildId, pending, queue);
           if (!hasHumanListeners(channel)) {
             throw new RadioError('EMPTY_VOICE_CHANNEL', EMPTY_VOICE_CHANNEL_MESSAGE);
           }
@@ -457,7 +457,7 @@ export class RadioManager {
             pending.controller.signal,
             'PLAYER_START_TIMEOUT'
           );
-          this.assertStartupOwner(guildId, pending);
+          this.assertStartupCurrent(guildId, pending, queue);
           if (!hasHumanListeners(channel)) {
             throw new RadioError('EMPTY_VOICE_CHANNEL', EMPTY_VOICE_CHANNEL_MESSAGE);
           }
@@ -511,9 +511,12 @@ export class RadioManager {
     );
   }
 
-  private assertStartupOwner(guildId: string, pending: PendingStartup): void {
+  private assertStartupCurrent(guildId: string, pending: PendingStartup, queue?: RadioQueue): void {
     if (pending.controller.signal.aborted || this.pendingStartups.get(guildId) !== pending) {
       throw new RadioError('PLAYBACK_CANCELLED', 'Radio startup was superseded.');
+    }
+    if (queue && queue.connection.joinConfig.channelId !== queue.voiceChannel.id) {
+      throw new RadioError('VOICE_CONNECTION_FAILED', 'The voice channel changed during startup.');
     }
   }
 

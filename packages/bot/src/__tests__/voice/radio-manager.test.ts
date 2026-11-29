@@ -102,7 +102,7 @@ function createHarness({
   const runtime = {
     createPlayer: mock(() => player),
     joinVoice: mock(() => connection),
-    waitForState: mock(async () => undefined)
+    waitForState: mock(async (_target: unknown, _status: string) => undefined)
   };
   const manager = new RadioManager({
     source: source as never,
@@ -230,6 +230,30 @@ describe('RadioManager', () => {
     expect(harness.player.pause).not.toHaveBeenCalled();
     await harness.manager.stopAll();
   });
+
+  test.each([VoiceConnectionStatus.Ready, AudioPlayerStatus.Playing])(
+    'releases a pending startup when the bot moves before %s',
+    async startupState => {
+      const harness = createHarness();
+      harness.runtime.waitForState.mockImplementation(async (_target, status) => {
+        if (status === startupState) harness.connection.joinConfig.channelId = 'other-room';
+      });
+
+      await harness.manager.play(
+        harness.makeInteraction() as never,
+        'first',
+        harness.channel as never
+      );
+
+      expect(harness.manager.getQueue('guild')).toBeNull();
+      expect(harness.coordinator.getActiveActivity('guild')).toBeNull();
+      expect(harness.connection.destroy).toHaveBeenCalledTimes(1);
+      expect(harness.prepared[0]?.stream.destroyed).toBe(true);
+      if (startupState === VoiceConnectionStatus.Ready) {
+        expect(harness.connection.subscribe).not.toHaveBeenCalled();
+      }
+    }
+  );
 
   test('skip advances even when repeat-one is selected', async () => {
     const harness = createHarness({
