@@ -6,7 +6,11 @@
  */
 
 import { describe, test, expect, mock, beforeEach } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { QuotaMiddleware } from '../../middleware/quota';
+import { ImageQuotaJournal } from '../../middleware/image-quota-journal';
 import { ImageModelRejectedBeforeGenerationError } from '../../providers/image-rejection';
 
 describe('QuotaMiddleware', () => {
@@ -487,8 +491,121 @@ describe('QuotaMiddleware', () => {
       expect(mockAdminDb.commitQuotaUsage).toHaveBeenCalledWith('message:2:zero-usage', 500);
     });
 
+    test('replays exact successful image usage after database loss and restart', async () => {
+      const directory = mkdtempSync(join(tmpdir(), 'silo-image-usage-'));
+      let databaseDown = false;
+      const identity = mock(async () => {
+        if (databaseDown) throw new Error('database unavailable');
+        return 'fixture-database';
+      });
+      mockAdminDb.recordQuotaUsageActual.mockImplementation(async () => {
+        if (databaseDown) throw new Error('database unavailable');
+      });
+      const key = 'draw:synthetic:successful-image';
+      try {
+        const journal = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+        const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
+        const response = await middleware.executeReserved({
+          operationKey: key,
+          guildId: 'guild1',
+          userId: 'user1',
+          member: { id: 'user1' } as never,
+          usageType: 'images',
+          requestedAmount: 3,
+          execute: async () => {
+            databaseDown = true;
+            return { usage: 2 };
+          },
+          getActualAmount: value => value.usage
+        });
+        expect(response).toMatchObject({ allowed: true, actualAmount: 2, settlementPending: true });
+        expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
+
+        databaseDown = false;
+        const restarted = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+        await restarted.flush();
+        await restarted.flush();
+        expect(mockAdminDb.recordQuotaUsageActual).toHaveBeenLastCalledWith(key, 2);
+        expect(mockAdminDb.commitQuotaUsage.mock.calls).toEqual([[key, 2]]);
+        expect(mockAdminDb.releaseRejectedImageQuotaUsage).not.toHaveBeenCalled();
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    test('prepares the journal before dispatch and retains rejections when the database drops', async () => {
+      const directory = mkdtempSync(join(tmpdir(), 'silo-image-admission-'));
+      let databaseDown = true;
+      const identity = mock(async () => {
+        if (databaseDown) throw new Error('database identity unavailable');
+        return 'fixture-database';
+      });
+      mockAdminDb.releaseRejectedImageQuotaUsage.mockImplementation(async (key: string) => {
+        if (databaseDown) throw new Error('database unavailable');
+        return { idempotencyKey: key, status: 'released' };
+      });
+      const rejection = new ImageModelRejectedBeforeGenerationError({
+        provider: 'openai',
+        status: 404,
+        code: 'model_not_found',
+        requestId: 'req_synthetic_outage'
+      });
+      const execute = mock(async () => {
+        databaseDown = true;
+        throw rejection;
+      });
+      try {
+        const journal = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+        const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
+        const request = {
+          operationKey: 'draw:synthetic:identity-unavailable',
+          guildId: 'guild1',
+          userId: 'user1',
+          member: { id: 'user1' } as never,
+          usageType: 'images' as const,
+          requestedAmount: 1,
+          execute,
+          getActualAmount: () => 1
+        };
+        await expect(middleware.executeReserved(request)).rejects.toThrow(
+          'database identity unavailable'
+        );
+        expect(execute).not.toHaveBeenCalled();
+        expect(mockAdminDb.markQuotaUsageAttempted).not.toHaveBeenCalled();
+        expect(mockAdminDb.releaseQuotaUsage).toHaveBeenCalledWith(
+          request.operationKey,
+          'pre_attempt_check_failed'
+        );
+
+        databaseDown = false;
+        const retryKey = 'draw:synthetic:rejected-during-outage';
+        await expect(
+          middleware.executeReserved({ ...request, operationKey: retryKey })
+        ).rejects.toThrow('Image credit settlement needs review');
+        expect(identity).toHaveBeenCalledTimes(2);
+        databaseDown = false;
+        const restarted = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+        await restarted.flush();
+        expect(mockAdminDb.releaseRejectedImageQuotaUsage).toHaveBeenCalledTimes(4);
+        expect(mockAdminDb.releaseRejectedImageQuotaUsage).toHaveBeenLastCalledWith(
+          retryKey,
+          request.guildId,
+          request.userId,
+          { status: 404, code: 'model_not_found', requestId: 'req_synthetic_outage' }
+        );
+        expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
     test('settles a correlated model rejection without committing image credits', async () => {
-      const journal = { record: mock(async () => {}), acknowledge: mock((_key: string) => {}) };
+      const journal = {
+        prepare: mock(async () => {}),
+        recordRejected: mock(() => {}),
+        recordActual: mock(() => {}),
+        acknowledge: mock(() => {})
+      };
       const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
       const rejection = new ImageModelRejectedBeforeGenerationError({
         provider: 'openai',
@@ -518,15 +635,21 @@ describe('QuotaMiddleware', () => {
       );
       expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
       expect(mockAdminDb.releaseQuotaUsage).not.toHaveBeenCalled();
-      expect(journal.record).toHaveBeenCalledTimes(1);
-      expect(journal.acknowledge).toHaveBeenCalledWith('draw:synthetic:1');
+      expect(journal.recordRejected).toHaveBeenCalledTimes(1);
+      expect(journal.recordActual).not.toHaveBeenCalled();
+      expect(journal.acknowledge).toHaveBeenCalledWith('draw:synthetic:1', 'rejected');
     });
 
     test('surfaces model rejection for credit remediation when the release cannot be written', async () => {
       mockAdminDb.releaseRejectedImageQuotaUsage = mock(async () => {
         throw new Error('database unavailable');
       });
-      const journal = { record: mock(async () => {}), acknowledge: mock((_key: string) => {}) };
+      const journal = {
+        prepare: mock(async () => {}),
+        recordRejected: mock(() => {}),
+        recordActual: mock(() => {}),
+        acknowledge: mock(() => {})
+      };
       const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
       const rejection = new ImageModelRejectedBeforeGenerationError({
         provider: 'openai',
@@ -550,33 +673,45 @@ describe('QuotaMiddleware', () => {
       ).rejects.toThrow('Image credit settlement needs review');
       expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
       expect(mockAdminDb.releaseQuotaUsage).not.toHaveBeenCalled();
-      expect(journal.record).toHaveBeenCalledTimes(1);
+      expect(journal.recordRejected).toHaveBeenCalledTimes(1);
+      expect(journal.recordActual).not.toHaveBeenCalled();
       expect(journal.acknowledge).not.toHaveBeenCalled();
     });
 
-    test('keeps an attempted reservation pending when provider outcome is ambiguous', async () => {
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
+    test.each(['text_tokens', 'images'] as const)(
+      'keeps a %s reservation pending when the provider outcome is ambiguous',
+      async usageType => {
+        const journal = {
+          prepare: mock(async () => {}),
+          recordRejected: mock(() => {}),
+          recordActual: mock(() => {}),
+          acknowledge: mock(() => {})
+        };
+        const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
 
-      await expect(
-        middleware.executeReserved({
-          operationKey: 'message:3:primary',
-          guildId: 'guild1',
-          userId: 'user1',
-          member: { id: 'user1' } as any,
-          usageType: 'text_tokens',
-          requestedAmount: 500,
-          minimumAmount: 1,
-          execute: async () => {
-            throw new Error('provider timeout');
-          },
-          getActualAmount: () => 1
-        })
-      ).rejects.toThrow('provider timeout');
+        await expect(
+          middleware.executeReserved({
+            operationKey: 'message:3:primary',
+            guildId: 'guild1',
+            userId: 'user1',
+            member: { id: 'user1' } as never,
+            usageType,
+            requestedAmount: 1,
+            minimumAmount: 1,
+            execute: async () => {
+              throw new Error('provider timeout');
+            },
+            getActualAmount: () => 1
+          })
+        ).rejects.toThrow('provider timeout');
 
-      expect(mockAdminDb.markQuotaUsageAttempted).toHaveBeenCalledTimes(1);
-      expect(mockAdminDb.releaseQuotaUsage).not.toHaveBeenCalled();
-      expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
-    });
+        expect(mockAdminDb.markQuotaUsageAttempted).toHaveBeenCalledTimes(1);
+        expect(mockAdminDb.releaseQuotaUsage).not.toHaveBeenCalled();
+        expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
+        expect(journal.recordRejected).not.toHaveBeenCalled();
+        expect(journal.recordActual).not.toHaveBeenCalled();
+      }
+    );
 
     test('releases only when the provider attempt transition never completes', async () => {
       mockAdminDb.markQuotaUsageAttempted = mock(async () => {

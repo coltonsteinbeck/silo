@@ -158,6 +158,27 @@ describe('bounded current-status search', () => {
     ).toEqual([topic]);
   });
 
+  test('resolves a demonstrative release follow-up against the previous subject', () => {
+    const followup = 'Has that come out yet?';
+    expect(currentStatusSearchQuery(followup, [topic])).toBe(
+      `Prior topic: ${topic}\nFollow-up: ${followup}`
+    );
+    expect(currentStatusSearchQuery(followup, [])).toBeNull();
+    const named = 'Has that new ExampleOS 5 update come out yet?';
+    expect(currentStatusSearchQuery(named, [topic])).toBe(named);
+  });
+
+  test('searches explicit embedded subjects without using conversation history', () => {
+    const explicit = 'Is it possible that ExampleOS 5 is available now?';
+    expect(currentStatusSearchQuery(explicit, [])).toBe(explicit);
+    expect(currentStatusSearchQuery(explicit, [topic])).toBe(explicit);
+    const dependent = 'Is it possible that it is available now?';
+    expect(currentStatusSearchQuery(dependent, [])).toBeNull();
+    expect(currentStatusSearchQuery(dependent, [topic])).toBe(
+      `Prior topic: ${topic}\nFollow-up: ${dependent}`
+    );
+  });
+
   test('returns the fallback when quota admission or settlement outlives shutdown', async () => {
     const shutdown = new AbortController();
     const f = fixture({ shutdownSignal: shutdown.signal });

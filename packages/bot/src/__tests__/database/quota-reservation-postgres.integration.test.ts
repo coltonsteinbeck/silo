@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PostgresAdapter } from '../../database/postgres';
 import { AdminAdapter } from '../../database/admin-adapter';
+import { ImageQuotaJournal } from '../../middleware/image-quota-journal';
 import { settleVoiceQuotaOnLeaseLoss, VoiceQuotaJournal } from '../../voice/quota-journal';
 import { Pool, type PoolClient } from 'pg';
 import { readFileSync } from 'node:fs';
@@ -427,6 +428,70 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  test('replays successful image usage exactly once after expiry', async () => {
+    const pool = await openPool();
+    const guildId = `quota-image-replay-${randomUUID()}`;
+    const userId = `user-${randomUUID()}`;
+    const key = `draw-${randomUUID()}`;
+    const directory = mkdtempSync(join(tmpdir(), 'silo-image-quota-replay-'));
+    const store = new AdminAdapter(pool);
+    const journal = () =>
+      new ImageQuotaJournal(store, 'fixture-app', () => store.getVoiceQuotaDatabaseId(), directory);
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      const reservation = await reserve(pool, {
+        key,
+        guildId,
+        userId,
+        resource: 'images',
+        requested: 3,
+        minimum: 1
+      });
+      expect(reservation.allowed).toBe(true);
+      const original = journal();
+      await original.prepare();
+      await lifecycle(pool, 'mark_quota_usage_attempted', key);
+      original.recordActual(key, 2);
+
+      await pool.query(
+        `UPDATE public.quota_usage_reservations
+         SET created_at = NOW() - interval '2 hours', expires_at = NOW() - interval '1 hour'
+         WHERE idempotency_key = $1`,
+        [key]
+      );
+      await pool.query('SELECT * FROM public.reconcile_expired_quota_reservations()');
+      const pending = await pool.query(
+        'SELECT status, reported_actual_amount FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+        [key]
+      );
+      expect(pending.rows[0]).toEqual({ status: 'attempted', reported_actual_amount: null });
+
+      const restarted = journal();
+      await restarted.flush();
+      restarted.recordActual(key, 2);
+      await restarted.flush();
+      const result = await pool.query(
+        `SELECT r.status, r.actual_amount, ut.images_used, ut.image_requests, gdu.total_images
+           FROM public.quota_usage_reservations r
+           JOIN public.usage_tracking ut USING (guild_id, user_id, usage_date)
+           JOIN public.guild_daily_usage gdu USING (guild_id, usage_date)
+           WHERE r.idempotency_key = $1`,
+        [key]
+      );
+      expect(result.rows[0]).toEqual({
+        status: 'committed',
+        actual_amount: 2,
+        images_used: 2,
+        image_requests: 1,
+        total_images: 2
+      });
+    } finally {
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   test('settles structured image model rejection once without user or guild usage', async () => {
     const pool = await openPool();

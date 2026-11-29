@@ -6,7 +6,7 @@ import type { UserRole } from '@silo/core';
 import { logger } from '@silo/core';
 import type { QuotaReservationLifecycleRow, QuotaReservationRow } from '../database/admin-adapter';
 import { ImageModelRejectedBeforeGenerationError } from '../providers/image-rejection';
-import type { ImageRejectionJournal } from './image-rejection-journal';
+import type { ImageQuotaJournal } from './image-quota-journal';
 
 export type UsageType =
   'text_tokens' | 'images' | 'voice_minutes' | 'vision_tokens' | 'video_tokens';
@@ -93,7 +93,10 @@ export class QuotaMiddleware {
   constructor(
     adminDb: AdminAdapter,
     permissions: PermissionManager,
-    private imageRejections?: Pick<ImageRejectionJournal, 'record' | 'acknowledge'>
+    private imageQuotaJournal?: Pick<
+      ImageQuotaJournal,
+      'prepare' | 'recordRejected' | 'recordActual' | 'acknowledge'
+    >
   ) {
     this.adminDb = adminDb;
     this.permissions = permissions;
@@ -332,9 +335,11 @@ export class QuotaMiddleware {
     }
 
     const { reservation } = decision;
-    if (params.beforeAttempt) {
+    const imageJournal = params.usageType === 'images' ? this.imageQuotaJournal : undefined;
+    if (params.beforeAttempt || imageJournal) {
       try {
-        await params.beforeAttempt();
+        await params.beforeAttempt?.();
+        await imageJournal?.prepare();
       } catch (error) {
         try {
           await this.releaseUnattemptedQuota(reservation, 'pre_attempt_check_failed');
@@ -373,9 +378,16 @@ export class QuotaMiddleware {
         params.usageType === 'images' &&
         error instanceof ImageModelRejectedBeforeGenerationError
       ) {
-        await this.imageRejections
-          ?.record(reservation.idempotencyKey, params.guildId, params.userId, error.evidence)
-          .catch(() => logger.warn('Rejected image quota could not be journaled'));
+        try {
+          imageJournal?.recordRejected(
+            reservation.idempotencyKey,
+            params.guildId,
+            params.userId,
+            error.evidence
+          );
+        } catch {
+          logger.warn('Rejected image quota could not be journaled');
+        }
         try {
           const transition = await this.retryQuotaTransition('release_rejected_image', () =>
             this.adminDb.releaseRejectedImageQuotaUsage(
@@ -409,7 +421,7 @@ export class QuotaMiddleware {
           throw new ImageQuotaSettlementPendingError(error);
         }
         try {
-          this.imageRejections?.acknowledge(reservation.idempotencyKey);
+          imageJournal?.acknowledge(reservation.idempotencyKey, 'rejected');
         } catch {
           logger.warn('Released image quota journal record remains queued');
         }
@@ -451,13 +463,21 @@ export class QuotaMiddleware {
       });
     }
 
-    // Persist the exact provider usage before attempting the counter update.
-    // Failed recording or settlement must not discard an already-paid response.
-    // The reconciler uses durable actual usage, or the reserved amount if absent.
+    // Save known image usage locally before trying either PostgreSQL write.
     try {
       actualAmount = this.normalizeActualQuotaAmount(reservation, actualAmount);
+      try {
+        imageJournal?.recordActual(reservation.idempotencyKey, actualAmount);
+      } catch {
+        logger.warn('Successful image quota could not be journaled');
+      }
       await this.recordActualQuotaUsage(reservation, actualAmount);
       const commit = await this.finalizeQuotaCommit(reservation, actualAmount);
+      try {
+        imageJournal?.acknowledge(reservation.idempotencyKey, 'actual');
+      } catch {
+        logger.warn('Settled image quota journal record remains queued');
+      }
       return {
         allowed: true,
         value,

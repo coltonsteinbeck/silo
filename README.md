@@ -456,6 +456,10 @@ accepts the measurement, the reservation holds capacity for its original quota
 day and remains available for operator review. PostgreSQL waits for a
 measurement before charging voice usage.
 
+Image generation checks the local quota journal before sending a paid request.
+The journal keeps confirmed image usage and confirmed model rejections until
+PostgreSQL accepts the charge or releases the reservation.
+
 ## Commands
 
 - `bun run dev` - Start in development mode
