@@ -446,7 +446,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         userId,
         resource: 'images',
         requested: 3,
-        minimum: 1
+        minimum: 3
       });
       expect(reservation.allowed).toBe(true);
       const original = journal();
