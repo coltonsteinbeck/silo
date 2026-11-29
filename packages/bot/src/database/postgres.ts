@@ -44,10 +44,21 @@ export function resolvePostgresTransport(
   }
 ) {
   // Protect literal spaces before WHATWG parsing without re-encoding valid escapes.
-  const url = new URL(
-    connectionString.replace(/%(?![\da-f]{2})| /gi, value => encodeURIComponent(value))
+  const encoded = connectionString.replace(/%(?![\da-f]{2})| /gi, value =>
+    encodeURIComponent(value)
   );
-  const host = url.searchParams.getAll('host').at(-1) || decodeURIComponent(url.hostname);
+  // node-postgres accepts credentials with an empty authority host.
+  const hostlessWithCredentials = /^(postgres(?:ql)?:\/\/[^/?#]*@)\//i;
+  const hostless = hostlessWithCredentials.test(encoded);
+  const url = new URL(
+    hostless ? encoded.replace(hostlessWithCredentials, '$1silo.invalid/') : encoded
+  );
+  const stringify = () => {
+    const connection = url.toString();
+    return hostless ? connection.replace('@silo.invalid/', '@/') : connection;
+  };
+  const host =
+    url.searchParams.getAll('host').at(-1) || (hostless ? '' : decodeURIComponent(url.hostname));
   if (url.protocol !== 'socket:' && !host && environment.PGHOST) {
     url.searchParams.set('host', environment.PGHOST);
   }
@@ -77,14 +88,14 @@ export function resolvePostgresTransport(
       throw new Error('Database TLS requires server certificate verification.');
     }
     url.searchParams.set('sslmode', 'verify-full');
-    return { connectionString: url.toString(), ssl: { rejectUnauthorized: true } };
+    return { connectionString: stringify(), ssl: { rejectUnauthorized: true } };
   }
   if (urlSslDisabled) {
     url.searchParams.delete('ssl');
     url.searchParams.set('sslmode', 'disable');
   }
   if (mode === 'allow' && !tlsDisabled) url.searchParams.set('sslmode', 'disable');
-  return { connectionString: url.toString(), ssl: false };
+  return { connectionString: stringify(), ssl: false };
 }
 
 // Type for database rows returned from queries

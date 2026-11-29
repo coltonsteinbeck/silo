@@ -12,8 +12,13 @@
 -- 2. Clear attempted_at for released rows with archived rejection evidence.
 --    Keep their released status and leave usage counters untouched.
 -- 3. Restore the attempt-shape constraint and both expiry routines from
---    027_atomic_quota_reservations.sql. Drop release_rejected_image_quota_usage,
---    the settlement-version constraint, and the five columns added below.
+--    027_atomic_quota_reservations.sql when the voice measurement migration
+--    is also being reverted. If voice still requires measured usage, restore
+--    the baseline expiry routines with the voice measurement predicate from
+--    20261126202219_preserve_measured_voice_quota.sql in BOTH routines. Reuse
+--    its voice predicate only and keep the baseline image handling.
+--    Drop release_rejected_image_quota_usage, the settlement-version
+--    constraint, and the five columns added below.
 --    Keep the current expiry routines while any attempted image reservation
 --    lacks a measurement or a reviewed disposition.
 -- 4. Delete this filename from public.schema_migrations and commit.

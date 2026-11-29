@@ -57,4 +57,38 @@ describe('shutdownApplication', () => {
     expect(releaseRuntimeLease).toHaveBeenCalledTimes(1);
     expect(exit).toHaveBeenCalledWith(0);
   });
+
+  test('exits at the quota deadline even if the pool still has a settlement client', async () => {
+    const log = createLogger();
+    const settled = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const drainQuota = mock(() => settled.promise);
+    const disconnect = mock(() => closed.promise);
+    const releaseRuntimeLease = mock(async () => {});
+    const exit = mock((() => undefined) as (code?: number) => never);
+
+    await shutdownApplication({
+      signal: 'SIGTERM',
+      client: { destroy: async () => {} } as never,
+      db: { disconnect } as never,
+      healthServer: { stop: async () => {} } as never,
+      releaseProcessLock: null,
+      releaseRuntimeLease,
+      shutdownTracing: async () => {},
+      drainQuota,
+      quotaShutdownTimeoutMs: 10,
+      log,
+      exit
+    });
+
+    expect(drainQuota).toHaveBeenCalledTimes(1);
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(releaseRuntimeLease).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledWith(0);
+    expect(log.warn).toHaveBeenCalledWith(
+      'Quota drain or database close timed out during shutdown'
+    );
+    settled.resolve();
+    closed.resolve();
+  });
 });

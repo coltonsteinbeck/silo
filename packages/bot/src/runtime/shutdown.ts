@@ -21,7 +21,8 @@ export async function shutdownApplication({
   drainQuota,
   log,
   exit = process.exit,
-  tracingShutdownTimeoutMs = 1000
+  tracingShutdownTimeoutMs = 1000,
+  quotaShutdownTimeoutMs = 5_000
 }: {
   signal: 'SIGTERM' | 'SIGINT' | 'guild scope change';
   client: Client;
@@ -35,6 +36,7 @@ export async function shutdownApplication({
   log: Logger;
   exit?: (code?: number) => never;
   tracingShutdownTimeoutMs?: number;
+  quotaShutdownTimeoutMs?: number;
 }): Promise<void> {
   if (shutdownInProgress) {
     return;
@@ -75,23 +77,21 @@ export async function shutdownApplication({
     log.error('Failed to destroy Discord client:', error);
   }
 
-  if (drainQuota) {
-    const signal = AbortSignal.timeout(5_000);
-    try {
-      await Promise.race([
-        drainQuota(signal),
-        new Promise<void>(resolve =>
-          signal.addEventListener('abort', () => resolve(), { once: true })
-        )
-      ]);
-      if (signal.aborted) log.warn('Quota drain timed out during shutdown');
-    } catch (error) {
-      log.error('Failed to drain quota during shutdown:', error);
-    }
+  const quotaDeadline = AbortSignal.timeout(quotaShutdownTimeoutMs);
+  const quotaTimedOut = new Promise<void>(resolve =>
+    quotaDeadline.addEventListener('abort', () => resolve(), { once: true })
+  );
+  try {
+    if (drainQuota) await Promise.race([drainQuota(quotaDeadline), quotaTimedOut]);
+  } catch (error) {
+    log.error('Failed to drain quota during shutdown:', error);
   }
 
   try {
-    await db.disconnect();
+    // pool.end() stops new work but waits for checked-out clients. It cannot
+    // extend the quota deadline. Unconfirmed outcomes remain in the journals.
+    await Promise.race([db.disconnect(), quotaTimedOut]);
+    if (quotaDeadline.aborted) log.warn('Quota drain or database close timed out during shutdown');
   } catch (error) {
     log.error('Failed to disconnect database:', error);
   }

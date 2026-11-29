@@ -27,6 +27,27 @@ test('requires verification for the effective host and checks the effective leas
   ).not.toThrow();
 });
 
+test('preserves credentials with a host supplied by the environment or query', () => {
+  const password = 'fixture+value';
+  const uri = 'postgresql://fixture:' + encodeURIComponent(password) + '@/silo';
+  const host = 'db.example.pooler.supabase.com';
+  const transport = resolvePostgresTransport(uri, false, { PGHOST: host });
+  const configured = new Client(transport);
+  expect(getPostgresClientTarget(configured)).toMatchObject({ host, user: 'fixture', password });
+  expect(transport.ssl).toEqual({ rejectUnauthorized: true });
+  expect(configured.ssl).not.toBe(false);
+
+  const local = new Client(
+    resolvePostgresTransport(uri + '?host=db.example.test', false, { PGHOST: host })
+  );
+  expect(getPostgresClientTarget(local)).toMatchObject({
+    host: 'db.example.test',
+    user: 'fixture',
+    password
+  });
+  expect(local.ssl).toBe(false);
+});
+
 test('rejects certificate settings when the environment explicitly disables TLS', () => {
   expect(() =>
     resolvePostgresTransport('postgresql://db.example.test/silo?sslrootcert=fixture.pem', false, {

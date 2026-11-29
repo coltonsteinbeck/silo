@@ -57,6 +57,7 @@ export class RealtimeSession {
   private startTime: number | null = null;
   private outputGate: VoiceOutputGate;
   private turnVersion = 0;
+  private sentUserAudio = false;
   private pendingResponseToken: string | null = null;
   private latestInputItemId: string | null = null;
   private lastTranscriptItemId: string | null = null;
@@ -315,6 +316,7 @@ export class RealtimeSession {
    * Audio should be PCM16, 24kHz, mono
    */
   sendAudio(audio: Buffer): void {
+    this.sentUserAudio = true;
     const base64Audio = audio.toString('base64');
     this.send({
       type: 'input_audio_buffer.append',
@@ -345,6 +347,8 @@ export class RealtimeSession {
    * Used when the bot first joins a voice channel
    */
   sendGreeting(greeting?: string): void {
+    // The requester can begin speaking while Discord confirms /speak.
+    if (this.sentUserAudio || this.turnVersion > 0) return;
     this.sendText(
       greeting ||
         'Introduce yourself briefly and explain that you can answer questions. Keep it under 15 seconds.'

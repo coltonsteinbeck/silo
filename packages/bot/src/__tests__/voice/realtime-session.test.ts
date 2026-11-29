@@ -23,6 +23,33 @@ function setup(approve = async () => true) {
 }
 
 describe('Realtime GA session', () => {
+  test('starts a greeting while the session has no user turn', async () => {
+    const session = new RealtimeSession('test', 'user');
+    const sendText = mock();
+    session.sendText = sendText;
+    session.sendGreeting('Hello');
+    expect(sendText).toHaveBeenCalledWith('Hello');
+    await session.disconnect();
+  });
+
+  test('keeps the first answer when the command confirmation arrives later', async () => {
+    const { session, internal, sent, event } = setup();
+    internal.turnVersion = 0;
+    session.sendAudio(Buffer.alloc(2));
+    const messagesAfterAudio = sent.length;
+    session.sendGreeting();
+    expect(sent).toHaveLength(messagesAfterAudio);
+
+    event({ type: 'input_audio_buffer.speech_started', item_id: 'first-utterance' });
+    internal.requestResponse();
+    const pendingToken = internal.pendingResponseToken;
+    const messagesAfterResponse = sent.length;
+    session.sendGreeting();
+    expect(sent).toHaveLength(messagesAfterResponse);
+    expect(internal.pendingResponseToken).toBe(pendingToken);
+    await session.disconnect();
+  });
+
   test.each(['stale', 'empty'])('deletes %s unapproved input from provider history', async kind => {
     const { session, internal, sent, event } = setup();
     internal.latestInputItemId = 'current';
