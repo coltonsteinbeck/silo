@@ -492,52 +492,63 @@ describe('QuotaMiddleware', () => {
       expect(mockAdminDb.commitQuotaUsage).toHaveBeenCalledWith('message:2:zero-usage', 500);
     });
 
-    test('replays a timed-out image attempt transition without invoking the provider', async () => {
-      const directory = mkdtempSync(join(tmpdir(), 'silo-image-start-'));
-      const identity = async () => 'fixture-database';
-      const key = 'draw:synthetic:unstarted-image';
-      const marking = Promise.withResolvers<void>();
-      const timedOut = Promise.withResolvers<never>();
-      const firstRecovery = Promise.withResolvers<void>();
-      const execute = mock(async () => ({ usage: 1 }));
-      mockAdminDb.markQuotaUsageAttempted.mockImplementation(() => {
-        marking.resolve();
-        return timedOut.promise;
-      });
-      mockAdminDb.recoverUnstartedImageQuota.mockImplementationOnce(async () => {
-        firstRecovery.resolve();
-        return false;
-      });
-      try {
-        const journal = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
-        const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
-        const result = middleware.executeReserved({
-          operationKey: key,
-          guildId: 'guild1',
-          userId: 'user1',
-          member: { id: 'user1' } as never,
-          usageType: 'images',
-          requestedAmount: 1,
-          execute,
-          getActualAmount: value => value.usage
+    test.each(['timeout', 'cancellation'] as const)(
+      'replays an image attempt abandoned by %s without invoking the provider',
+      async outcome => {
+        const directory = mkdtempSync(join(tmpdir(), 'silo-image-start-'));
+        const identity = async () => 'fixture-database';
+        const key = 'draw:synthetic:unstarted-image';
+        const marking = Promise.withResolvers<void>();
+        const transition = Promise.withResolvers<{ status: 'attempted' }>();
+        const firstRecovery = Promise.withResolvers<void>();
+        const controller = new AbortController();
+        const execute = mock(async () => ({ usage: 1 }));
+        mockAdminDb.markQuotaUsageAttempted.mockImplementation(() => {
+          marking.resolve();
+          return transition.promise;
         });
-        await marking.promise;
-        await journal.flush();
-        expect(mockAdminDb.recoverUnstartedImageQuota).not.toHaveBeenCalled();
-        timedOut.reject(new Error('attempt acknowledgement timed out'));
-        await expect(result).rejects.toThrow('attempt acknowledgement timed out');
-        await firstRecovery.promise;
-        const restarted = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
-        await restarted.flush(Date.now() + 61_000);
-        await restarted.flush(Date.now() + 61_000);
-        expect(mockAdminDb.recoverUnstartedImageQuota.mock.calls).toEqual([[key], [key]]);
-        expect(mockAdminDb.releaseQuotaUsage).not.toHaveBeenCalled();
-        expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
-        expect(execute).not.toHaveBeenCalled();
-      } finally {
-        rmSync(directory, { recursive: true, force: true });
+        mockAdminDb.recoverUnstartedImageQuota.mockImplementationOnce(async () => {
+          firstRecovery.resolve();
+          return false;
+        });
+        try {
+          const journal = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+          const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
+          const result = middleware.executeReserved({
+            operationKey: key,
+            guildId: 'guild1',
+            userId: 'user1',
+            member: { id: 'user1' } as never,
+            usageType: 'images',
+            requestedAmount: 1,
+            signal: controller.signal,
+            execute,
+            getActualAmount: value => value.usage
+          });
+          await marking.promise;
+          await journal.flush();
+          expect(mockAdminDb.recoverUnstartedImageQuota).not.toHaveBeenCalled();
+          const failure = new Error(outcome);
+          if (outcome === 'timeout') {
+            transition.reject(failure);
+          } else {
+            controller.abort(failure);
+            transition.resolve({ status: 'attempted' });
+          }
+          await expect(result).rejects.toBe(failure);
+          await firstRecovery.promise;
+          const restarted = new ImageQuotaJournal(mockAdminDb, 'app', identity, directory);
+          await restarted.flush(Date.now() + 61_000);
+          await restarted.flush(Date.now() + 61_000);
+          expect(mockAdminDb.recoverUnstartedImageQuota.mock.calls).toEqual([[key], [key]]);
+          expect(mockAdminDb.releaseQuotaUsage).not.toHaveBeenCalled();
+          expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
+          expect(execute).not.toHaveBeenCalled();
+        } finally {
+          rmSync(directory, { recursive: true, force: true });
+        }
       }
-    });
+    );
 
     test('replays exact successful image usage after database loss and restart', async () => {
       const directory = mkdtempSync(join(tmpdir(), 'silo-image-usage-'));

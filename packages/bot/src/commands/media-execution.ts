@@ -35,6 +35,7 @@ export async function executeCommandMedia<T>(
     usageType,
     requestedAmount: amount,
     minimumAmount: amount,
+    signal,
     beforeAttempt: () => signal.throwIfAborted(),
     execute: async () => {
       signal.throwIfAborted();

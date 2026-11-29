@@ -331,6 +331,7 @@ export class QuotaMiddleware {
   async executeReserved<T>(
     params: QuotaReservationRequest & {
       beforeAttempt?: () => void | Promise<void>;
+      signal?: AbortSignal;
       execute: (reservedAmount: number) => Promise<T>;
       getActualAmount: (value: T) => number;
     }
@@ -363,8 +364,11 @@ export class QuotaMiddleware {
     }
     try {
       await this.markQuotaAttempted(reservation);
-      // Authorize and invoke the provider in the same turn.
-      imageJournal?.authorizeStart(reservation.idempotencyKey);
+      if (imageJournal) {
+        // Check cancellation, authorize and invoke the provider in the same turn.
+        params.signal?.throwIfAborted();
+        imageJournal.authorizeStart(reservation.idempotencyKey);
+      }
     } catch (error) {
       if (imageJournal) {
         imageJournal.cancelStart(reservation.idempotencyKey);
