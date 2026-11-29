@@ -35,6 +35,7 @@ test('replays measured and rejected outcomes after both stores recover', async (
   const journal = new ProviderQuotaJournal(
     {
       recoverUnstartedProviderQuota: mock(async () => true),
+      settleAuthorizedProviderQuota: mock(async () => 'settled' as const),
       releaseRejectedImageQuotaUsage: release,
       recordQuotaUsageActual: record,
       commitQuotaUsage: commit
@@ -90,6 +91,7 @@ test('a restarted worker claims recovery before the previous worker can authoriz
   });
   const store = {
     recoverUnstartedProviderQuota: recover,
+    settleAuthorizedProviderQuota: mock(async () => 'settled' as const),
     releaseRejectedImageQuotaUsage: mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(),
     recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
     commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
@@ -117,6 +119,7 @@ test('replay releases confirmed unstarted work and retains the unresolved dispat
   const recover = mock(async (_key: string) => true);
   const store = {
     recoverUnstartedProviderQuota: recover,
+    settleAuthorizedProviderQuota: mock(async () => 'settled' as const),
     releaseRejectedImageQuotaUsage: mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(),
     recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
     commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
@@ -170,6 +173,7 @@ test('replays a prior-format rejection after a database outage and restart', asy
   }));
   const store = {
     recoverUnstartedProviderQuota: mock<AdminAdapter['recoverUnstartedProviderQuota']>(),
+    settleAuthorizedProviderQuota: mock(async () => 'settled' as const),
     releaseRejectedImageQuotaUsage: release,
     recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
     commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
@@ -219,6 +223,42 @@ test('replays a prior-format rejection after a database outage and restart', asy
     ]);
     expect(store.recordQuotaUsageActual).not.toHaveBeenCalled();
     expect(store.commitQuotaUsage).not.toHaveBeenCalled();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('shutdown retries confirmed provider outcomes without waiting for their retry interval', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-provider-drain-'));
+  const release = mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(async key => ({
+    idempotencyKey: key,
+    status: 'released',
+    reservedAmount: 1,
+    actualAmount: null,
+    usageDate: '2026-01-01',
+    idempotent: false
+  }));
+  release.mockRejectedValueOnce(new Error('database temporarily unavailable'));
+  const store = {
+    recoverUnstartedProviderQuota: mock<AdminAdapter['recoverUnstartedProviderQuota']>(),
+    settleAuthorizedProviderQuota: mock<AdminAdapter['settleAuthorizedProviderQuota']>(),
+    releaseRejectedImageQuotaUsage: release,
+    recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
+    commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
+  };
+  const journal = new ProviderQuotaJournal(store, 'app', async () => 'database', directory);
+  try {
+    await journal.prepare();
+    journal.recordRejected('rejected', 'guild', 'user', {
+      provider: 'openai',
+      status: 404,
+      code: 'model_not_found',
+      requestId: 'req_fixture'
+    });
+    await journal.flush();
+    await journal.drainOnShutdown(new AbortController().signal);
+    expect(release).toHaveBeenCalledTimes(2);
+    expect(store.settleAuthorizedProviderQuota).not.toHaveBeenCalled();
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

@@ -21,7 +21,8 @@ export class VoiceQuotaJournal {
   private readonly unjournaled = new Map<string, number>();
   private readonly active = new Set<string>();
   private readonly ownedMeasurements = new Set<string>();
-  private draining = false;
+  private replaying?: Promise<void>;
+  private closing = false;
 
   constructor(
     private readonly store: Pick<
@@ -64,6 +65,11 @@ export class VoiceQuotaJournal {
         CREATE TABLE IF NOT EXISTS unsettled (
           reservation_key TEXT PRIMARY KEY NOT NULL,
           minutes INTEGER NOT NULL CHECK (minutes > 0),
+          reservation_status TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS unsettled_starts (
+          reservation_key TEXT PRIMARY KEY NOT NULL,
+          fallback_minutes INTEGER NOT NULL CHECK (fallback_minutes >= 0),
           reservation_status TEXT NOT NULL
         );
       `);
@@ -191,30 +197,53 @@ export class VoiceQuotaJournal {
     signal.addEventListener('abort', () => clearInterval(timer), { once: true });
   }
 
-  async flush(now = Date.now()): Promise<void> {
-    if (this.draining) return;
-    this.draining = true;
+  flush(now = Date.now()): Promise<void> {
+    if (this.replaying) return this.replaying;
+    if (this.closing) return Promise.resolve();
+    return (this.replaying = this.replay(now).finally(() => {
+      this.replaying = undefined;
+    }));
+  }
+
+  async drainOnShutdown(signal: AbortSignal): Promise<void> {
+    this.closing = true;
+    await this.replaying;
+    await this.flushUnjournaled(signal);
+    if (this.unjournaled.size) {
+      logger.warn('Voice measurements still require recovery after shutdown', {
+        pending: this.unjournaled.size
+      });
+    }
+  }
+
+  private async flushUnjournaled(signal?: AbortSignal): Promise<void> {
+    const batch = [...this.unjournaled];
+    for (const [key, minutes] of signal ? batch : batch.slice(0, REPLAY_BATCH_SIZE)) {
+      if (signal?.aborted || (!signal && this.closing)) return;
+      try {
+        this.record(key, minutes);
+        // A measurement owned by this runtime can settle directly if SQLite is unavailable.
+        if (this.unjournaled.has(key) && this.ownedMeasurements.has(key)) {
+          await this.commit(key, minutes);
+          this.unjournaled.delete(key);
+          this.ownedMeasurements.delete(key);
+        }
+      } catch (error) {
+        if (this.unjournaled.delete(key)) this.unjournaled.set(key, minutes);
+        logger.warn('Unjournaled voice quota remains pending', {
+          errorType: error instanceof Error ? error.name : 'unknown'
+        });
+      }
+    }
+  }
+
+  private async replay(now: number): Promise<void> {
     let db: Database | undefined;
     try {
       const path = await this.resolvePath();
       if (!this.unjournaled.size && !existsSync(path)) return;
-      for (const [key, minutes] of [...this.unjournaled].slice(0, REPLAY_BATCH_SIZE)) {
-        try {
-          this.record(key, minutes);
-          // Only this runtime's admitted sessions can settle without checking SQLite.
-          if (this.unjournaled.has(key) && this.ownedMeasurements.has(key)) {
-            await this.commit(key, minutes);
-            this.unjournaled.delete(key);
-            this.ownedMeasurements.delete(key);
-          }
-        } catch (error) {
-          if (this.unjournaled.delete(key)) this.unjournaled.set(key, minutes);
-          logger.warn('Unjournaled voice quota remains pending', {
-            errorType: error instanceof Error ? error.name : 'unknown'
-          });
-        }
-      }
-      if (!existsSync(path)) return;
+      await this.flushUnjournaled();
+      if (this.closing || !existsSync(path)) return;
       const journal = this.open();
       db = journal;
       const pending = journal
@@ -226,6 +255,7 @@ export class VoiceQuotaJournal {
         )
         .all(now, REPLAY_BATCH_SIZE);
       for (const { reservation_key: key, minutes } of pending) {
+        if (this.closing) return;
         try {
           let unsettledStatus: string | undefined;
           try {
@@ -274,20 +304,31 @@ export class VoiceQuotaJournal {
         )
         .all(now, JSON.stringify([...this.active, ...this.unjournaled.keys()]), REPLAY_BATCH_SIZE);
       for (const { reservation_key: key, fallback_minutes: minutes } of abandoned) {
-        let recovered = false;
+        if (this.closing) return;
         try {
-          recovered = await this.store.recoverVoiceQuotaStart(key, minutes);
+          if (await this.store.recoverVoiceQuotaStart(key, minutes)) {
+            db.run('DELETE FROM voice_starts WHERE reservation_key = ?', [key]);
+            continue;
+          }
+          if (!(await this.store.getVoiceQuotaReservation(key))) {
+            journal.transaction(() => {
+              journal.run(
+                `INSERT INTO unsettled_starts (reservation_key, fallback_minutes, reservation_status)
+                 VALUES (?, ?, 'missing') ON CONFLICT (reservation_key) DO NOTHING`,
+                [key, minutes]
+              );
+              journal.run('DELETE FROM voice_starts WHERE reservation_key = ?', [key]);
+            })();
+            logger.warn('Voice quota start refers to a missing reservation');
+            continue;
+          }
         } catch {
           logger.warn('Abandoned voice quota recovery will retry');
         }
-        if (recovered) {
-          db.run('DELETE FROM voice_starts WHERE reservation_key = ?', [key]);
-        } else {
-          db.run('UPDATE voice_starts SET recover_at = ? WHERE reservation_key = ?', [
-            Date.now() + RETRY_INTERVAL_MS,
-            key
-          ]);
-        }
+        db.run('UPDATE voice_starts SET recover_at = ? WHERE reservation_key = ?', [
+          Date.now() + RETRY_INTERVAL_MS,
+          key
+        ]);
       }
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
@@ -302,7 +343,6 @@ export class VoiceQuotaJournal {
       );
     } finally {
       db?.close();
-      this.draining = false;
     }
   }
 
@@ -340,7 +380,13 @@ export function settleVoiceQuotaOnLeaseLoss(
     stdout: 'ignore',
     stderr: 'ignore',
     timeout: COMMIT_TIMEOUT_MS,
-    env: { PATH: process.env.PATH }
+    env: {
+      PATH: process.env.PATH,
+      SSL_CERT_FILE: process.env.SSL_CERT_FILE,
+      SSL_CERT_DIR: process.env.SSL_CERT_DIR,
+      NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
+      NODE_USE_SYSTEM_CA: process.env.NODE_USE_SYSTEM_CA
+    }
   });
   if (!result.success) logger.error('Voice quota settlement on lease loss could not be confirmed');
 }

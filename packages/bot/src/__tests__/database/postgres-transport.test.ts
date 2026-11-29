@@ -69,6 +69,23 @@ test('requires verified TLS for hosted Supabase and permits plain local developm
   expect(resolvePostgresTransport('postgresql://127.0.0.1/silo').ssl).toBe(false);
 });
 
+test.each(['false', '0'])('normalizes ssl=%s to disabled for local PostgreSQL', value => {
+  const url = `postgresql://db.example.test/silo?ssl=${value}&sslmode=disable`;
+  expect(new Client(resolvePostgresTransport(url)).ssl).toBe(false);
+  expect(() =>
+    resolvePostgresTransport(`postgresql://db.example.supabase.co/silo?ssl=${value}`)
+  ).toThrow('server certificate verification');
+});
+
+test('keeps Unix socket paths out of hosted TCP policy', () => {
+  const client = new Client(
+    resolvePostgresTransport('postgresql:///silo?host=%2Ftmp%2Ffixture.supabase.co&port=6543')
+  );
+  expect(client.host).toBe('/tmp/fixture.supabase.co');
+  expect(client.ssl).toBe(false);
+  expect(() => assertSessionLeaseTarget(client)).not.toThrow();
+});
+
 test('uses the effective driver host and honors verified environment TLS', () => {
   expect(
     resolvePostgresTransport('postgresql://local/silo?host=db.example.supabase.co').ssl

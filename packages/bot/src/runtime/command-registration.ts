@@ -58,6 +58,7 @@ export async function syncApplicationCommands(options: {
   legacyGuildOnly: boolean;
   commandData: unknown[];
   rest: Pick<REST, 'put'> | undefined;
+  signal?: AbortSignal;
 }): Promise<void> {
   const {
     mode,
@@ -66,37 +67,34 @@ export async function syncApplicationCommands(options: {
     joinedGuildIds,
     legacyGuildOnly,
     commandData,
-    rest
+    rest,
+    signal
   } = options;
   assertScopedCommandTarget(mode, applicationId, applicationId, joinedGuildIds, expectedGuildId);
   if (mode === 'none') return;
   if (!rest) throw new Error('Discord REST transport is required for command registration');
+  const put = (route: Parameters<REST['put']>[0], body: unknown) => {
+    signal?.throwIfAborted();
+    return rest.put(route, signal ? { body, signal } : { body });
+  };
   if (mode === 'guild-only') {
-    await rest.put(Routes.applicationGuildCommands(applicationId, expectedGuildId!), {
-      body: commandData
-    });
+    await put(Routes.applicationGuildCommands(applicationId, expectedGuildId!), commandData);
     return;
   }
 
   if (legacyGuildOnly && expectedGuildId) {
-    await rest.put(Routes.applicationGuildCommands(applicationId, expectedGuildId), {
-      body: commandData
-    });
-    await rest.put(Routes.applicationCommands(applicationId), { body: [] });
+    await put(Routes.applicationGuildCommands(applicationId, expectedGuildId), commandData);
+    await put(Routes.applicationCommands(applicationId), []);
     await Promise.all(
       joinedGuildIds
         .filter(guildId => guildId !== expectedGuildId)
-        .map(guildId =>
-          rest.put(Routes.applicationGuildCommands(applicationId, guildId), { body: [] })
-        )
+        .map(guildId => put(Routes.applicationGuildCommands(applicationId, guildId), []))
     );
     return;
   }
 
-  await rest.put(Routes.applicationCommands(applicationId), { body: commandData });
+  await put(Routes.applicationCommands(applicationId), commandData);
   await Promise.all(
-    joinedGuildIds.map(guildId =>
-      rest.put(Routes.applicationGuildCommands(applicationId, guildId), { body: [] })
-    )
+    joinedGuildIds.map(guildId => put(Routes.applicationGuildCommands(applicationId, guildId), []))
   );
 }

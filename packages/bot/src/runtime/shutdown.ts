@@ -18,6 +18,7 @@ export async function shutdownApplication({
   releaseRuntimeLease,
   shutdownTracing,
   stopRadio,
+  drainQuota,
   log,
   exit = process.exit,
   tracingShutdownTimeoutMs = 1000
@@ -30,6 +31,7 @@ export async function shutdownApplication({
   releaseRuntimeLease?: () => Promise<void>;
   shutdownTracing: () => Promise<void>;
   stopRadio?: () => Promise<void>;
+  drainQuota?: (signal: AbortSignal) => Promise<void>;
   log: Logger;
   exit?: (code?: number) => never;
   tracingShutdownTimeoutMs?: number;
@@ -71,6 +73,21 @@ export async function shutdownApplication({
     await client.destroy();
   } catch (error) {
     log.error('Failed to destroy Discord client:', error);
+  }
+
+  if (drainQuota) {
+    const signal = AbortSignal.timeout(5_000);
+    try {
+      await Promise.race([
+        drainQuota(signal),
+        new Promise<void>(resolve =>
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        )
+      ]);
+      if (signal.aborted) log.warn('Quota drain timed out during shutdown');
+    } catch (error) {
+      log.error('Failed to drain quota during shutdown:', error);
+    }
   }
 
   try {

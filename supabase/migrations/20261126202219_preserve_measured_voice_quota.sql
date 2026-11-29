@@ -29,6 +29,11 @@ DROP POLICY IF EXISTS voice_quota_backend_read ON public.voice_quota_database_id
 CREATE POLICY voice_quota_backend_read ON public.voice_quota_database_identity
   FOR SELECT TO service_role USING (TRUE);
 
+-- A replay on an upgraded database must retain the later provider guard.
+DO $preserve_provider_guard$
+BEGIN
+  IF to_regprocedure('public.mark_journaled_provider_quota_attempted(text)') IS NULL THEN
+    EXECUTE $expiry_sql$
 CREATE OR REPLACE FUNCTION public.settle_expired_quota_reservations_scope(
   p_guild_id TEXT,
   p_usage_date DATE,
@@ -97,7 +102,7 @@ BEGIN
       AND r.status IN ('reserved', 'attempted')
       AND r.expires_at <= NOW()
       AND (r.status = 'reserved' OR r.resource <> 'images'
-           OR (r.settlement_version = 1 AND r.reported_actual_amount IS NOT NULL))
+           OR r.reported_actual_amount IS NOT NULL)
       AND (r.status = 'reserved' OR r.resource <> 'voice_minutes'
            OR r.reported_actual_amount IS NOT NULL)
     ORDER BY r.user_id, r.idempotency_key
@@ -171,7 +176,7 @@ BEGIN
     WHERE r.status IN ('reserved', 'attempted')
       AND r.expires_at <= NOW()
       AND (r.status = 'reserved' OR r.resource <> 'images'
-           OR (r.settlement_version = 1 AND r.reported_actual_amount IS NOT NULL))
+           OR r.reported_actual_amount IS NOT NULL)
       AND (r.status = 'reserved' OR r.resource <> 'voice_minutes'
            OR r.reported_actual_amount IS NOT NULL)
     ORDER BY r.expires_at, r.idempotency_key
@@ -208,3 +213,7 @@ BEGIN
   RETURN QUERY SELECT v_processed, v_committed, v_released, v_failed;
 END;
 $reconcile_expired_quota_reservations$;
+$expiry_sql$;
+  END IF;
+END;
+$preserve_provider_guard$;

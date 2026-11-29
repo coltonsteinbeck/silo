@@ -1489,6 +1489,40 @@ export class AdminAdapter {
     return result.rows[0]?.settled === true;
   }
 
+  async settleAuthorizedProviderQuota(
+    key: string
+  ): Promise<'settled' | 'pending' | 'missing' | 'unverified_image' | 'unexpected_resource'> {
+    const query = {
+      text: `SELECT status, resource, reserved_amount, reported_actual_amount,
+                    expires_at <= NOW() AS expired
+               FROM public.quota_usage_reservations WHERE idempotency_key = $1`,
+      values: [key],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query<{
+      status: QuotaReservationLifecycleRow['status'];
+      resource: QuotaUsageResource;
+      reserved_amount: number;
+      reported_actual_amount: number | null;
+      expired: boolean;
+    }>(query);
+    const reservation = result.rows[0];
+    if (!reservation) return 'missing';
+    if (reservation.status === 'released' || reservation.status === 'committed') return 'settled';
+    if (!reservation.expired || reservation.status !== 'attempted') return 'pending';
+    if (reservation.resource === 'voice_minutes') return 'unexpected_resource';
+    if (reservation.resource === 'images' && reservation.reported_actual_amount === null) {
+      return 'unverified_image';
+    }
+    const settlement = await this.commitQuotaUsage(
+      key,
+      reservation.reported_actual_amount ?? reservation.reserved_amount
+    );
+    if (settlement.status !== 'committed')
+      throw new Error('Authorized provider quota did not settle');
+    return 'settled';
+  }
+
   async recordQuotaUsageActual(idempotencyKey: string, actualAmount: number): Promise<void> {
     const query = {
       text: 'SELECT record_quota_usage_actual($1, $2) AS actual_amount',

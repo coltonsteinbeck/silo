@@ -62,6 +62,26 @@ function createMockMessage(opts: {
 }
 
 describe('resolveReplyContext', () => {
+  test('keeps distinct authors with the same display name separate in reply context', async () => {
+    const second = createMockMessage({ id: 'older', userId: 'second', displayName: 'Alex' });
+    const first = createMockMessage({
+      id: 'newer',
+      userId: 'first',
+      displayName: 'Alex',
+      referenceMessageId: 'older',
+      referenced: second
+    });
+    const result = await resolveReplyContext(
+      createMockMessage({
+        id: 'latest',
+        referenceMessageId: 'newer',
+        referenced: first
+      })
+    );
+    expect(result.chain.map(entry => entry.userName)).toEqual(['Alex #1', 'Alex #2']);
+    expect(result.textContext).toContain('Reply level 2 | user Alex #2');
+  });
+
   test('returns empty context when message is not a reply', async () => {
     const message = createMockMessage({
       id: 'm1',

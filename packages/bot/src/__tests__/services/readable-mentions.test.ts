@@ -36,6 +36,16 @@ test('legacy mentions share the speaker labels across history without exposing t
   );
 });
 
+test('live mentions distinguish colliding display names consistently when reordered', () => {
+  const message = mentionMessage({
+    [FIRST_ID]: { username: 'first', displayName: 'Alex' },
+    [SECOND_ID]: { username: 'second', displayName: 'Alex' }
+  });
+  expect(renderReadableUserMentions(`<@${SECOND_ID}> and <@${FIRST_ID}>`, message)).toBe(
+    'user “Alex #2” and user “Alex #1”'
+  );
+});
+
 function mentionMessage(
   users: Record<string, { username: string; globalName?: string | null; displayName?: string }>
 ): Pick<Message<boolean>, 'mentions'> {

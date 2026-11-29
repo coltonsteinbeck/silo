@@ -19,7 +19,11 @@ function createVoiceInteraction() {
     id: 'fixture-voice',
     name: 'Voice',
     type: ChannelType.GuildVoice,
-    guild: { id: 'fixture-guild', voiceAdapterCreator: {} },
+    guild: {
+      id: 'fixture-guild',
+      voiceAdapterCreator: {},
+      members: { me: { voice: { serverMute: false, serverDeaf: false } } }
+    },
     permissionsFor: () => ({ has: () => true })
   };
   const member = {
@@ -124,6 +128,9 @@ describe('SpeakCommand', () => {
       'left during reservation',
       'other request joined during reservation',
       'left during connection',
+      'bot muted before authorization',
+      'success reply failed twice',
+      'success reply was retried',
       'speech in another channel',
       'attempt failed'
     ])('/speak rechecks access after quota admission: %s', async access => {
@@ -154,6 +161,9 @@ describe('SpeakCommand', () => {
             interaction.member.voice.channel.permissionsFor = () => ({ has: () => false });
           }
           if (access === 'left channel') interaction.member.voice.channelId = 'another-channel';
+          if (access === 'bot muted before authorization') {
+            interaction.member.voice.channel.guild.members.me.voice.serverMute = true;
+          }
         }
       } as unknown as QuotaMiddleware;
       const record = mock((_key: string, _minutes: number) => {});
@@ -216,6 +226,12 @@ describe('SpeakCommand', () => {
       const priorKey = process.env.OPENAI_API_KEY;
       process.env.OPENAI_API_KEY = 'synthetic-fixture';
       try {
+        if (access === 'success reply failed twice' || access === 'success reply was retried') {
+          interaction.editReply.mockRejectedValueOnce(new Error('Synthetic reply failure'));
+          if (access === 'success reply failed twice') {
+            interaction.editReply.mockRejectedValueOnce(new Error('Synthetic retry failure'));
+          }
+        }
         if (access === 'speech in another channel') {
           await manager.joinChannel({
             id: 'other-channel',
@@ -224,6 +240,20 @@ describe('SpeakCommand', () => {
           activity.length = 0;
         }
         await new SpeakCommand(mockAdminDb, quota, journal).execute(interaction as never);
+        if (access === 'success reply failed twice') {
+          expect(interaction.editReply).toHaveBeenCalledTimes(2);
+          expect(sendGreeting).not.toHaveBeenCalled();
+          expect(record.mock.calls).toEqual([['voice-key', 1]]);
+          expect(manager.hasSession(interaction.guildId)).toBe(false);
+          return;
+        }
+        if (access === 'success reply was retried') {
+          expect(interaction.editReply).toHaveBeenCalledTimes(2);
+          expect(sendGreeting).toHaveBeenCalledTimes(1);
+          expect(record).not.toHaveBeenCalled();
+          expect(manager.isUserSpeaking(interaction.guildId, interaction.user.id)).toBe(true);
+          return;
+        }
         if (
           access === 'speech in another channel' ||
           access === 'other request joined during reservation'
@@ -269,6 +299,11 @@ describe('SpeakCommand', () => {
           expect(activity).toEqual(['journal', 'reserve', 'join', 'begin', 'attempt']);
           expect(cancel).toHaveBeenCalledWith('voice-key');
           expect(record).not.toHaveBeenCalled();
+          if (access === 'bot muted before authorization') {
+            expect(interaction._getReplies()).toContainEqual({
+              content: expect.stringContaining('must be unmuted and undeafened')
+            });
+          }
           return;
         }
         expect(activity).toEqual([

@@ -188,9 +188,11 @@ describe('rejected image reservation migration contract', () => {
     expect(rejectedImageMigration).toContain('FROM PUBLIC, anon, authenticated');
     expect(rejectedImageMigration).toContain('TO service_role');
     expect(rejectedImageMigration).toContain(
-      'DROP CONSTRAINT IF EXISTS quota_usage_reservations_attempt_shape'
+      "AND v_target.conname = 'quota_usage_reservations_attempt_shape'"
     );
-    expect(rejectedImageMigration.match(/r\.settlement_version = 1/g)).toHaveLength(2);
+    expect(rejectedImageMigration.match(/OR r\.reported_actual_amount IS NOT NULL/g)).toHaveLength(
+      4
+    );
     expect(rejectedImageMigration).toContain('pg_catalog.pg_try_advisory_xact_lock');
     const guildLock = rejectedImageMigration.indexOf('FROM public.guild_daily_usage gdu');
     const userLock = rejectedImageMigration.indexOf('FROM public.usage_tracking ut', guildLock);

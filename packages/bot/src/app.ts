@@ -702,12 +702,18 @@ export async function startBot(): Promise<void> {
 
   // Initialize health server
   let scopedReady = commandSyncMode === 'legacy';
+  const drainQuota = async (signal: AbortSignal) => {
+    await Promise.all([
+      voiceQuotaJournal?.drainOnShutdown(signal),
+      providerQuotaJournal?.drainOnShutdown(signal)
+    ]);
+  };
   const healthServer = new HealthServer(
     client,
     db,
     3000,
     () => runtimeLease.isHeld(),
-    () => scopedReady
+    () => scopedReady && !commandShutdown.signal.aborted
   );
   await healthServer.start();
 
@@ -721,6 +727,7 @@ export async function startBot(): Promise<void> {
       releaseProcessLock,
       releaseRuntimeLease: () => runtimeLease.release(),
       shutdownTracing: shutdownLangfuseTracing,
+      drainQuota,
       stopRadio:
         radioCommand instanceof RadioCommand ? () => radioCommand.stopAll('shutdown') : undefined,
       log: logger
@@ -736,6 +743,7 @@ export async function startBot(): Promise<void> {
       releaseProcessLock,
       releaseRuntimeLease: () => runtimeLease.release(),
       shutdownTracing: shutdownLangfuseTracing,
+      drainQuota,
       stopRadio:
         radioCommand instanceof RadioCommand ? () => radioCommand.stopAll('shutdown') : undefined,
       log: logger
@@ -760,6 +768,7 @@ export async function startBot(): Promise<void> {
 
   client.once(Events.ClientReady, async readyClient => {
     if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
+    if (commandShutdown.signal.aborted) return;
     if (readyClient.user.id !== config.discord.clientId) {
       logger.error('Discord application identity does not match the runtime lease');
       process.exit(1);
@@ -802,6 +811,7 @@ export async function startBot(): Promise<void> {
       }
     }
 
+    if (commandShutdown.signal.aborted) return;
     if (commandSyncMode === 'legacy') {
       // These selectors operate across the database, outside guild event admission.
       inactivityScheduler.init(db.pool, client);
@@ -819,11 +829,14 @@ export async function startBot(): Promise<void> {
         joinedGuildIds,
         legacyGuildOnly: process.env.DISCORD_USE_GUILD_COMMANDS === 'true',
         commandData,
+        signal: commandShutdown.signal,
         rest: commandSyncMode === 'none' ? undefined : new REST().setToken(config.discord.token)
       });
+      if (commandShutdown.signal.aborted) return;
       scopedReady = true;
       logger.info('Discord slash command startup mode completed', { mode: commandSyncMode });
     } catch (error) {
+      if (commandShutdown.signal.aborted) return;
       logger.error('Failed to register slash commands:', error);
       if (commandSyncMode === 'guild-only') {
         commandShutdown.abort();

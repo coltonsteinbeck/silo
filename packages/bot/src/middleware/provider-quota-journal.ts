@@ -9,6 +9,7 @@ import type { ImageModelRejectionEvidence } from '../providers/image-rejection';
 
 const REPLAY_INTERVAL_MS = 60_000;
 const REPLAY_BATCH_SIZE = 25;
+const AUTHORIZED_GRACE_MS = 2 * 60 * 60 * 1000;
 const MAX_OUTSTANDING_OUTCOMES = 256;
 
 type ImageOutcome = 'rejected' | 'actual';
@@ -38,7 +39,8 @@ const retryOutcome = {
 
 export class ProviderQuotaJournal {
   private path?: string;
-  private replaying = false;
+  private replaying?: Promise<void>;
+  private closing = false;
   private readonly starting = new Set<string>();
   private readonly inFlight = new Set<string>();
   private readonly deferred = new Map<string, TerminalQuotaOutcome>();
@@ -50,6 +52,7 @@ export class ProviderQuotaJournal {
       | 'recordQuotaUsageActual'
       | 'commitQuotaUsage'
       | 'recoverUnstartedProviderQuota'
+      | 'settleAuthorizedProviderQuota'
     >,
     private readonly applicationId: string,
     private readonly databaseId: () => Promise<string>,
@@ -90,9 +93,22 @@ export class ProviderQuotaJournal {
           recovering INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS authorized_starts (
-          key TEXT PRIMARY KEY, authorized_at INTEGER NOT NULL
+          key TEXT PRIMARY KEY, authorized_at INTEGER NOT NULL, retry_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS unresolved_authorized_starts (
+          key TEXT PRIMARY KEY, authorized_at INTEGER NOT NULL, reason TEXT NOT NULL
         );
       `);
+      db.transaction(() => {
+        if (
+          !db
+            .query<{ name: string }, []>('PRAGMA table_info(authorized_starts)')
+            .all()
+            .some(column => column.name === 'retry_at')
+        ) {
+          db.exec('ALTER TABLE authorized_starts ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0');
+        }
+      }).immediate();
       return db;
     } catch (error) {
       db.close();
@@ -194,6 +210,7 @@ export class ProviderQuotaJournal {
           );
         }
         db.run('DELETE FROM authorized_starts WHERE key = ?', [row.key]);
+        db.run('DELETE FROM unresolved_authorized_starts WHERE key = ?', [row.key]);
       })();
     } finally {
       db.close();
@@ -208,6 +225,7 @@ export class ProviderQuotaJournal {
       db.transaction(() => {
         db.run(deleteOutcome[outcome], [key]);
         db.run('DELETE FROM authorized_starts WHERE key = ?', [key]);
+        db.run('DELETE FROM unresolved_authorized_starts WHERE key = ?', [key]);
       })();
     } finally {
       db.close();
@@ -222,17 +240,34 @@ export class ProviderQuotaJournal {
     signal.addEventListener('abort', () => clearInterval(timer), { once: true });
   }
 
-  async flush(now = Date.now()): Promise<void> {
-    if (this.replaying) return;
-    this.replaying = true;
+  flush(now = Date.now()): Promise<void> {
+    if (this.replaying) return this.replaying;
+    if (this.closing) return Promise.resolve();
+    return (this.replaying = this.replay(now).finally(() => {
+      this.replaying = undefined;
+    }));
+  }
+
+  async drainOnShutdown(signal: AbortSignal): Promise<void> {
+    this.closing = true;
+    await this.replaying;
+    if (!signal.aborted) await this.replay(Date.now(), signal);
+  }
+
+  private async replay(now: number, closingSignal?: AbortSignal): Promise<void> {
+    const stopped = () => (closingSignal ? closingSignal.aborted : this.closing);
     try {
       const path = await this.resolvePath();
-      await this.flushDeferred();
-      if (!existsSync(path)) return;
+      await this.flushDeferred(stopped);
+      if (stopped()) return;
+      if (!existsSync(path)) {
+        if (closingSignal) logger.info('No provider quota journal requires replay');
+        return;
+      }
       const db = this.open(path);
       try {
         const pending = db
-          .query<PendingQuotaOutcome, [number, string]>(
+          .query<PendingQuotaOutcome, [number, string, number]>(
             `SELECT 'rejected' AS kind, key, guild, user, status, request_id,
                     NULL AS actual_amount, retry_at, rowid AS entry_order
                FROM rejections WHERE retry_at <= ?1
@@ -241,12 +276,17 @@ export class ProviderQuotaJournal {
                FROM measurements WHERE retry_at <= ?1
              UNION ALL
              SELECT 'unstarted' AS kind, key, NULL, NULL, NULL, NULL, NULL, retry_at, rowid
-               FROM starts WHERE retry_at <= ?1
+               FROM starts WHERE retry_at <= ?1 AND ?3 = 0
                  AND key NOT IN (SELECT value FROM json_each(?2))
              ORDER BY retry_at, entry_order, kind LIMIT ${REPLAY_BATCH_SIZE}`
           )
-          .all(now, JSON.stringify([...this.starting]));
+          .all(
+            closingSignal ? Number.MAX_SAFE_INTEGER : now,
+            JSON.stringify([...this.starting]),
+            closingSignal ? 1 : 0
+          );
         for (const row of pending) {
+          if (stopped()) return;
           try {
             // Claim the start before awaiting the database so a replaced worker cannot dispatch it.
             if (
@@ -264,18 +304,76 @@ export class ProviderQuotaJournal {
             });
           }
         }
+        if (closingSignal) {
+          const remaining =
+            db
+              .query<{ count: number }, []>(
+                'SELECT (SELECT COUNT(*) FROM rejections) + (SELECT COUNT(*) FROM measurements) AS count'
+              )
+              .get()?.count ?? 0;
+          if (remaining || this.deferred.size)
+            logger.warn('Confirmed provider quota requires compatible replay', {
+              pending: remaining + this.deferred.size
+            });
+          else logger.info('Confirmed provider quota drain completed');
+        } else {
+          await this.replayAuthorized(db, now, stopped);
+        }
       } finally {
         db.close();
       }
     } catch {
       logger.warn('Provider quota journal could not replay');
-    } finally {
-      this.replaying = false;
     }
   }
 
-  private async flushDeferred(): Promise<void> {
+  private async replayAuthorized(
+    db: ReturnType<typeof openLocalQuotaJournal>,
+    now: number,
+    stopped: () => boolean
+  ): Promise<void> {
+    const authorized = db
+      .query<{ key: string; authorized_at: number }, [number, number, string]>(
+        `SELECT key, authorized_at FROM authorized_starts
+        WHERE authorized_at <= ?1 AND retry_at <= ?2
+          AND key NOT IN (SELECT value FROM json_each(?3))
+        ORDER BY retry_at, authorized_at LIMIT ${REPLAY_BATCH_SIZE}`
+      )
+      .all(
+        now - AUTHORIZED_GRACE_MS,
+        now,
+        JSON.stringify([...this.inFlight, ...this.deferred.keys()])
+      );
+    for (const { key, authorized_at } of authorized) {
+      if (stopped()) return;
+      try {
+        const result = await this.store.settleAuthorizedProviderQuota(key);
+        if (result !== 'pending') {
+          db.transaction(() => {
+            if (result !== 'settled') {
+              db.run(
+                `INSERT INTO unresolved_authorized_starts (key, authorized_at, reason)
+                VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING`,
+                [key, authorized_at, result]
+              );
+            }
+            db.run('DELETE FROM authorized_starts WHERE key = ?', [key]);
+          })();
+          continue;
+        }
+      } catch {
+        logger.warn('Authorized provider quota remains queued for settlement');
+      }
+      db.run('UPDATE authorized_starts SET retry_at = ? WHERE key = ?', [
+        now + REPLAY_INTERVAL_MS,
+        key
+      ]);
+    }
+  }
+
+  private async flushDeferred(stopped: () => boolean): Promise<void> {
     for (const [key, row] of [...this.deferred.entries()].slice(0, REPLAY_BATCH_SIZE)) {
+      if (stopped()) return;
       if (this.deferred.get(key) !== row) continue;
       try {
         try {

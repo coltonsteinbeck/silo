@@ -732,11 +732,52 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         await store.recordQuotaUsageActual(measuredKey, 1);
         expect(await store.recoverUnstartedProviderQuota(measuredKey)).toBe(false);
         expect((await read(measuredKey)).status).toBe('attempted');
+        if (resource === 'images') {
+          await pool.query(
+            `UPDATE public.quota_usage_reservations SET settlement_version = NULL,
+               created_at = NOW() - interval '2 hours', expires_at = NOW() - interval '1 hour'
+             WHERE idempotency_key = $1`,
+            [measuredKey]
+          );
+          await pool.query('SELECT * FROM public.reconcile_expired_quota_reservations()');
+          expect((await read(measuredKey)).status).toBe('committed');
+        }
         const voiceKey = `${key}:voice`;
         expect(
           (await reserve(pool, { ...request, key: voiceKey, resource: 'voice_minutes' })).allowed
         ).toBe(true);
         expect(await store.recoverUnstartedProviderQuota(voiceKey)).toBe(false);
+        const authorized = `${key}:authorized`;
+        expect((await reserve(pool, { ...request, key: authorized })).allowed).toBe(true);
+        await restarted.prepare();
+        restarted.beginStart(authorized);
+        await store.markQuotaUsageAttempted(authorized, resource !== 'images');
+        restarted.authorizeStart(authorized);
+        restarted.finish(authorized);
+        expect(await store.settleAuthorizedProviderQuota(authorized)).toBe('pending');
+        await pool.query(
+          `UPDATE public.quota_usage_reservations
+           SET created_at = NOW() - interval '2 hours', expires_at = NOW() - interval '1 hour'
+           WHERE idempotency_key = $1`,
+          [authorized]
+        );
+        await journal().flush(Date.now() + 121 * 60_000);
+        const recovered = await read(authorized);
+        expect(recovered.status).toBe(resource === 'images' ? 'attempted' : 'committed');
+        const stored = openLocalQuotaJournal(
+          join(
+            directory,
+            readdirSync(directory).find(file => file.endsWith('.sqlite'))!
+          )
+        );
+        try {
+          expect(stored.query('SELECT key FROM authorized_starts').all()).toEqual([]);
+          expect(
+            stored.query('SELECT key, reason FROM unresolved_authorized_starts').all()
+          ).toEqual(resource === 'images' ? [{ key: authorized, reason: 'unverified_image' }] : []);
+        } finally {
+          stored.close();
+        }
       } finally {
         await cleanupFixtures(pool, [guildId]);
         await pool.end();
@@ -744,6 +785,90 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       }
     }
   );
+
+  test('replays guard migrations without weakening expiry or losing CHECK validation', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const guardFiles = [
+      '20261125234019_settle_rejected_image_reservations.sql',
+      '20261126202219_preserve_measured_voice_quota.sql',
+      '20261129173812_require_image_rejection_evidence.sql'
+    ];
+    const snapshot = async () => ({
+      checks: (
+        await client.query(`
+        SELECT conname, convalidated, pg_get_constraintdef(oid) AS definition
+        FROM pg_constraint WHERE conrelid = 'public.quota_usage_reservations'::regclass
+        ORDER BY conname
+      `)
+      ).rows,
+      expiry: (
+        await client.query(`
+        SELECT proname, prosrc FROM pg_proc WHERE oid IN (
+          'public.reconcile_expired_quota_reservations(integer)'::regprocedure,
+          'public.settle_expired_quota_reservations_scope(text,date,text,integer)'::regprocedure
+        ) ORDER BY proname
+      `)
+      ).rows
+    });
+    try {
+      await client.query('BEGIN');
+      const before = await snapshot();
+      for (const file of guardFiles) {
+        await client.query(
+          readFileSync(
+            new URL(`../../../../../supabase/migrations/${file}`, import.meta.url),
+            'utf8'
+          )
+        );
+      }
+      expect(await snapshot()).toEqual(before);
+      expect(
+        before.checks
+          .filter(row => /rejection|attempt_shape|settlement_version/.test(row.conname))
+          .every(row => row.convalidated)
+      ).toBe(true);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
+  test('an authorized backend role can read the singleton identity without granting API access', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const migration = readFileSync(
+      new URL(
+        '../../../../../supabase/migrations/20261129192000_allow_backend_quota_identity_read.sql',
+        import.meta.url
+      ),
+      'utf8'
+    );
+    try {
+      await client.query('BEGIN');
+      const sql = 'SELECT database_id FROM public.voice_quota_database_identity WHERE singleton';
+      const expected = (await client.query(sql)).rows;
+      await client.query(`
+        CREATE ROLE silo_quota_backend_fixture NOLOGIN;
+        GRANT USAGE ON SCHEMA public TO silo_quota_backend_fixture;
+        GRANT SELECT, UPDATE ON public.quota_usage_reservations TO silo_quota_backend_fixture;
+        GRANT EXECUTE ON FUNCTION public.commit_quota_usage(text, integer) TO silo_quota_backend_fixture;
+      `);
+      await client.query(migration);
+      await client.query('SET LOCAL ROLE silo_quota_backend_fixture');
+      expect((await client.query(sql)).rows).toEqual(expected);
+      await client.query('RESET ROLE');
+      const api = await client.query(
+        `SELECT has_table_privilege('anon', 'public.voice_quota_database_identity', 'SELECT') AS can_read`
+      );
+      expect(api.rows).toEqual([{ can_read: false }]);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
 
   test('replays successful image usage exactly once after expiry', async () => {
     const pool = await openPool();

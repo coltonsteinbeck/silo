@@ -346,12 +346,16 @@ export class VoiceSessionManager {
   /**
    * Stop a user's speaking session
    */
-  async stopSpeaking(guildId: string, userId: string): Promise<boolean> {
+  async stopSpeaking(
+    guildId: string,
+    userId: string,
+    expected?: RealtimeSession
+  ): Promise<boolean> {
     const sessionInfo = this.sessions.get(guildId);
     if (!sessionInfo) return false;
 
     const speaker = sessionInfo.activeSpeakers.get(userId);
-    if (!speaker) return false;
+    if (!speaker || (expected && speaker.session !== expected)) return false;
     await speaker.stop();
     return true;
   }

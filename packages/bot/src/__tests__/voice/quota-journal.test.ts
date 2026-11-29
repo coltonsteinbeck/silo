@@ -97,6 +97,81 @@ test('retries ambiguous acknowledgements for the same amount, then removes the j
   ]);
 });
 
+test('shutdown joins active replay and settles a new memory-only voice measurement', async () => {
+  const entered = Promise.withResolvers<void>();
+  const finishReplay = Promise.withResolvers<void>();
+  const commit = mock(async (key: string, minutes: number) => {
+    if (key === 'first') {
+      entered.resolve();
+      await finishReplay.promise;
+    }
+    return {
+      idempotencyKey: key,
+      status: 'committed' as const,
+      reservedAmount: 10,
+      actualAmount: minutes,
+      usageDate: '2026-01-01',
+      idempotent: false
+    };
+  });
+  const journal = new VoiceQuotaJournal(
+    { commitQuotaUsage: commit, recoverVoiceQuotaStart, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+  journal.record('first', 1);
+  journal.begin('late');
+  journal.authorize('late', 10);
+  const replay = journal.flush();
+  await entered.promise;
+  chmodSync(directory, 0o755);
+  journal.record('late', 2);
+  const drain = journal.drainOnShutdown(new AbortController().signal);
+  expect(commit).toHaveBeenCalledTimes(1);
+  finishReplay.resolve();
+  await Promise.all([replay, drain]);
+  expect(commit.mock.calls.map(([key, minutes]) => [key, minutes])).toEqual([
+    ['first', 1],
+    ['late', 2]
+  ]);
+  chmodSync(directory, 0o700);
+});
+
+test('moves a missing voice start to the unsettled archive after a restore', async () => {
+  const recover = mock(async () => false);
+  const journal = new VoiceQuotaJournal(
+    {
+      commitQuotaUsage: mock(),
+      recoverVoiceQuotaStart: recover,
+      getVoiceQuotaReservation: async () => null
+    },
+    'app',
+    database,
+    directory
+  );
+  journal.begin('restored-away');
+  journal.authorize('restored-away', 10);
+  journal.cancel('restored-away');
+  await journal.flush(Date.now() + 11 * 60_000);
+  await journal.flush(Date.now() + 12 * 60_000);
+  expect(recover).toHaveBeenCalledTimes(1);
+  const db = openLocalQuotaJournal(
+    join(
+      directory,
+      readdirSync(directory).find(file => file.endsWith('.sqlite'))!
+    )
+  );
+  try {
+    expect(db.query('SELECT * FROM voice_starts').all()).toEqual([]);
+    expect(db.query('SELECT * FROM unsettled_starts').all()).toEqual([
+      { reservation_key: 'restored-away', fallback_minutes: 10, reservation_status: 'missing' }
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
 test('failed abandoned starts back off so later reservations are recovered', async () => {
   const blocked = Array.from({ length: 25 }, (_, index) => `blocked-${index}`);
   const recover = mock(async (key: string, _minutes: number) => {

@@ -74,6 +74,15 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Is Product X available now?')).toBe(true);
     expect(isCurrentStatusQuestion('Did Product X launch before Product Y launched?')).toBe(false);
     expect(isCurrentStatusQuestion('Is Product X available now after its launch?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is Product X still available after the migration?')).toBe(true);
+    expect(
+      isCurrentStatusQuestion(
+        'Summarize the latest release notes at https://example.test/migration'
+      )
+    ).toBe(false);
+    expect(
+      isCurrentStatusQuestion('Is the latest release available at https://example.test/migration?')
+    ).toBe(true);
     expect(currentStatusNeedsSource(true)).toContain('/search');
     expect(currentStatusNeedsSource(false)).not.toContain('/search');
     expect(currentStatusNeedsSource(true)).toContain('can’t verify');

@@ -1,6 +1,8 @@
 -- Only a structured provider model-not-found response may release an attempted
 -- image reservation. Unmeasured attempts remain held for evidence-based review.
--- Application rollback retains the schema and its ledger entries.
+-- Before an application-only rollback, stop provider admission and settle
+-- the confirmed outcomes as described in docs/QUOTA_RECOVERY.md. Keep the
+-- schema and ledger in place for the older binary.
 -- For a schema downgrade, stop provider admission and drain both quota
 -- journals before reversing dependent migrations in reverse order. Archive
 -- the evidenced releases (including key, attempted_at and rejection fields)
@@ -20,16 +22,14 @@ ALTER TABLE public.quota_usage_reservations
   ADD COLUMN IF NOT EXISTS rejection_request_id TEXT,
   ADD COLUMN IF NOT EXISTS settlement_version INTEGER;
 
--- Existing attempted image work needs individual evidence review before a new
--- background reconciler processes it. New reservations opt into this lifecycle.
-ALTER TABLE public.quota_usage_reservations
-  DROP CONSTRAINT IF EXISTS quota_usage_reservations_settlement_version,
-  ALTER COLUMN settlement_version SET DEFAULT 1,
-  ADD CONSTRAINT quota_usage_reservations_settlement_version
-    CHECK (settlement_version IS NULL OR settlement_version = 1) NOT VALID;
+-- Expiry settles image attempts only when an actual amount was recorded.
+-- Unknown image attempts still require individual evidence review.
+ALTER TABLE public.quota_usage_reservations ALTER COLUMN settlement_version SET DEFAULT 1;
 
-ALTER TABLE public.quota_usage_reservations
-  DROP CONSTRAINT IF EXISTS quota_usage_reservations_attempt_shape,
+-- Normalize the expected expressions without changing installed checks.
+CREATE TEMP TABLE expected_quota_checks (LIKE public.quota_usage_reservations) ON COMMIT DROP;
+ALTER TABLE pg_temp.expected_quota_checks
+  ADD CONSTRAINT quota_usage_reservations_settlement_version CHECK (settlement_version IS NULL OR settlement_version = 1),
   ADD CONSTRAINT quota_usage_reservations_attempt_shape CHECK (
     (status IN ('attempted', 'committed') AND attempted_at IS NOT NULL)
     OR (status = 'reserved' AND attempted_at IS NULL)
@@ -37,10 +37,7 @@ ALTER TABLE public.quota_usage_reservations
       (rejection_request_id IS NOT NULL AND attempted_at IS NOT NULL)
       OR (rejection_request_id IS NULL AND attempted_at IS NULL)
     ))
-  ) NOT VALID;
-
-ALTER TABLE public.quota_usage_reservations
-  DROP CONSTRAINT IF EXISTS quota_usage_reservations_rejection_evidence,
+  ),
   ADD CONSTRAINT quota_usage_reservations_rejection_evidence CHECK (
     (rejection_provider IS NULL AND rejection_status IS NULL
       AND rejection_code IS NULL AND rejection_request_id IS NULL)
@@ -54,7 +51,54 @@ ALTER TABLE public.quota_usage_reservations
       AND rejection_status IN (400, 404)
       AND rejection_code = 'model_not_found'
       AND rejection_request_id ~ '^[A-Za-z0-9_-]{1,128}$')
-  ) NOT VALID;
+  ),
+  ADD CONSTRAINT legacy_attempt_shape CHECK (
+    (status IN ('attempted', 'committed') AND attempted_at IS NOT NULL)
+    OR (status IN ('reserved', 'released') AND attempted_at IS NULL)
+  );
+
+DO $preserve_checks$
+DECLARE
+  v_target RECORD;
+  v_installed TEXT;
+BEGIN
+  FOR v_target IN
+    SELECT conname, pg_get_expr(conbin, conrelid) AS expression,
+           pg_get_constraintdef(oid) AS definition
+    FROM pg_constraint
+    WHERE conrelid = 'pg_temp.expected_quota_checks'::regclass
+      AND contype = 'c' AND conname <> 'legacy_attempt_shape'
+  LOOP
+    SELECT pg_get_expr(conbin, conrelid) INTO v_installed
+    FROM pg_constraint
+    WHERE conrelid = 'public.quota_usage_reservations'::regclass
+      AND conname = v_target.conname;
+    IF v_installed = v_target.expression THEN
+      CONTINUE;
+    END IF;
+
+    IF v_installed IS NOT NULL
+       AND v_target.conname = 'quota_usage_reservations_attempt_shape'
+       AND v_installed = (
+         SELECT pg_get_expr(conbin, conrelid)
+         FROM pg_constraint
+         WHERE conrelid = 'pg_temp.expected_quota_checks'::regclass
+           AND conname = 'legacy_attempt_shape'
+       ) THEN
+      ALTER TABLE public.quota_usage_reservations
+        DROP CONSTRAINT quota_usage_reservations_attempt_shape;
+      v_installed := NULL;
+    END IF;
+    IF v_installed IS NOT NULL THEN
+      RAISE EXCEPTION 'Incompatible quota constraint %', v_target.conname;
+    END IF;
+    EXECUTE format('ALTER TABLE public.quota_usage_reservations ADD CONSTRAINT %I %s NOT VALID',
+      v_target.conname, v_target.definition);
+  END LOOP;
+END;
+$preserve_checks$;
+
+DROP TABLE pg_temp.expected_quota_checks;
 
 CREATE OR REPLACE FUNCTION public.release_rejected_image_quota_usage(
   p_idempotency_key TEXT,
@@ -146,6 +190,11 @@ END;
 $release_rejected_image_quota_usage$;
 
 -- Keep historic attempted image rows for evidence-based remediation.
+-- A replay on an upgraded database must retain the later provider guard.
+DO $preserve_provider_guard$
+BEGIN
+  IF to_regprocedure('public.mark_journaled_provider_quota_attempted(text)') IS NULL THEN
+    EXECUTE $expiry_sql$
 CREATE OR REPLACE FUNCTION public.settle_expired_quota_reservations_scope(
   p_guild_id TEXT,
   p_usage_date DATE,
@@ -214,7 +263,7 @@ BEGIN
       AND r.status IN ('reserved', 'attempted')
       AND r.expires_at <= NOW()
       AND (r.status = 'reserved' OR r.resource <> 'images'
-           OR (r.settlement_version = 1 AND r.reported_actual_amount IS NOT NULL))
+           OR r.reported_actual_amount IS NOT NULL)
       AND (r.status = 'reserved' OR r.resource <> 'voice_minutes'
            OR r.reported_actual_amount IS NOT NULL)
     ORDER BY r.user_id, r.idempotency_key
@@ -288,7 +337,7 @@ BEGIN
     WHERE r.status IN ('reserved', 'attempted')
       AND r.expires_at <= NOW()
       AND (r.status = 'reserved' OR r.resource <> 'images'
-           OR (r.settlement_version = 1 AND r.reported_actual_amount IS NOT NULL))
+           OR r.reported_actual_amount IS NOT NULL)
       AND (r.status = 'reserved' OR r.resource <> 'voice_minutes'
            OR r.reported_actual_amount IS NOT NULL)
     ORDER BY r.expires_at, r.idempotency_key
@@ -325,6 +374,10 @@ BEGIN
   RETURN QUERY SELECT v_processed, v_committed, v_released, v_failed;
 END;
 $reconcile_expired_quota_reservations$;
+$expiry_sql$;
+  END IF;
+END;
+$preserve_provider_guard$;
 
 REVOKE EXECUTE ON FUNCTION public.release_rejected_image_quota_usage(
   TEXT, TEXT, TEXT, INTEGER, TEXT, TEXT) FROM PUBLIC, anon, authenticated;

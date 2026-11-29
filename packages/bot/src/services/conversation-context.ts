@@ -211,6 +211,10 @@ const CURRENT_STATUS_RECHECK =
 const TEXT_TASK_REQUEST =
   /^(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:translate|rewrite|paraphrase|proofread|edit|write|draft|compose)\s+/i;
 
+export function isLinkedPageContextRequest(text: string): boolean {
+  return /\bhttps?:\/\/\S+/i.test(text) && /\b(summari[sz]e|read|explain|review)\b/i.test(text);
+}
+
 export function isCurrentDateQuestion(text: string): boolean {
   return CURRENT_DATE_QUESTION.test(text.replace(/\s+/g, ' ').trim());
 }
@@ -219,7 +223,7 @@ export function hasHistoricalStatusReference(text: string): boolean {
   return (
     /\b(?:(?:in|during|back in|from)\s+(?:19|20)\d{2}|before|after|prior to|earlier than|later than)\b/i.test(
       text
-    ) && !/\b(?:yet|now|current(?:ly)?|today)\b/i.test(text)
+    ) && !/\b(?:yet|now|current(?:ly)?|today|still)\b/i.test(text)
   );
 }
 
@@ -228,7 +232,7 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
   if (CURRENT_STATUS_RECHECK.test(normalized)) {
     return !previousUserText || isCurrentStatusQuestion(previousUserText);
   }
-  if (TEXT_TASK_REQUEST.test(normalized)) return false;
+  if (TEXT_TASK_REQUEST.test(normalized) || isLinkedPageContextRequest(normalized)) return false;
   if (hasHistoricalStatusReference(normalized)) return false;
   return (
     (CURRENT_STATUS_CUE.test(normalized) && CURRENT_STATUS_SUBJECT.test(normalized)) ||

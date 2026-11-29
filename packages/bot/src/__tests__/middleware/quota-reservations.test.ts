@@ -57,6 +57,7 @@ describe('QuotaMiddleware', () => {
         idempotent: false
       })),
       recoverUnstartedProviderQuota: mock(async (_key: string) => true),
+      settleAuthorizedProviderQuota: mock(async () => 'settled' as const),
       recordQuotaUsageActual: mock(async (_idempotencyKey: string, _actualAmount: number) => {}),
       commitQuotaUsage: mock(async (idempotencyKey: string, actualAmount: number) => ({
         idempotencyKey,

@@ -1,6 +1,7 @@
 import type { TextProvider } from '@silo/core';
 import type { AgentToolRequest } from './types';
 import type { SafetyDecision } from '../security/safety-decision';
+import { isLinkedPageContextRequest } from '../services/conversation-context';
 
 export type AgentIntent =
   | 'answer'
@@ -26,9 +27,6 @@ export interface IntentRouterInput {
   textProvider?: TextProvider;
   inputSafetyDecision?: Pick<SafetyDecision, 'action' | 'contextEligible' | 'failed'>;
 }
-
-const URL_CONTEXT = /\bhttps?:\/\/\S+/i;
-const URL_SUMMARY_CONTEXT = /\b(summarize|read|explain|review)\b/i;
 
 const IMAGE_FALSE_POSITIVE =
   /\b(describe|analy[sz]e|what(?:'s| is)|which|find|search|show me|look up|model|url|link)\b.{0,40}\b(image|picture|photo|art|poster|thumbnail|avatar|logo)\b/i;
@@ -155,7 +153,7 @@ export async function routeAgentIntent(input: IntentRouterInput): Promise<Intent
     };
   }
 
-  if (URL_CONTEXT.test(text) && URL_SUMMARY_CONTEXT.test(text)) {
+  if (isLinkedPageContextRequest(text)) {
     return {
       intent: 'answer',
       confidence: 0.84,

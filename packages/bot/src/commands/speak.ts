@@ -21,8 +21,17 @@ import {
 import { QuotaMiddleware } from '../middleware/quota';
 import type { QuotaReservationRow } from '../database/admin-adapter';
 import type { VoiceQuotaJournal } from '../voice/quota-journal';
+import type { RealtimeSession } from '../voice/realtime-session';
 
 const MAX_VOICE_SESSION_MINUTES = 10;
+const VOICE_PARTICIPATION_PERMISSIONS = [
+  PermissionFlagsBits.ViewChannel,
+  PermissionFlagsBits.Connect,
+  PermissionFlagsBits.Speak
+];
+const BOT_VOICE_UNAVAILABLE =
+  'Silo needs View Channel, Connect, and Speak permissions and must be unmuted and undeafened.';
+class BotVoiceParticipationError extends Error {}
 
 export class SpeakCommand implements Command {
   public readonly data = new SlashCommandBuilder()
@@ -103,13 +112,18 @@ export class SpeakCommand implements Command {
 
     const hasChannelAccess = () =>
       member.voice.channelId === voiceChannel.id &&
-      voiceChannel
-        .permissionsFor(interaction.user)
-        ?.has([
-          PermissionFlagsBits.ViewChannel,
-          PermissionFlagsBits.Connect,
-          PermissionFlagsBits.Speak
-        ]);
+      voiceChannel.permissionsFor(interaction.user)?.has(VOICE_PARTICIPATION_PERMISSIONS);
+    const botCanParticipate = () => {
+      const bot = voiceChannel.guild.members.me;
+      return Boolean(
+        bot &&
+        voiceChannel.permissionsFor(bot)?.has(VOICE_PARTICIPATION_PERMISSIONS) &&
+        !bot.voice.serverMute &&
+        !bot.voice.serverDeaf &&
+        !bot.voice.selfMute &&
+        !bot.voice.selfDeaf
+      );
+    };
     const requireChannelAccess = () => {
       if (!hasChannelAccess()) throw new Error('The requester lost access to the voice channel.');
     };
@@ -119,6 +133,14 @@ export class SpeakCommand implements Command {
       });
       return;
     }
+    if (!botCanParticipate()) {
+      await interaction.editReply({ content: BOT_VOICE_UNAVAILABLE });
+      return;
+    }
+    const requireParticipation = () => {
+      requireChannelAccess();
+      if (!botCanParticipate()) throw new BotVoiceParticipationError(BOT_VOICE_UNAVAILABLE);
+    };
 
     const guildId = interaction.guildId!;
     const userId = interaction.user.id;
@@ -150,6 +172,7 @@ export class SpeakCommand implements Command {
     let reservation: QuotaReservationRow | undefined;
     let journaledStart = false;
     let providerStarted = false;
+    let session: RealtimeSession;
 
     try {
       // Get OpenAI API key from environment
@@ -201,7 +224,7 @@ export class SpeakCommand implements Command {
       }
       reservation = admission.reservation;
       const reserved = reservation;
-      requireChannelAccess();
+      requireParticipation();
 
       // Join the voice channel if not already connected
       await voiceSessionManager.joinChannel(voiceChannel, rollback => {
@@ -210,23 +233,23 @@ export class SpeakCommand implements Command {
 
       // Start the realtime session for this user with custom instructions
       const voice = interaction.options.getString('voice') || 'alloy';
-      const session = await voiceSessionManager.startSpeaking(guildId, userId, apiKey, {
+      session = await voiceSessionManager.startSpeaking(guildId, userId, apiKey, {
         voice,
         assistantSafetyPolicy: managedPersona?.assistantSafetyPolicy,
         instructions,
         maxDurationMs: reserved.reservedAmount * 60_000,
         beforeConnect: async () => {
-          requireChannelAccess();
+          requireParticipation();
           journal.begin(reserved.idempotencyKey);
           journaledStart = true;
           await quota.markQuotaAttempted(reserved);
         },
         authorizeConnection: () => {
-          requireChannelAccess();
+          requireParticipation();
           journal.authorize(reserved.idempotencyKey, reserved.reservedAmount);
           providerStarted = true;
         },
-        beforeAttach: requireChannelAccess,
+        beforeAttach: requireParticipation,
         onEnd: durationMs => {
           const minutes = Math.max(
             1,
@@ -236,15 +259,10 @@ export class SpeakCommand implements Command {
           void journal.flush();
         }
       });
-
-      session.sendGreeting();
-
-      await interaction.editReply({
-        content: `Voice session started in **${voiceChannel.name}**. Speak naturally and Silo will respond.\n\nUse \`/stopspeaking\` when you're done.`
-      });
     } catch (error) {
-      if (!(error instanceof VoiceSessionConflictError))
-        logger.error('[SpeakCommand] Error:', error);
+      const expectedError =
+        error instanceof VoiceSessionConflictError || error instanceof BotVoiceParticipationError;
+      if (!expectedError) logger.error('[SpeakCommand] Error:', error);
 
       if (reservation && !providerStarted) {
         if (journaledStart) {
@@ -267,11 +285,27 @@ export class SpeakCommand implements Command {
       }
 
       await interaction.editReply({
-        content:
-          error instanceof VoiceSessionConflictError
-            ? error.message
-            : 'Could not start a voice session in this channel. Try again in a moment.'
+        content: expectedError
+          ? error.message
+          : 'Could not start a voice session in this channel. Try again in a moment.'
       });
+      return;
     }
+
+    const success = {
+      content: `Voice session started in **${voiceChannel.name}**. Speak naturally and Silo will respond.\n\nUse \`/stopspeaking\` when you're done.`
+    };
+    try {
+      await interaction.editReply(success).catch(() => interaction.editReply(success));
+    } catch (error) {
+      logger.warn('[SpeakCommand] Voice startup confirmation could not be delivered', {
+        errorType: error instanceof Error ? error.name : 'unknown'
+      });
+      await voiceSessionManager.stopSpeaking(guildId, userId, session).catch(cleanupError => {
+        logger.warn('[SpeakCommand] Could not stop the unconfirmed voice session', cleanupError);
+      });
+      return;
+    }
+    session.sendGreeting();
   }
 }

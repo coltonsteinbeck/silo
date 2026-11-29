@@ -34,6 +34,28 @@ async function run(mode: CommandSyncMode, legacyGuildOnly = false) {
 }
 
 describe('development command sync scope', () => {
+  test('stops legacy registration when shutdown begins during the first PUT', async () => {
+    const shutdown = new AbortController();
+    const put = mock(async () => shutdown.abort());
+    await expect(
+      syncApplicationCommands({
+        mode: 'legacy',
+        applicationId: appId,
+        expectedGuildId: guildId,
+        joinedGuildIds: [guildId, otherGuildId],
+        legacyGuildOnly: true,
+        commandData: commands,
+        rest: { put } as unknown as Pick<REST, 'put'>,
+        signal: shutdown.signal
+      })
+    ).rejects.toThrow();
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(put).toHaveBeenCalledWith(Routes.applicationGuildCommands(appId, guildId), {
+      body: commands,
+      signal: shutdown.signal
+    });
+  });
+
   test('requires an explicit development environment and guild', () => {
     expect(
       resolveCommandSyncMode(undefined, 'production', 'production', undefined, 'production')

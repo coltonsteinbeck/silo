@@ -1,7 +1,11 @@
 import type { Message } from 'discord.js';
 import { sanitizeDiscordMassMentions } from '../security/output-sanitizer';
 import { sanitizeAssistantContextForPrompt } from './conversation-history-sanitizer';
-import { readableMessageAuthor, renderReadableUserMentions } from './readable-mentions';
+import {
+  distinctReadableNames,
+  readableMessageAuthor,
+  renderReadableUserMentions
+} from './readable-mentions';
 
 export interface ResolvedReplyMessage {
   messageId: string;
@@ -74,6 +78,9 @@ export async function resolveReplyContext(
     cursor = referenced;
   }
 
+  const authors = new Map(chain.map(({ userId, userName }) => [userId, userName]));
+  const labels = distinctReadableNames(authors.keys(), userId => authors.get(userId));
+  for (const reply of chain) reply.userName = labels.get(reply.userId)!;
   const directReply = chain[0] || null;
   const textContext = chain
     .map((item, index) => {

@@ -27,6 +27,11 @@ describe('shutdownApplication', () => {
     });
     const stopRadio = mock(async () => {});
     const exit = mock((() => undefined) as (code?: number) => never);
+    const drainQuota = mock(async (signal: AbortSignal) => {
+      expect(signal.aborted).toBe(false);
+      expect(destroy).toHaveBeenCalledTimes(1);
+      expect(disconnect).not.toHaveBeenCalled();
+    });
 
     await shutdownApplication({
       signal: 'SIGTERM',
@@ -36,6 +41,7 @@ describe('shutdownApplication', () => {
       releaseProcessLock,
       releaseRuntimeLease,
       shutdownTracing,
+      drainQuota,
       stopRadio,
       log: createLogger(),
       exit
@@ -44,6 +50,7 @@ describe('shutdownApplication', () => {
     expect(shutdownTracing).toHaveBeenCalledTimes(1);
     expect(stop).toHaveBeenCalledTimes(1);
     expect(stopRadio).toHaveBeenCalledTimes(1);
+    expect(drainQuota).toHaveBeenCalledTimes(1);
     expect(destroy).toHaveBeenCalledTimes(1);
     expect(disconnect).toHaveBeenCalledTimes(1);
     expect(releaseProcessLock).toHaveBeenCalledTimes(1);

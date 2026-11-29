@@ -14,7 +14,9 @@ import {
 } from '@silo/core';
 
 function isHostedPostgres(host: string): boolean {
-  return /\.(?:supabase\.co|pooler\.supabase\.com)\.?$/i.test(host);
+  return Boolean(
+    host && !host.startsWith('/') && /\.(?:supabase\.co|pooler\.supabase\.com)\.?$/i.test(host)
+  );
 }
 
 export function assertSessionLeaseTarget({ host, port }: Pick<Client, 'host' | 'port'>): void {
@@ -50,27 +52,33 @@ export function resolvePostgresTransport(
     url.protocol !== 'socket:' && isHostedPostgres(host || environment.PGHOST || '');
   const mode = url.searchParams.getAll('sslmode').at(-1) || environment.PGSSLMODE;
   const urlSsl = url.searchParams.getAll('ssl').at(-1);
+  const urlSslDisabled = urlSsl === '0' || urlSsl?.toLowerCase() === 'false';
+  const tlsDisabled = mode === 'disable' || urlSslDisabled;
   const hasCertificate = ['sslcert', 'sslkey', 'sslrootcert'].some(name =>
     Boolean(url.searchParams.getAll(name).at(-1))
   );
   if (mode === 'no-verify' || urlSsl === 'no-verify') {
     throw new Error('Database TLS requires server certificate verification.');
   }
-  if (mode === 'disable' && hasCertificate) {
+  if (tlsDisabled && hasCertificate) {
     throw new Error('Database TLS certificate settings conflict with disabled TLS.');
   }
   if (
     hostedSupabase ||
     ssl ||
     (mode && mode !== 'disable') ||
-    (mode !== 'disable' && hasCertificate) ||
-    (urlSsl && urlSsl !== '0')
+    hasCertificate ||
+    (urlSsl && !urlSslDisabled)
   ) {
-    if (mode === 'disable' || urlSsl === '0' || environment.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
+    if (tlsDisabled || environment.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
       throw new Error('Database TLS requires server certificate verification.');
     }
     url.searchParams.set('sslmode', 'verify-full');
     return { connectionString: url.toString(), ssl: { rejectUnauthorized: true } };
+  }
+  if (urlSslDisabled) {
+    url.searchParams.delete('ssl');
+    url.searchParams.set('sslmode', 'disable');
   }
   return { connectionString: url.toString(), ssl: false };
 }
