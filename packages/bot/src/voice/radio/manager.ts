@@ -875,7 +875,7 @@ export class RadioManager {
     try {
       const action = await this.serialize(queue.guildId, () => {
         if (this.queues.get(queue.guildId) !== queue || queue.stopRequested) return null;
-        if (!this.ensureHumanListeners(queue)) return null;
+        if (!this.ensurePlaybackChannel(queue)) return null;
         queue.mutationGeneration += 1;
 
         const pendingIndex = queue.pendingTrackIndex;
@@ -916,7 +916,7 @@ export class RadioManager {
 
   private async playTrackAt(queue: RadioQueue, index: number): Promise<void> {
     if (this.queues.get(queue.guildId) !== queue || queue.stopRequested) return;
-    if (!this.ensureHumanListeners(queue)) return;
+    if (!this.ensurePlaybackChannel(queue)) return;
     if (index < 0 || index >= queue.songs.length) {
       queue.isFinished = true;
       await this.refreshPersistentMessage(queue);
@@ -999,7 +999,11 @@ export class RadioManager {
     }
   }
 
-  private ensureHumanListeners(queue: RadioQueue): boolean {
+  private ensurePlaybackChannel(queue: RadioQueue): boolean {
+    if (queue.connection.joinConfig.channelId !== queue.voiceChannel.id) {
+      void this.stopQueue(queue.guildId, 'voice_channel_changed', queue);
+      return false;
+    }
     if (hasHumanListeners(queue.voiceChannel)) return true;
     void this.stopQueue(queue.guildId, 'no_human_listeners', queue);
     return false;
@@ -1046,6 +1050,8 @@ export class RadioManager {
     }
 
     const hasControlAccess = () =>
+      !queue.stopRequested &&
+      queue.connection.joinConfig.channelId === queue.voiceChannel.id &&
       queue.voiceChannel
         .permissionsFor(interaction.user)
         ?.has([
@@ -1199,7 +1205,7 @@ export class RadioManager {
     if (!queue) return false;
     const channelId = queue.voiceChannel.id;
     if (oldState.channelId !== channelId && newState.channelId !== channelId) return true;
-    return this.ensureHumanListeners(queue);
+    return this.ensurePlaybackChannel(queue);
   }
 
   private async stopQueue(

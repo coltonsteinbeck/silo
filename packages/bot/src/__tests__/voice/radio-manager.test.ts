@@ -92,6 +92,7 @@ function createHarness({
     })
   });
   const connection = Object.assign(new EventEmitter(), {
+    joinConfig: { channelId: 'voice' },
     state: { status: VoiceConnectionStatus.Ready },
     subscribe: mock(() => ({})),
     destroy: mock(function (this: { state: { status: string } }) {
@@ -206,6 +207,27 @@ describe('RadioManager', () => {
       expect.objectContaining({ content: expect.stringContaining('active voice channel') })
     );
     expect(harness.manager.getQueue('guild')?.stopRequested).toBeFalse();
+    await harness.manager.stopAll();
+  });
+
+  test('a move invalidates controls from the original voice channel', async () => {
+    const harness = createHarness();
+    await harness.manager.play(
+      harness.makeInteraction() as never,
+      'first',
+      harness.channel as never
+    );
+    const button = harness.makeButton('radio:pause');
+    button.deferUpdate.mockImplementation(async () => {
+      harness.connection.joinConfig.channelId = 'other-room';
+    });
+
+    await harness.manager.handleButtonInteraction(button as never);
+
+    expect(button.followUp).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining('active voice channel') })
+    );
+    expect(harness.player.pause).not.toHaveBeenCalled();
     await harness.manager.stopAll();
   });
 
@@ -509,6 +531,28 @@ describe('RadioManager', () => {
 
     expect(harness.manager.getQueue('guild')).toBeNull();
     expect(harness.connection.destroy).toHaveBeenCalled();
+  });
+
+  test('stops radio when the bot moves while listeners remain in the original channel', async () => {
+    const harness = createHarness();
+    await harness.manager.play(
+      harness.makeInteraction() as never,
+      'first',
+      harness.channel as never
+    );
+    harness.connection.joinConfig.channelId = 'other-room';
+
+    expect(
+      harness.manager.handleVoiceStateUpdate(
+        { guild: { id: 'guild' }, channelId: 'voice' } as never,
+        { guild: { id: 'guild' }, channelId: 'other-room' } as never
+      )
+    ).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(harness.manager.getQueue('guild')).toBeNull();
+    expect(harness.coordinator.getActiveActivity('guild')).toBeNull();
+    expect(harness.connection.destroy).toHaveBeenCalledTimes(1);
   });
 
   test('stopAll is idempotent and leaves no queue or guild lease', async () => {
