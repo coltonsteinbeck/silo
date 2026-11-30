@@ -19,6 +19,41 @@ export function retryQuotaJournalWrites(deadline: number, attempt: () => boolean
   }
 }
 
+/** Pages shared journals without changing entries reserved for a different guild. */
+export class ScopedQuotaJournalReplay {
+  private readonly cursors = new Map<string, string>();
+
+  constructor(private readonly lookup: (keys: string[]) => Promise<Set<string>>) {}
+
+  async page<T>(
+    source: string,
+    load: (after: string, limit: number) => T[],
+    key: (row: T) => string,
+    limit: number
+  ): Promise<T[]> {
+    const scanLimit = limit * 4;
+    const candidates = load(this.cursors.get(source) ?? '', scanLimit);
+    if (!candidates.length) {
+      this.cursors.delete(source);
+      return [];
+    }
+    const visible = await this.lookup(candidates.map(key));
+    const selected: T[] = [];
+    let index = 0;
+    for (; index < candidates.length; index++) {
+      const row = candidates[index]!;
+      if (visible.has(key(row))) selected.push(row);
+      if (selected.length === limit) break;
+    }
+    if (index + 1 < candidates.length || candidates.length === scanLimit) {
+      this.cursors.set(source, key(candidates[Math.min(index, candidates.length - 1)]!));
+    } else {
+      this.cursors.delete(source);
+    }
+    return selected;
+  }
+}
+
 export function openLocalQuotaJournal(path: string, waitForWriter = true): Database {
   const directory = dirname(path);
   if (!isAbsolute(directory)) throw new Error('Quota journal directory must be absolute');

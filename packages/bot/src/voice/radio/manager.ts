@@ -24,7 +24,11 @@ import {
   type GuildVoiceCoordinator,
   type GuildVoiceLeaseToken
 } from '../guild-voice-coordinator';
-import { isVoiceReadyInChannel, joinSiloVoiceChannel } from '../join-voice-channel';
+import {
+  getConfirmedVoiceChannelId,
+  isVoiceReadyInChannel,
+  joinSiloVoiceChannel
+} from '../join-voice-channel';
 import { withLangfuseSpan } from '../../telemetry/langfuse-client';
 import {
   MAX_RADIO_QUEUE_TRACKS,
@@ -1003,7 +1007,7 @@ export class RadioManager {
   }
 
   private ensurePlaybackChannel(queue: RadioQueue): boolean {
-    if (queue.connection.joinConfig.channelId !== queue.voiceChannel.id) {
+    if (getConfirmedVoiceChannelId(queue.connection) !== queue.voiceChannel.id) {
       void this.stopQueue(queue.guildId, 'voice_channel_changed', queue);
       return false;
     }
@@ -1054,7 +1058,7 @@ export class RadioManager {
 
     const hasControlAccess = () =>
       !queue.stopRequested &&
-      queue.connection.joinConfig.channelId === queue.voiceChannel.id &&
+      getConfirmedVoiceChannelId(queue.connection) === queue.voiceChannel.id &&
       !queue.voiceChannel.guild.members.cache.get(interaction.user.id)?.isCommunicationDisabled() &&
       queue.voiceChannel
         .permissionsFor(interaction.user)

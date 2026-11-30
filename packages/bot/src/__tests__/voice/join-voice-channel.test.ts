@@ -6,7 +6,11 @@ import {
   VoiceConnectionStatus,
   type DiscordGatewayAdapterLibraryMethods
 } from '@discordjs/voice';
-import { isVoiceReadyInChannel, joinSiloVoiceChannel } from '../../voice/join-voice-channel';
+import {
+  getConfirmedVoiceChannelId,
+  isVoiceReadyInChannel,
+  joinSiloVoiceChannel
+} from '../../voice/join-voice-channel';
 
 test.each(['server-first', 'state-first', 'replacement-server-first'])(
   'voice starts the handshake with %s gateway packets',
@@ -221,6 +225,16 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       expect(isVoiceReadyInChannel(connection, '9')).toBe(false);
       connection.state = { ...newTransport, status: VoiceConnectionStatus.Ready };
       expect(isVoiceReadyInChannel(connection, '9')).toBe(true);
+      stateUpdate('unsolicited-move', '9');
+      expect(isVoiceReadyInChannel(connection, '9')).toBe(true);
+      stateUpdate('state-first-refresh', '9');
+      expect(isVoiceReadyInChannel(connection, '9')).toBe(false);
+      serverUpdate('state-first-refresh.example.invalid');
+      const stateFirstRefresh = getVoiceConnection(guildId)?.state;
+      if (stateFirstRefresh?.status !== VoiceConnectionStatus.Connecting)
+        throw new Error('Expected a new same-channel session handshake');
+      connection.state = { ...stateFirstRefresh, status: VoiceConnectionStatus.Ready };
+      expect(isVoiceReadyInChannel(connection, '9')).toBe(true);
 
       serverUpdate('completed-failover.example.invalid');
       const failover = getVoiceConnection(guildId)?.state;
@@ -252,9 +266,13 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
         }
       });
 
-      serverUpdate('server-first-move.example.invalid');
+      serverUpdate('previous-channel-failover.example.invalid');
       stateUpdate('refreshed-session', '10');
+      const handshakeCount = openSocket.mock.calls.length;
       stateUpdate('server-first-move-session', '11');
+      expect(openSocket).toHaveBeenCalledTimes(handshakeCount);
+      expect(isVoiceReadyInChannel(connection, '11')).toBe(false);
+      serverUpdate('server-first-move.example.invalid');
       expect(connection.state).toMatchObject({
         status: VoiceConnectionStatus.Connecting,
         networking: {
@@ -281,6 +299,7 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       });
 
       stateUpdate('unsolicited-move', null);
+      expect(getConfirmedVoiceChannelId(connection)).toBeNull();
       expect(isVoiceReadyInChannel(connection, '12')).toBe(false);
     } finally {
       openSocket.mockRestore();

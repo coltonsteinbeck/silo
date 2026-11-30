@@ -15,6 +15,7 @@ import {
 
 const QUOTA_SKIP_LOCKED = '20261130220500_skip_locked_quota_reservations.sql';
 const QUOTA_GRANTORS = '20261130221000_record_voice_provider_quota_grantors.sql';
+const IMAGE_GRANTORS = '20261130231100_record_image_rejection_grantors.sql';
 const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
   '027_atomic_quota_reservations.sql': [
     '20261129235900_confirm_quota_recovery.sql',
@@ -63,6 +64,10 @@ const QUOTA_ACL_CAPTURES: Readonly<Record<string, { phase: string; script: strin
   '20261130123000_grant_backend_provider_quota_recovery.sql': {
     phase: 'provider',
     script: '20261130160200_record_quota_acl_provenance.sql'
+  },
+  '20261130160000_grant_backend_image_rejection_recovery.sql': {
+    phase: 'image',
+    script: QUOTA_GRANTORS
   },
   '20261130145900_scope_quota_receipt_visibility.sql': {
     phase: 'receipt',
@@ -141,7 +146,7 @@ export function resolvePostgresTransport(
     url.protocol === 'socket:' || (host || environment.PGHOST || '').startsWith('/');
   const urlMode = url.searchParams.getAll('sslmode').at(-1);
   const urlSsl = url.searchParams.getAll('ssl').at(-1);
-  const mode = urlMode || (urlSsl ? undefined : environment.PGSSLMODE);
+  const mode = urlMode || (ssl || urlSsl ? undefined : environment.PGSSLMODE);
   const urlSslDisabled = urlSsl === '0' || urlSsl?.toLowerCase() === 'false';
   const tlsDisabled = mode === 'disable' || urlSslDisabled;
   const hasCertificate = ['sslcert', 'sslkey', 'sslrootcert'].some(name =>
@@ -586,6 +591,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     const captureScripts = capture
       ? [
           capture.script,
+          ...(capture.phase === 'image' ? [IMAGE_GRANTORS] : []),
           ...(capture.phase === 'voice' || capture.phase === 'provider' ? [QUOTA_GRANTORS] : [])
         ]
       : [];

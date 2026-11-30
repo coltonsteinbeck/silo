@@ -50,6 +50,15 @@ export function acceptsScopedGuildEvent(
   return mode === 'legacy' || (Boolean(expectedGuildId) && eventGuildId === expectedGuildId);
 }
 
+export function admitsScopedDiscordIngress(
+  mode: CommandSyncMode,
+  eventGuildId: string | null | undefined,
+  expectedGuildId: string | undefined
+): boolean {
+  // The startup-only mode has neither an ingress worker nor a quota journal.
+  return mode !== 'none' && acceptsScopedGuildEvent(mode, eventGuildId, expectedGuildId);
+}
+
 export async function syncApplicationCommands(options: {
   mode: CommandSyncMode;
   applicationId: string;

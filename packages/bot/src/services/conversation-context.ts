@@ -202,10 +202,12 @@ const CURRENT_DATE_QUESTION =
   /^(?:(?:please\s+)?(?:tell me\s+)?(?:what(?:'s| is)\s+(?:(?:today'?s|the current)\s+date|the\s+date(?:\s+(?:today|right now))?)|what\s+(?:day|date)\s+is\s+it(?:\s+(?:today|now|right now))?|what\s+day\s+of\s+the\s+week\s+is\s+it(?:\s+today)?|tell me\s+today'?s\s+date))\s*[?.!]*$/i;
 const CURRENT_STATUS_CUE =
   /\b(?:today|now|current|currently|latest|recent|yet|already|still|this week|right now|up[- ]to[- ]date)\b/i;
-const HISTORICAL_YEAR = /\b(?:in|during|back in|from|as of)\s+(?:19|20)\d{2}\b/gi;
+const HISTORICAL_YEAR = /\b(?:in|during|back in|from|as of)\s+(?:19|20)\d{2}\b(?!-\d{2}-\d{2}\b)/gi;
 const PAST_TENSE_QUESTION = /^(?:(?:what|which|when)\s+)?(?:was|were|did)\b/i;
 const HISTORICAL_RELATIVE_PERIOD =
   /\b(?:yesterday|last (?:week|month|quarter|year)|(?:\d+|an?) (?:days?|weeks?|months?|quarters?|years?) ago)\b/gi;
+const CALENDAR_DATE =
+  /\b(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}|(?:19|20)\d{2}-\d{2}-\d{2})\b/gi;
 const CURRENT_TIME_CUE = /\b(?:today|now|currently|this week)\b/i;
 const STATUS_PREDICATE_AFTER_DATE =
   /^\s*(?:[,)]\s*)?(?:(?:already|ever|finally|just|officially|still|yet)\s+)*(?:availab(?:le|ility)|support(?:ed|s)?|launch(?:ed|es)?|releas(?:e|ed|es)|ship(?:ped|s)?|arriv(?:e|ed|es)|come out|came out|out|receiv(?:e|ed|es)|get|got|have|had|remain(?:ed|s)?)\b/i;
@@ -302,7 +304,11 @@ export function hasHistoricalStatusReference(text: string): boolean {
   // A date before the requested status can describe its subject. A date can
   // still qualify the requested event when followed by a platform or region.
   const years = [...text.matchAll(HISTORICAL_YEAR)];
-  const dates = [...years, ...text.matchAll(HISTORICAL_RELATIVE_PERIOD)];
+  const dates = [
+    ...years,
+    ...text.matchAll(HISTORICAL_RELATIVE_PERIOD),
+    ...text.matchAll(CALENDAR_DATE)
+  ];
   const afterDate = (date: RegExpMatchArray) => text.slice((date.index ?? 0) + date[0].length);
   const isEventDate = (date: RegExpMatchArray) => {
     const suffix = afterDate(date).replace(/^\s*,\s*if any\s*,/i, '');

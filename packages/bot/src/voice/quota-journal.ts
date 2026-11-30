@@ -11,7 +11,8 @@ import type { AdminAdapter } from '../database/admin-adapter';
 import {
   isRetryableQuotaJournalError,
   openLocalQuotaJournal,
-  retryQuotaJournalWrites
+  retryQuotaJournalWrites,
+  type ScopedQuotaJournalReplay
 } from '../database/local-quota-journal';
 import type { TerminalQuotaOutcome } from '../middleware/provider-quota-journal';
 
@@ -44,7 +45,8 @@ export class VoiceQuotaJournal {
     private readonly applicationId: string,
     private readonly databaseId: string | (() => Promise<string>),
     private readonly directory = process.env.SILO_VOICE_QUOTA_DIRECTORY ??
-      join(homedir(), '.local', 'state', 'silo', 'voice-quota')
+      join(homedir(), '.local', 'state', 'silo', 'voice-quota'),
+    private readonly replayScope?: ScopedQuotaJournalReplay
   ) {
     if (typeof databaseId === 'string') this.path = this.pathFor(databaseId);
   }
@@ -397,14 +399,24 @@ export class VoiceQuotaJournal {
       if (this.closing || !existsSync(path)) return;
       const journal = this.open();
       db = journal;
-      const pending = journal
-        .query<{ reservation_key: string; minutes: number }, [number, number]>(
-          `
-        SELECT reservation_key, minutes FROM pending WHERE retry_at <= ?
-        ORDER BY retry_at, rowid LIMIT ?
+      const pendingRows = journal.query<
+        { reservation_key: string; minutes: number },
+        [number, string | null, number]
+      >(
+        `
+        SELECT reservation_key, minutes FROM pending WHERE retry_at <= ?1
+        ${this.replayScope ? 'AND reservation_key > ?2 ORDER BY reservation_key' : 'ORDER BY retry_at, rowid'}
+        LIMIT ?3
       `
-        )
-        .all(now, REPLAY_BATCH_SIZE);
+      );
+      const pending = this.replayScope
+        ? await this.replayScope.page(
+            'voice-measurements',
+            (cursor, limit) => pendingRows.all(now, cursor, limit),
+            row => row.reservation_key,
+            REPLAY_BATCH_SIZE
+          )
+        : pendingRows.all(now, null, REPLAY_BATCH_SIZE);
       for (const { reservation_key: key, minutes } of pending) {
         if (this.closing) return;
         try {
@@ -449,14 +461,26 @@ export class VoiceQuotaJournal {
           });
         }
       }
-      const abandoned = db
-        .query<{ reservation_key: string; fallback_minutes: number }, [number, string, number]>(
-          `SELECT reservation_key, fallback_minutes FROM voice_starts
-           WHERE recover_at <= ?
-             AND reservation_key NOT IN (SELECT value FROM json_each(?))
-           ORDER BY recover_at, rowid LIMIT ?`
-        )
-        .all(now, JSON.stringify([...this.active, ...this.unjournaled.keys()]), REPLAY_BATCH_SIZE);
+      if (this.closing) return;
+      const protectedKeys = JSON.stringify([...this.active, ...this.unjournaled.keys()]);
+      const abandonedRows = db.query<
+        { reservation_key: string; fallback_minutes: number },
+        [number, string, string | null, number]
+      >(
+        `SELECT reservation_key, fallback_minutes FROM voice_starts
+           WHERE recover_at <= ?1
+             AND reservation_key NOT IN (SELECT value FROM json_each(?2))
+           ${this.replayScope ? 'AND reservation_key > ?3 ORDER BY reservation_key' : 'ORDER BY recover_at, rowid'}
+           LIMIT ?4`
+      );
+      const abandoned = this.replayScope
+        ? await this.replayScope.page(
+            'voice-starts',
+            (cursor, limit) => abandonedRows.all(now, protectedKeys, cursor, limit),
+            row => row.reservation_key,
+            REPLAY_BATCH_SIZE
+          )
+        : abandonedRows.all(now, protectedKeys, null, REPLAY_BATCH_SIZE);
       for (const { reservation_key: key, fallback_minutes: minutes } of abandoned) {
         if (this.closing) return;
         // Claim the same eligible journal row before releasing database quota.
@@ -517,7 +541,8 @@ export function settleVoiceQuotaOnLeaseLoss(
   >,
   measurements: [string, number][],
   providerOutcomes: TerminalQuotaOutcome[] = [],
-  retryPersistence?: (deadlineMs: number) => void
+  retryPersistence?: (deadlineMs: number) => void,
+  guildId?: string
 ): void {
   if (!measurements.length && !providerOutcomes.length) return;
   const deadlineMs = performance.now() + COMMIT_TIMEOUT_MS;
@@ -528,7 +553,7 @@ export function settleVoiceQuotaOnLeaseLoss(
     const driver = createRequire(import.meta.url).resolve('pg');
     const worker = `
     import pg from ${JSON.stringify(driver)};
-    const { config, measurements, providerOutcomes } = await Bun.stdin.json();
+    const { config, measurements, providerOutcomes, guildId } = await Bun.stdin.json();
     const voiceOutcomes = measurements.map(([key, minutes]) => ({
       kind: 'voice', key, actual_amount: minutes
     }));
@@ -563,6 +588,13 @@ export function settleVoiceQuotaOnLeaseLoss(
               if (remaining <= 0) throw new Error('Quota settlement timed out');
               return client.query({ text, values, query_timeout: remaining });
             };
+            if (guildId) {
+              const scope = await query(
+                'SELECT 1 FROM public.quota_usage_reservations WHERE idempotency_key = $1 AND guild_id = $2',
+                [outcome.key, guildId]
+              );
+              if (scope.rowCount !== 1) continue;
+            }
             if (outcome.kind === 'rejected') {
               const result = await query(
                 'SELECT status FROM public.release_rejected_image_quota_usage($1, $2, $3, $4, $5, $6)',
@@ -614,7 +646,7 @@ export function settleVoiceQuotaOnLeaseLoss(
     const remainingMs = Math.floor(deadlineMs - journalWindowMs - performance.now());
     if (remainingMs <= 0) return;
     const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', worker], {
-      stdin: Buffer.from(JSON.stringify({ config, measurements, providerOutcomes })),
+      stdin: Buffer.from(JSON.stringify({ config, measurements, providerOutcomes, guildId })),
       stdout: 'ignore',
       stderr: 'ignore',
       timeout: remainingMs,

@@ -395,32 +395,37 @@ export class HealthServer {
     status: 'healthy' | 'unhealthy' | 'shutdown',
     signal?: AbortSignal
   ): Promise<void> {
-    if (signal?.aborted || !this.client.isReady() || !this.adminDb) return;
+    const adminDb = this.adminDb;
+    if (signal?.aborted || !this.client.isReady() || !adminDb) return;
+    const guilds = [...this.client.guilds.cache].filter(
+      ([guildId]) => !this.alertGuildId || guildId === this.alertGuildId
+    );
+    let next = 0;
+    const notify = async () => {
+      while (!signal?.aborted && next < guilds.length) {
+        const [guildId, guild] = guilds[next++]!;
+        try {
+          const alertChannelId = await adminDb.getAlertsChannel(guildId);
+          if (signal?.aborted) return;
+          if (!alertChannelId) continue;
 
-    const guilds = this.client.guilds.cache;
+          const channel = await guild.channels.fetch(alertChannelId);
+          if (signal?.aborted) return;
+          if (!channel || !(channel instanceof TextChannel)) continue;
 
-    for (const [guildId, guild] of guilds) {
-      if (signal?.aborted) return;
-      if (this.alertGuildId && guildId !== this.alertGuildId) continue;
-      try {
-        const alertChannelId = await this.adminDb.getAlertsChannel(guildId);
-        if (signal?.aborted) return;
-        if (!alertChannelId) continue;
+          const health = await this.getHealthStatus();
+          if (signal?.aborted) return;
+          const embed = this.createHealthEmbed(status, health);
 
-        const channel = await guild.channels.fetch(alertChannelId);
-        if (signal?.aborted) return;
-        if (!channel || !(channel instanceof TextChannel)) continue;
-
-        const health = await this.getHealthStatus();
-        if (signal?.aborted) return;
-        const embed = this.createHealthEmbed(status, health);
-
-        await channel.send({ embeds: [embed] });
-        logger.debug(`Sent health notification to ${guild.name}`);
-      } catch (error) {
-        logger.error(`Failed to send health notification to guild ${guildId}:`, error);
+          await channel.send({ embeds: [embed] });
+          logger.debug(`Sent health notification to ${guild.name}`);
+        } catch (error) {
+          logger.error(`Failed to send health notification to guild ${guildId}:`, error);
+        }
       }
-    }
+    };
+    const workers = Math.min(guilds.length, status === 'shutdown' ? 4 : 1);
+    await Promise.all(Array.from({ length: workers }, notify));
   }
 
   /**

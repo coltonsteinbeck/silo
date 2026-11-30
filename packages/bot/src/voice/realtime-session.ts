@@ -7,7 +7,7 @@ import {
   StreamType,
   EndBehaviorType
 } from '@discordjs/voice';
-import type { VoiceConnection } from '@discordjs/voice';
+import type { AudioResource, VoiceConnection } from '@discordjs/voice';
 import { Readable } from 'stream';
 import { randomUUID } from 'node:crypto';
 import { OpusEncoder } from 'mediaplex';
@@ -63,6 +63,7 @@ export class RealtimeSession {
   private greetingResponseToken: string | null = null;
   private greetingResponseId: string | null = null;
   private greetingInputItemId: string | null = null;
+  private greetingPlayback?: AudioResource;
   private playingGreeting = false;
   private latestInputItemId: string | null = null;
   private lastTranscriptItemId: string | null = null;
@@ -111,6 +112,16 @@ export class RealtimeSession {
    */
   private setupAudioPlayer(): void {
     const advancePlayback = () => {
+      if (this.playingGreeting) {
+        this.completeGreetingPlayback();
+        try {
+          this.discardGreetingInput();
+        } catch (error) {
+          logger.debug('Could not discard an unplayed voice greeting', {
+            errorType: error instanceof Error ? error.name : 'unknown'
+          });
+        }
+      }
       this.isPlaying = false;
       this.playNextInQueue();
       if (!this.isPlaying) this.playingGreeting = false;
@@ -403,8 +414,10 @@ export class RealtimeSession {
       this.greetingResponseId = null;
       this.greetingResponseToken = null;
       if (approved) {
-        this.greetingInputItemId = null;
         this.playingGreeting = this.isPlaying;
+        const state = this.audioPlayer.state;
+        this.greetingPlayback = 'resource' in state ? state.resource : undefined;
+        if (!this.playingGreeting) this.discardGreetingInput();
       } else this.discardGreetingInput();
     }
     this.traceStage('output_checked', { approved });
@@ -643,7 +656,7 @@ export class RealtimeSession {
     this.pendingResponseToken = null;
     this.greetingResponseToken = null;
     this.greetingResponseId = null;
-    this.playingGreeting = false;
+    this.completeGreetingPlayback();
     this.outputGate.cancel();
     if (this.playbackItem && this.isPlaying) {
       this.send({
@@ -675,6 +688,12 @@ export class RealtimeSession {
     const itemId = this.greetingInputItemId;
     this.greetingInputItemId = null;
     if (itemId) this.send({ type: 'conversation.item.delete', item_id: itemId });
+  }
+
+  private completeGreetingPlayback(): void {
+    if (this.greetingPlayback?.playbackDuration) this.greetingInputItemId = null;
+    this.greetingPlayback = undefined;
+    this.playingGreeting = false;
   }
 
   /**

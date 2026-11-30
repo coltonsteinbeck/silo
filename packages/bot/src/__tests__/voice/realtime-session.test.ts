@@ -5,7 +5,7 @@ import * as promptSafety from '../../security/prompt-safety';
 import { PassThrough } from 'node:stream';
 import { EventEmitter, once } from 'node:events';
 import { OpusEncoder } from 'mediaplex';
-import { AudioPlayerStatus } from '@discordjs/voice';
+import { AudioPlayerStatus, createAudioResource, StreamType } from '@discordjs/voice';
 
 function setup(approve = async () => true) {
   const delivered = mock(() => {});
@@ -231,6 +231,46 @@ describe('Realtime GA session', () => {
       session.sendAudio(Buffer.from([1, 0]));
       expect(sent.slice(before).some(message => message.type === 'response.cancel')).toBe(playing);
       await session.disconnect();
+    }
+  );
+
+  test.each([false, true])(
+    'preserves a greeting input only after audio starts (%s)',
+    async played => {
+      const { session, internal, sent, event } = setup();
+      const stream = new PassThrough();
+      const resource = createAudioResource(stream, { inputType: StreamType.Opus });
+      internal.greetingInputItemId = 'greeting-input';
+      internal.requestResponse(true);
+      event({
+        type: 'response.created',
+        response: { id: 'greeting', metadata: { turn_id: internal.pendingResponseToken } }
+      });
+      event({
+        type: 'response.output_audio.delta',
+        response_id: 'greeting',
+        delta: Buffer.alloc(2).toString('base64')
+      });
+      internal.audioPlayer.play(resource);
+      internal.isPlaying = true;
+      try {
+        await internal.finishVoiceResponse({
+          id: 'greeting',
+          status: 'completed',
+          output: [{ type: 'message', id: 'greeting-output', content: [{ transcript: 'Hello' }] }]
+        });
+        if (played) resource.playbackDuration = 20;
+        session.sendAudio(Buffer.from([1, 0]));
+        expect(
+          sent.some(
+            message =>
+              message.type === 'conversation.item.delete' && message.item_id === 'greeting-input'
+          )
+        ).toBe(!played);
+      } finally {
+        stream.destroy();
+        await session.disconnect();
+      }
     }
   );
 

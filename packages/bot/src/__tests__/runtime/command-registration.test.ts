@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { Routes, type REST } from 'discord.js';
 import {
   acceptsScopedGuildEvent,
+  admitsScopedDiscordIngress,
   assertScopedCommandTarget,
   resolveCommandSyncMode,
   syncApplicationCommands,
@@ -146,6 +147,14 @@ describe('development command sync scope', () => {
         rest: undefined
       })
     ).resolves.toBeUndefined();
+  });
+
+  test('startup-only mode rejects ingress even from its configured guild', () => {
+    expect(admitsScopedDiscordIngress('none', guildId, guildId)).toBe(false);
+    expect(admitsScopedDiscordIngress('none', otherGuildId, guildId)).toBe(false);
+    expect(admitsScopedDiscordIngress('guild-only', guildId, guildId)).toBe(true);
+    expect(admitsScopedDiscordIngress('guild-only', otherGuildId, guildId)).toBe(false);
+    expect(admitsScopedDiscordIngress('legacy', otherGuildId, guildId)).toBe(true);
   });
 
   test('a mismatched guild cannot reach the REST transport in either scoped mode', async () => {

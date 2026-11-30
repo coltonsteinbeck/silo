@@ -8,7 +8,8 @@ import type { AdminAdapter } from '../database/admin-adapter';
 import {
   isRetryableQuotaJournalError,
   openLocalQuotaJournal,
-  retryQuotaJournalWrites
+  retryQuotaJournalWrites,
+  type ScopedQuotaJournalReplay
 } from '../database/local-quota-journal';
 import type { ImageModelRejectionEvidence } from '../providers/image-rejection';
 
@@ -62,7 +63,8 @@ export class ProviderQuotaJournal {
     private readonly applicationId: string,
     private readonly databaseId: () => Promise<string>,
     private readonly directory = process.env.SILO_VOICE_QUOTA_DIRECTORY ??
-      join(homedir(), '.local', 'state', 'silo', 'voice-quota')
+      join(homedir(), '.local', 'state', 'silo', 'voice-quota'),
+    private readonly replayScope?: ScopedQuotaJournalReplay
   ) {}
 
   private async resolvePath(): Promise<string> {
@@ -327,9 +329,13 @@ export class ProviderQuotaJournal {
       }
       const db = this.open(path, !closingSignal);
       try {
-        const pending = db
-          .query<TerminalQuotaOutcome, [number, string, number]>(
-            `SELECT 'rejected' AS kind, key, guild, user, status, request_id,
+        const due = closingSignal ? Number.MAX_SAFE_INTEGER : now;
+        const inFlight = JSON.stringify([...this.starting]);
+        const pendingRows = db.query<
+          TerminalQuotaOutcome,
+          [number, string, number, string | null, number]
+        >(
+          `WITH candidates AS (SELECT 'rejected' AS kind, key, guild, user, status, request_id,
                     NULL AS actual_amount, retry_at, rowid AS entry_order
                FROM rejections WHERE retry_at <= ?1
              UNION ALL
@@ -338,14 +344,20 @@ export class ProviderQuotaJournal {
              UNION ALL
              SELECT 'unstarted' AS kind, key, NULL, NULL, NULL, NULL, NULL, retry_at, rowid
                FROM starts WHERE retry_at <= ?1 AND ?3 = 0
-                 AND key NOT IN (SELECT value FROM json_each(?2))
-             ORDER BY retry_at, entry_order, kind LIMIT ${REPLAY_BATCH_SIZE}`
-          )
-          .all(
-            closingSignal ? Number.MAX_SAFE_INTEGER : now,
-            JSON.stringify([...this.starting]),
-            closingSignal ? 1 : 0
-          );
+                 AND key NOT IN (SELECT value FROM json_each(?2)))
+             SELECT * FROM candidates WHERE (?4 IS NULL OR key > ?4)
+             ORDER BY ${this.replayScope ? 'key, kind' : 'retry_at, entry_order, kind'} LIMIT ?5`
+        );
+        const load = (cursor: string | null, limit: number) =>
+          pendingRows.all(due, inFlight, closingSignal ? 1 : 0, cursor, limit);
+        const pending = this.replayScope
+          ? await this.replayScope.page(
+              'provider-outcomes',
+              load,
+              row => row.key,
+              REPLAY_BATCH_SIZE
+            )
+          : load(null, REPLAY_BATCH_SIZE);
         for (const row of pending) {
           if (stopped()) return;
           try {
@@ -404,18 +416,27 @@ export class ProviderQuotaJournal {
     now: number,
     stopped: () => boolean
   ): Promise<void> {
-    const authorized = db
-      .query<{ key: string; authorized_at: number }, [number, number, string]>(
-        `SELECT key, authorized_at FROM authorized_starts
+    const protectedKeys = JSON.stringify([...this.inFlight, ...this.deferred.keys()]);
+    const authorizedRows = db.query<
+      { key: string; authorized_at: number },
+      [number, number, string, string | null, number]
+    >(
+      `SELECT key, authorized_at FROM authorized_starts
         WHERE authorized_at <= ?1 AND retry_at <= ?2
           AND key NOT IN (SELECT value FROM json_each(?3))
-        ORDER BY retry_at, authorized_at LIMIT ${REPLAY_BATCH_SIZE}`
-      )
-      .all(
-        now - AUTHORIZED_GRACE_MS,
-        now,
-        JSON.stringify([...this.inFlight, ...this.deferred.keys()])
-      );
+          AND (?4 IS NULL OR key > ?4)
+        ORDER BY ${this.replayScope ? 'key' : 'retry_at, authorized_at'} LIMIT ?5`
+    );
+    const load = (cursor: string | null, limit: number) =>
+      authorizedRows.all(now - AUTHORIZED_GRACE_MS, now, protectedKeys, cursor, limit);
+    const authorized = this.replayScope
+      ? await this.replayScope.page(
+          'provider-authorizations',
+          load,
+          row => row.key,
+          REPLAY_BATCH_SIZE
+        )
+      : load(null, REPLAY_BATCH_SIZE);
     for (const { key, authorized_at } of authorized) {
       if (stopped()) return;
       if (!db.query('SELECT 1 FROM authorized_starts WHERE key = ?').get(key)) continue;
@@ -437,10 +458,17 @@ export class ProviderQuotaJournal {
       } catch {
         logger.warn('Authorized provider quota remains queued for settlement');
       }
-      db.run('UPDATE authorized_starts SET retry_at = ? WHERE key = ?', [
-        now + REPLAY_INTERVAL_MS,
-        key
-      ]);
+      if (stopped()) return;
+      try {
+        db.run('UPDATE authorized_starts SET retry_at = ? WHERE key = ?', [
+          now + REPLAY_INTERVAL_MS,
+          key
+        ]);
+      } catch (error) {
+        logger.warn('Authorized quota retry time could not be updated', {
+          errorType: error instanceof Error ? error.name : 'unknown'
+        });
+      }
     }
   }
 

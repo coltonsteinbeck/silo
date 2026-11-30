@@ -5,7 +5,10 @@ import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import { logger } from '@silo/core';
 import { VoiceQuotaJournal } from '../../voice/quota-journal';
-import { openLocalQuotaJournal } from '../../database/local-quota-journal';
+import {
+  openLocalQuotaJournal,
+  ScopedQuotaJournalReplay
+} from '../../database/local-quota-journal';
 
 let directory: string;
 const database = 'silo-fixture-database';
@@ -695,6 +698,38 @@ test('a failed identity read blocks voice until a later refresh succeeds', async
   await expect(journal.assertReady()).rejects.toThrow('connection refused');
   await expect(journal.assertReady()).resolves.toBeUndefined();
   expect(resolveDatabaseId).toHaveBeenCalledTimes(2);
+});
+
+test('scoped voice replay leaves other guild measurements and starts for the shared worker', async () => {
+  const commitQuotaUsage = mock(async (key: string, minutes: number) => ({
+    idempotencyKey: key,
+    status: 'committed' as const,
+    reservedAmount: 3,
+    actualAmount: minutes,
+    usageDate: '2026-01-01',
+    idempotent: false
+  }));
+  const recover = mock(async (_key: string, _fallback: number) => true);
+  const store = { commitQuotaUsage, recoverVoiceQuotaStart: recover, getVoiceQuotaReservation };
+  const shared = new VoiceQuotaJournal(store, 'app', database, directory);
+  const scope = new ScopedQuotaJournalReplay(
+    async keys => new Set(keys.filter(key => key.startsWith('local-')))
+  );
+  for (const guild of ['local', 'foreign']) {
+    shared.record(guild + '-measured', 2);
+    shared.begin(guild + '-start');
+    shared.cancel(guild + '-start');
+  }
+  await new VoiceQuotaJournal(store, 'app', database, directory, scope).flush();
+  expect(commitQuotaUsage).toHaveBeenCalledTimes(1);
+  expect(commitQuotaUsage).toHaveBeenCalledWith('local-measured', 2, 5_000);
+  expect(recover.mock.calls).toEqual([['local-start', 0]]);
+  await shared.flush();
+  expect(commitQuotaUsage).toHaveBeenCalledWith('foreign-measured', 2, 5_000);
+  expect(recover.mock.calls).toEqual([
+    ['local-start', 0],
+    ['foreign-start', 0]
+  ]);
 });
 
 test('startup replay and admission wait for the same database identity lookup', async () => {

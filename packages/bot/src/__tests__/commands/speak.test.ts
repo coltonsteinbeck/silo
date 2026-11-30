@@ -169,7 +169,10 @@ describe('SpeakCommand', () => {
     ])('/speak rechecks access after quota admission: %s', async access => {
       const interaction = createVoiceInteraction();
       const activity: string[] = [];
-      const releaseUnattemptedQuota = mock(async () => {});
+      const releaseUnattemptedQuota = mock(async () => {
+        if (access === 'other request joined during reservation')
+          throw new Error('temporary release failure');
+      });
       const quota = {
         reserveQuota: async () => {
           activity.push('reserve');
@@ -202,6 +205,7 @@ describe('SpeakCommand', () => {
       } as unknown as QuotaMiddleware;
       const record = mock((_key: string, _minutes: number, _waitForWriter: boolean) => {});
       const cancel = mock();
+      const flush = mock(async () => {});
       const attachConnection = mock();
       const sendGreeting = mock();
       const journal = {
@@ -212,7 +216,7 @@ describe('SpeakCommand', () => {
         authorize: () => activity.push('authorize'),
         cancel,
         record,
-        flush: async () => {}
+        flush
       } as unknown as VoiceQuotaJournal;
       const manager = new VoiceSessionManager({
         joinVoice: (({ channelId }: { channelId: string }) => {
@@ -337,11 +341,13 @@ describe('SpeakCommand', () => {
         ) {
           expect(activity).toEqual(
             access === 'speech in another channel'
-              ? ['journal', 'reserve']
-              : ['journal', 'reserve', 'join']
+              ? ['journal', 'reserve', 'begin']
+              : ['journal', 'reserve', 'join', 'begin']
           );
           expect(manager.hasSession(interaction.guildId)).toBe(true);
           expect(releaseUnattemptedQuota).toHaveBeenCalledTimes(1);
+          expect(cancel).toHaveBeenCalledWith('voice-key');
+          expect(flush).toHaveBeenCalledTimes(1);
           expect(record).not.toHaveBeenCalled();
           expect(interaction._getReplies()).toContainEqual({
             content:
@@ -350,7 +356,7 @@ describe('SpeakCommand', () => {
           return;
         }
         if (access === 'left during reservation' || access === 'self-muted during reservation') {
-          expect(activity).toEqual(['journal', 'reserve']);
+          expect(activity).toEqual(['journal', 'reserve', 'begin']);
           expect(voiceSessionManager.startSpeaking).not.toHaveBeenCalled();
           expect(manager.hasSession(interaction.guildId)).toBe(false);
           expect(releaseUnattemptedQuota).toHaveBeenCalledTimes(1);
@@ -364,7 +370,7 @@ describe('SpeakCommand', () => {
           return;
         }
         if (access === 'left during join') {
-          expect(activity).toEqual(['journal', 'reserve', 'join']);
+          expect(activity).toEqual(['journal', 'reserve', 'begin', 'join']);
           expect(voiceSessionManager.startSpeaking).not.toHaveBeenCalled();
           expect(releaseUnattemptedQuota).toHaveBeenCalledTimes(1);
           expect(record).not.toHaveBeenCalled();
@@ -375,8 +381,8 @@ describe('SpeakCommand', () => {
           expect(activity).toEqual([
             'journal',
             'reserve',
-            'join',
             'begin',
+            'join',
             'attempt',
             'authorize',
             'connect'
@@ -389,7 +395,7 @@ describe('SpeakCommand', () => {
           return;
         }
         if (access !== 'allowed') {
-          expect(activity).toEqual(['journal', 'reserve', 'join', 'begin', 'attempt']);
+          expect(activity).toEqual(['journal', 'reserve', 'begin', 'join', 'attempt']);
           expect(cancel).toHaveBeenCalledWith('voice-key');
           expect(record).not.toHaveBeenCalled();
           if (access === 'bot muted before authorization') {
@@ -402,8 +408,8 @@ describe('SpeakCommand', () => {
         expect(activity).toEqual([
           'journal',
           'reserve',
-          'join',
           'begin',
+          'join',
           'attempt',
           'authorize',
           'connect'

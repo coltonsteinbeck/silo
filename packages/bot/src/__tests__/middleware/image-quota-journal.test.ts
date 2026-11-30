@@ -5,7 +5,10 @@ import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdminAdapter } from '../../database/admin-adapter';
-import { openLocalQuotaJournal } from '../../database/local-quota-journal';
+import {
+  openLocalQuotaJournal,
+  ScopedQuotaJournalReplay
+} from '../../database/local-quota-journal';
 import { ProviderQuotaJournal } from '../../middleware/provider-quota-journal';
 
 test('replays measured and rejected outcomes after both stores recover', async () => {
@@ -349,6 +352,85 @@ test('shutdown retries confirmed provider outcomes without waiting for their ret
     await journal.drainOnShutdown(new AbortController().signal);
     expect(release).toHaveBeenCalledTimes(2);
     expect(store.settleAuthorizedProviderQuota).not.toHaveBeenCalled();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('scoped provider replay progresses past foreign entries without consuming them', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-provider-scoped-'));
+  const commit = mock<AdminAdapter['commitQuotaUsage']>(async (key, amount) => ({
+    idempotencyKey: key,
+    status: 'committed',
+    reservedAmount: 1,
+    actualAmount: amount,
+    usageDate: '2026-01-01',
+    idempotent: false
+  }));
+  const store = {
+    recoverUnstartedProviderQuota: mock<AdminAdapter['recoverUnstartedProviderQuota']>(),
+    settleAuthorizedProviderQuota: mock<AdminAdapter['settleAuthorizedProviderQuota']>(),
+    releaseRejectedImageQuotaUsage: mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(),
+    recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(async () => {}),
+    commitQuotaUsage: commit
+  };
+  const identity = async () => 'database';
+  const shared = new ProviderQuotaJournal(store, 'app', identity, directory);
+  const scope = new ScopedQuotaJournalReplay(
+    async keys => new Set(keys.filter(key => key === 'z-local'))
+  );
+  const scoped = new ProviderQuotaJournal(store, 'app', identity, directory, scope);
+  try {
+    await shared.prepare();
+    for (let index = 0; index < 101; index++) shared.recordActual('foreign-' + index, 1);
+    shared.recordActual('z-local', 1);
+    await scoped.flush();
+    expect(commit).not.toHaveBeenCalled();
+    await scoped.flush();
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(commit).toHaveBeenCalledWith('z-local', 1);
+    await shared.flush();
+    expect(commit).toHaveBeenCalledWith('foreign-0', 1);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('an authorized replay continues after a retry deadline write hits a writer lock', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-provider-authorized-lock-'));
+  const store = {
+    recoverUnstartedProviderQuota: mock<AdminAdapter['recoverUnstartedProviderQuota']>(),
+    settleAuthorizedProviderQuota: mock<AdminAdapter['settleAuthorizedProviderQuota']>(),
+    releaseRejectedImageQuotaUsage: mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(),
+    recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
+    commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
+  };
+  const journal = new ProviderQuotaJournal(store, 'app', async () => 'database', directory);
+  try {
+    await journal.prepare();
+    for (const key of ['locked', 'independent']) {
+      journal.beginStart(key);
+      journal.authorizeStart(key);
+      journal.finish(key);
+    }
+    const path = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+    const blocker = openLocalQuotaJournal(join(directory, path));
+    try {
+      blocker.run("UPDATE authorized_starts SET authorized_at = 1 WHERE key = 'locked'");
+      store.settleAuthorizedProviderQuota.mockImplementation(async key => {
+        if (key === 'locked') {
+          blocker.exec('BEGIN IMMEDIATE');
+          return 'pending';
+        }
+        blocker.exec('ROLLBACK');
+        return 'settled';
+      });
+      await journal.flush(Date.now() + 3 * 60 * 60_000);
+      expect(store.settleAuthorizedProviderQuota.mock.calls).toEqual([['locked'], ['independent']]);
+      expect(blocker.query('SELECT key FROM authorized_starts').all()).toEqual([{ key: 'locked' }]);
+    } finally {
+      blocker.close();
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

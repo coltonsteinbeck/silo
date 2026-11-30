@@ -1600,6 +1600,17 @@ export class AdminAdapter {
     return id;
   }
 
+  async getQuotaKeysForGuild(guildId: string, keys: string[]): Promise<Set<string>> {
+    const query = {
+      text: `SELECT idempotency_key FROM public.quota_usage_reservations
+             WHERE guild_id = $1 AND idempotency_key = ANY($2::text[])`,
+      values: [guildId, keys],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query<{ idempotency_key: string }>(query);
+    return new Set(result.rows.map(row => row.idempotency_key));
+  }
+
   async recoverVoiceQuotaStart(key: string, fallback: number): Promise<boolean> {
     const query = {
       text: 'SELECT public.recover_voice_quota_start($1, $2) AS settled',

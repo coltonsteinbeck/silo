@@ -17,6 +17,7 @@ import { randomUUID } from 'node:crypto';
 import { ConfigLoader, logger, RateLimiter } from '@silo/core';
 import {
   acceptsScopedGuildEvent,
+  admitsScopedDiscordIngress,
   assertScopedCommandTarget,
   resolveCommandSyncMode,
   syncApplicationCommands
@@ -77,6 +78,7 @@ import { sanitizeAssistantOutput, sanitizeDiscordMassMentions } from './security
 import { IMAGE_QUOTA_SETTLEMENT_PENDING, QuotaMiddleware } from './middleware/quota';
 import { QuotaReservationReconciler } from './middleware/quota-reconciler';
 import { settleVoiceQuotaOnLeaseLoss, VoiceQuotaJournal } from './voice/quota-journal';
+import { ScopedQuotaJournalReplay } from './database/local-quota-journal';
 import { voiceSessionManager } from './voice';
 import { CostAggregator } from './services/cost-aggregator';
 import { selectMemoryContext } from './services/memory-selector';
@@ -582,6 +584,7 @@ export async function startBot(): Promise<void> {
     config.discord.guildId,
     detectEnvironment()
   );
+  const reconcileGuildId = commandSyncMode === 'guild-only' ? config.discord.guildId : undefined;
   configureLangfuseMetadataDefaults({
     appName: config.app.name,
     appEnv: config.app.environment,
@@ -636,7 +639,8 @@ export async function startBot(): Promise<void> {
             if (providerOutcomes.length > 0) {
               providerQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(deadline);
             }
-          }
+          },
+          reconcileGuildId
         );
       } finally {
         process.exit(1);
@@ -666,12 +670,20 @@ export async function startBot(): Promise<void> {
       databaseIdentity = undefined;
       throw error;
     }));
+  const journalScope = reconcileGuildId
+    ? new ScopedQuotaJournalReplay(keys => adminDb.getQuotaKeysForGuild(reconcileGuildId, keys))
+    : undefined;
   providerQuotaJournal =
     commandSyncMode === 'none'
       ? undefined
-      : new ProviderQuotaJournal(adminDb, config.discord.clientId, getDatabaseIdentity);
+      : new ProviderQuotaJournal(
+          adminDb,
+          config.discord.clientId,
+          getDatabaseIdentity,
+          undefined,
+          journalScope
+        );
   const quotaMiddleware = new QuotaMiddleware(adminDb, permissions, providerQuotaJournal);
-  const reconcileGuildId = commandSyncMode === 'guild-only' ? config.discord.guildId : undefined;
   const quotaReconciler =
     commandSyncMode === 'legacy' || reconcileGuildId
       ? new QuotaReservationReconciler(adminDb, reconcileGuildId)
@@ -679,7 +691,13 @@ export async function startBot(): Promise<void> {
   voiceQuotaJournal =
     commandSyncMode === 'none'
       ? undefined
-      : new VoiceQuotaJournal(adminDb, config.discord.clientId, getDatabaseIdentity);
+      : new VoiceQuotaJournal(
+          adminDb,
+          config.discord.clientId,
+          getDatabaseIdentity,
+          undefined,
+          journalScope
+        );
   const costAggregator = new CostAggregator(adminDb);
 
   const providers = new ProviderRegistry(config);
@@ -797,9 +815,8 @@ export async function startBot(): Promise<void> {
 
   const admitsEvent = (guildId: string | null | undefined): boolean =>
     !commandShutdown.signal.aborted &&
-    commandSyncMode !== 'none' &&
     scopedReady &&
-    acceptsScopedGuildEvent(commandSyncMode, guildId, config.discord.guildId);
+    admitsScopedDiscordIngress(commandSyncMode, guildId, config.discord.guildId);
 
   client.once(Events.ClientReady, async readyClient => {
     if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;

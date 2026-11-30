@@ -191,6 +191,7 @@ export class SpeakCommand implements Command {
     let rollbackUnusedConnection: (() => Promise<void>) | undefined;
     let reservation: QuotaReservationRow | undefined;
     let journaledStart = false;
+    let attemptTransitionStarted = false;
     let providerStarted = false;
     let session: RealtimeSession;
 
@@ -248,6 +249,8 @@ export class SpeakCommand implements Command {
       }
       reservation = admission.reservation;
       const reserved = reservation;
+      journal.begin(reserved.idempotencyKey);
+      journaledStart = true;
       requireParticipation();
 
       // Join the voice channel if not already connected
@@ -265,8 +268,7 @@ export class SpeakCommand implements Command {
         maxDurationMs: reserved.reservedAmount * 60_000,
         beforeConnect: async () => {
           requireParticipation();
-          journal.begin(reserved.idempotencyKey);
-          journaledStart = true;
+          attemptTransitionStarted = true;
           await quota.markQuotaAttempted(reserved);
         },
         authorizeConnection: () => {
@@ -291,14 +293,13 @@ export class SpeakCommand implements Command {
       if (!expectedError) logger.error('[SpeakCommand] Error:', error);
 
       if (reservation && !providerStarted) {
-        if (journaledStart) {
-          journal.cancel(reservation.idempotencyKey);
-          void journal.flush();
-        } else {
+        if (journaledStart) journal.cancel(reservation.idempotencyKey);
+        if (!attemptTransitionStarted) {
           await quota.releaseUnattemptedQuota(reservation, 'voice_start_cancelled').catch(() => {
             logger.warn('Unattempted voice reservation release is pending');
           });
         }
+        if (journaledStart) void journal.flush();
       }
 
       if (rollbackUnusedConnection) {

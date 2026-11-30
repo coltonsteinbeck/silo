@@ -241,4 +241,41 @@ describe('HealthServer Discord health notifications', () => {
     if (enabled) expect(notifyDiscordChannels).toHaveBeenCalledWith('shutdown', signal);
     else expect(notifyDiscordChannels).not.toHaveBeenCalled();
   });
+
+  test('starts a second guild notification while the first lookup is slow', async () => {
+    const shutdown = new AbortController();
+    const first = Promise.withResolvers<string>();
+    const second = Promise.withResolvers<void>();
+    const client = {
+      isReady: () => true,
+      guilds: {
+        cache: new Map([
+          ['slow', {}],
+          ['fast', {}]
+        ])
+      }
+    };
+    const server = new HealthServer(client as never, { pool: {} } as never);
+    const state = server as unknown as {
+      adminDb: { getAlertsChannel: (guild: string) => Promise<string | null> };
+    };
+    state.adminDb.getAlertsChannel = guild => {
+      if (guild === 'slow') return first.promise;
+      second.resolve();
+      return Promise.resolve(null);
+    };
+    const notifying = server.notifyShutdown(shutdown.signal);
+    try {
+      await Promise.race([
+        second.promise,
+        Bun.sleep(200).then(() => {
+          throw new Error('Second guild was not attempted');
+        })
+      ]);
+    } finally {
+      shutdown.abort();
+      first.resolve('alerts');
+      await notifying;
+    }
+  });
 });

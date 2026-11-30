@@ -143,6 +143,17 @@ test('requires verified TLS for hosted Supabase and permits plain local developm
   expect(resolvePostgresTransport('postgresql://127.0.0.1/silo').ssl).toBe(false);
 });
 
+test('explicit database TLS overrides PGSSLMODE without relaxing URL conflicts', () => {
+  const environment = { PGSSLMODE: 'disable' };
+  const url = 'postgresql://db.example.test/silo';
+  expect(resolvePostgresTransport(url, true, environment).ssl).toEqual({
+    rejectUnauthorized: true
+  });
+  expect(() => resolvePostgresTransport(url + '?sslmode=disable', true, environment)).toThrow(
+    'server certificate verification'
+  );
+});
+
 test.each(['false', '0'])('normalizes ssl=%s to disabled for local PostgreSQL', value => {
   const url = `postgresql://db.example.test/silo?ssl=${value}&sslmode=disable`;
   expect(new Client(resolvePostgresTransport(url)).ssl).toBe(false);

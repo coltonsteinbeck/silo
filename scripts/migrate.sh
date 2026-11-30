@@ -260,6 +260,7 @@ apply_migration_with_tracking() {
     local filename
     local acl_phase
     local acl_capture
+    local acl_provenance
     local migration_sql
     local -a sources=() filenames=()
     local grantors_capture="$SCRIPT_DIR/../supabase/migrations/20261130221000_record_voice_provider_quota_grantors.sql"
@@ -268,24 +269,32 @@ apply_migration_with_tracking() {
         filename=$(basename "$migration_file")
         filenames+=("$filename")
         acl_phase=''
+        acl_provenance=''
         acl_capture="$SCRIPT_DIR/../supabase/migrations/20261130190000_record_quota_acl_grantors.sql"
         case "$filename" in
             20261129192000_allow_backend_quota_identity_read.sql)
                 acl_phase='voice'
                 acl_capture="$SCRIPT_DIR/../supabase/migrations/20261130170600_record_voice_quota_acl_roles.sql"
+                acl_provenance="$grantors_capture"
                 ;;
             20261129235900_confirm_quota_recovery.sql) acl_phase='schema' ;;
             20261130123000_grant_backend_provider_quota_recovery.sql)
                 acl_phase='provider'
                 acl_capture="$SCRIPT_DIR/../supabase/migrations/20261130160200_record_quota_acl_provenance.sql"
+                acl_provenance="$grantors_capture"
+                ;;
+            20261130160000_grant_backend_image_rejection_recovery.sql)
+                acl_phase='image'
+                acl_capture="$grantors_capture"
+                acl_provenance="$SCRIPT_DIR/../supabase/migrations/20261130231100_record_image_rejection_grantors.sql"
                 ;;
             20261130145900_scope_quota_receipt_visibility.sql) acl_phase='receipt' ;;
         esac
         if [ -n "$acl_phase" ]; then
             sources+=(-c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-before'" -f "$acl_capture")
         fi
-        if [ "$acl_phase" = 'voice' ] || [ "$acl_phase" = 'provider' ]; then
-            sources+=(-f "$grantors_capture")
+        if [ -n "$acl_provenance" ]; then
+            sources+=(-f "$acl_provenance")
         fi
         if [ "$filename" = '20261129180106_validate_image_rejection_evidence.sql' ]; then
             # Preserve the applied file while allowing a receipt table restored in a different column order.
@@ -301,8 +310,8 @@ apply_migration_with_tracking() {
         if [ -n "$acl_phase" ]; then
             sources+=(-c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-after'" -f "$acl_capture")
         fi
-        if [ "$acl_phase" = 'voice' ] || [ "$acl_phase" = 'provider' ]; then
-            sources+=(-f "$grantors_capture")
+        if [ -n "$acl_provenance" ]; then
+            sources+=(-f "$acl_provenance")
         fi
     done
 
