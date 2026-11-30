@@ -18,6 +18,8 @@ test('only rejects stored text that contains a turn-local label', () => {
   expect(containsTurnLocalUserLabel('Jordan said to run issue #100.', labels)).toBe(false);
   expect(containsTurnLocalUserLabel('Ask ALEX #1 for details.', labels)).toBe(true);
   expect(containsTurnLocalUserLabel('Ask user “Morgan #3”.', labels)).toBe(true);
+  expect(containsTurnLocalUserLabel('Ask user “Jordan”.', labels)).toBe(true);
+  expect(containsTurnLocalUserLabel('Ask user “Jordan #0123456789abcdef”.', labels)).toBe(false);
   expect(containsTurnLocalUserLabel('[Reply level 1 | user Morgan #3]', labels)).toBe(true);
 });
 

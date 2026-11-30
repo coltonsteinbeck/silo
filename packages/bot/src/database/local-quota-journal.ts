@@ -5,7 +5,10 @@ import { performance } from 'node:perf_hooks';
 
 export function isRetryableQuotaJournalError(error: unknown): boolean {
   const code = typeof error === 'object' && error && 'code' in error ? error.code : undefined;
-  return typeof code === 'string' && /^SQLITE_(?:BUSY|LOCKED|FULL|IOERR)(?:_|$)/.test(code);
+  return (
+    code === 'EIO' ||
+    (typeof code === 'string' && /^SQLITE_(?:BUSY|LOCKED|FULL|IOERR)(?:_|$)/.test(code))
+  );
 }
 
 export function retryQuotaJournalWrites(deadline: number, attempt: () => boolean): void {

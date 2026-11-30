@@ -84,7 +84,10 @@ export function renderHistoricalUserMentions(
 }
 
 export function containsTurnLocalUserLabel(content: string, labels: Iterable<string>): boolean {
-  if (/\buser “[^”\r\n]+ #\d+”|\| user [^\]\r\n]+ #\d+\]/i.test(content)) return true;
+  for (const [, label] of content.matchAll(/\buser “([^”\r\n]+)”/gi)) {
+    if (!/ #[0-9a-f]{16}$/i.test(label!)) return true;
+  }
+  if (/\| user [^\]\r\n]+ #\d+\]/i.test(content)) return true;
   const normalized = content.toLowerCase();
   for (const label of labels) {
     if (/ #\d+$/.test(label) && normalized.includes(label.toLowerCase())) return true;

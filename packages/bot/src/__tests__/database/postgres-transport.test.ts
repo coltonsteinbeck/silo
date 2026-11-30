@@ -157,6 +157,14 @@ test('prefers plaintext for a socket without an explicit TLS requirement', () =>
   expect(resolvePostgresTransport(socket, true).ssl).toEqual({ rejectUnauthorized: true });
 });
 
+test('requires effective verified TLS when a socket URL contains an empty ssl parameter', () => {
+  const socket = 'socket:///var/run/postgresql?db=silo&ssl=';
+  expect(new Client(resolvePostgresTransport(socket)).ssl).toBe(false);
+  expect(new Client(resolvePostgresTransport(socket, true)).ssl as unknown).toEqual({
+    rejectUnauthorized: true
+  });
+});
+
 test('keeps Unix socket paths out of hosted TCP policy', () => {
   const client = new Client(
     resolvePostgresTransport('postgresql:///silo?host=%2Ftmp%2Ffixture.supabase.co&port=6543')

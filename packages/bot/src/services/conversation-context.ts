@@ -203,6 +203,9 @@ const CURRENT_DATE_QUESTION =
 const CURRENT_STATUS_CUE =
   /\b(?:today|now|current|currently|latest|recent|yet|already|still|this week|right now|up[- ]to[- ]date)\b/i;
 const HISTORICAL_YEAR = /\b(?:in|during|back in|from)\s+(?:19|20)\d{2}\b/gi;
+const PAST_TENSE_QUESTION = /^(?:(?:what|which|when)\s+)?(?:was|were|did)\b/i;
+const HISTORICAL_RELATIVE_PERIOD =
+  /\b(?:yesterday|last (?:week|month|quarter|year)|(?:\d+|an?) (?:days?|weeks?|months?|quarters?|years?) ago)\b/i;
 const CURRENT_TIME_CUE = /\b(?:today|now|currently|this week)\b/i;
 const STATUS_PREDICATE_AFTER_YEAR =
   /^\s*(?:[,)]\s*)?(?:(?:already|ever|finally|just|officially|still|yet)\s+)*(?:availab(?:le|ility)|support(?:ed|s)?|launch(?:ed|es)?|releas(?:e|ed|es)|ship(?:ped|s)?|arriv(?:e|ed|es)|come out|came out|out|receiv(?:e|ed|es)|get|got|have|had|remain(?:ed|s)?)\b/i;
@@ -300,13 +303,16 @@ export function hasHistoricalStatusReference(text: string): boolean {
   // A date before the requested status can describe its subject. A date can
   // still qualify the requested event when followed by a platform or region.
   const asksAboutDatedEvent =
-    /^(?:(?:what|which|when)\s+)?(?:was|were|did)\b/i.test(text) &&
+    PAST_TENSE_QUESTION.test(text) &&
     years.some(year => {
       const afterYear = text.slice(year.index + year[0].length);
       return !STATUS_PREDICATE_AFTER_YEAR.test(afterYear) && !CURRENT_TIME_CUE.test(afterYear);
     });
   return (
     (years.length > 0 && (asksAboutDatedEvent || !CURRENT_STATUS_CUE.test(text))) ||
+    (PAST_TENSE_QUESTION.test(text) &&
+      HISTORICAL_RELATIVE_PERIOD.test(text) &&
+      !CURRENT_TIME_CUE.test(text)) ||
     (/\b(?:before|after|prior to|earlier than|later than)\b/i.test(comparisonText) &&
       !CURRENT_STATUS_CUE.test(text))
   );

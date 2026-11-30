@@ -358,3 +358,45 @@ test('discards an ambiguous admission connection before releasing its new reserv
   ).rejects.toBe(lostReply);
   expect(actions).toEqual(['discard:true', 'reservation']);
 });
+
+test('shutdown during a voice reservation rolls back before commit', async () => {
+  const shutdown = new AbortController();
+  const statements: string[] = [];
+  const adapter = new AdminAdapter({
+    connect: async () => ({
+      release: () => {},
+      query: async ({ text }: { text: string }) => {
+        statements.push(text);
+        if (text.includes('reserve_quota_usage')) shutdown.abort();
+        return { rows: [] };
+      }
+    })
+  } as never);
+  const request = adapter.reserveQuotaUsage({
+    idempotencyKey: 'voice-reservation',
+    guildId: 'guild',
+    userId: 'user',
+    roleTier: 'member',
+    resource: 'voice_minutes',
+    requestedAmount: 10,
+    minimumAmount: 1,
+    signal: shutdown.signal
+  });
+  await expect(request).rejects.toThrow('aborted');
+  expect(statements).toContain('ROLLBACK');
+  expect(statements).not.toContain('COMMIT');
+});
+
+test('shutdown during the previous prompt read skips the save and audit write', async () => {
+  const shutdown = new AbortController();
+  const pool = createMockPool();
+  pool.query.mockImplementationOnce(async () => {
+    shutdown.abort();
+    return { rows: [] } as never;
+  });
+  const adapter = new AdminAdapter(pool as never);
+  await expect(
+    adapter.setSystemPrompt('guild', 'synthetic prompt', { signal: shutdown.signal })
+  ).rejects.toThrow('aborted');
+  expect(pool.query).toHaveBeenCalledTimes(1);
+});

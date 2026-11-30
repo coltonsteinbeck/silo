@@ -20,6 +20,8 @@ const EMBEDDED_CLAUSE =
 const TOPIC_PRONOUN = /^(it|they|that|this|those|these)\b\s*/i;
 const STATUS_PREDICATE =
   /^(?:(?:is|are|was|were|has|have|will|can|be|been|being|not|no longer|still|already|currently|right now|now|apparently|actually|definitely|really|ever)\s+)*(?:available|releas(?:e|ed)|out|come out|live|launch(?:ed)?|delayed|coming|supported|(?:the\s+)?(?:latest|current)\s+version(?!\s+(?:of|for)\b))\b/i;
+const OUTAGE_PREDICATE =
+  /^(?:(?:still|currently|actually|really)\s+)*(?:down|offline|operational|having an outage)\s*(?:right now|now|today|currently)?\s*[?.!]*$/i;
 const UNVERIFIED = 'I can’t verify that current status from fresh sources right now.';
 const RESPONSE_INTRO = 'Here is what the cited sources report; check their publication dates:\n\n';
 
@@ -53,9 +55,11 @@ export function isCurrentStatusFollowup(text: string): boolean {
   const clause = normalized.slice(prefix[0].length);
   const subject = TOPIC_PRONOUN.exec(clause);
   if (!subject) return false;
+  const predicate = clause.slice(subject[0].length);
   // A demonstrative can modify a named subject. Require a status predicate after it.
   return (
-    STATUS_PREDICATE.test(clause.slice(subject[0].length)) ||
+    STATUS_PREDICATE.test(predicate) ||
+    OUTAGE_PREDICATE.test(predicate) ||
     (/^(?:it|they)$/i.test(subject[1] ?? '') && isCurrentStatusQuestion(normalized))
   );
 }

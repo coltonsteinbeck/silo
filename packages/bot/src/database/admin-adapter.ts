@@ -383,7 +383,12 @@ export class AdminAdapter {
   async setSystemPrompt(
     guildId: string,
     prompt: string | null,
-    options: { forVoice?: boolean; enabled?: boolean; actorUserId?: string } = {}
+    options: {
+      forVoice?: boolean;
+      enabled?: boolean;
+      actorUserId?: string;
+      signal?: AbortSignal;
+    } = {}
   ): Promise<void> {
     if (isManagedGuildCustomPromptDisabled(guildId))
       throw new Error('This guild uses a managed prompt policy');
@@ -432,6 +437,7 @@ export class AdminAdapter {
       params = [guildId, prompt];
     }
 
+    options.signal?.throwIfAborted();
     await this.pool.query(query, params);
 
     // Log the change
@@ -1412,7 +1418,9 @@ export class AdminAdapter {
     resource: QuotaUsageResource;
     requestedAmount: number;
     minimumAmount: number;
+    signal?: AbortSignal;
   }): Promise<QuotaReservationRow> {
+    params.signal?.throwIfAborted();
     const client = await this.pool.connect();
     const controlTimeout = { query_timeout: QUOTA_QUERY_TIMEOUT_MS };
     let transactionStarted = false;
@@ -1420,6 +1428,7 @@ export class AdminAdapter {
     let committing: QuotaReservationRow | undefined;
     let released = false;
     try {
+      params.signal?.throwIfAborted();
       await client.query({ text: 'BEGIN', ...controlTimeout });
       transactionStarted = true;
       await client.query({
@@ -1442,7 +1451,10 @@ export class AdminAdapter {
           params.minimumAmount
         ]
       };
+      params.signal?.throwIfAborted();
       const result = await client.query(reserve);
+      // A shutdown that interrupts the reservation query rolls the write back.
+      params.signal?.throwIfAborted();
       if (!result.rows[0]) throw new Error('Quota reservation returned no result');
       committing = mapQuotaReservationRow(result.rows[0]);
       await client.query({ text: 'COMMIT', ...controlTimeout });

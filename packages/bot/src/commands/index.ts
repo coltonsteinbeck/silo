@@ -90,7 +90,7 @@ export function createCommands(
   commands.set(analytics.data.name, analytics);
 
   // Voice commands
-  const speak = new SpeakCommand(adminDb, quotaMiddleware, voiceQuotaJournal);
+  const speak = new SpeakCommand(adminDb, quotaMiddleware, voiceQuotaJournal, shutdownSignal);
   commands.set(speak.data.name, speak);
   const stopSpeaking = new StopSpeakingCommand();
   commands.set(stopSpeaking.data.name, stopSpeaking);

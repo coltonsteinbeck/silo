@@ -354,6 +354,52 @@ test('shutdown retries confirmed provider outcomes without waiting for their ret
   }
 });
 
+test('shutdown replay continues when retrying one outcome hits a SQLite writer lock', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-provider-drain-lock-'));
+  const store = {
+    recoverUnstartedProviderQuota: mock<AdminAdapter['recoverUnstartedProviderQuota']>(),
+    settleAuthorizedProviderQuota: mock<AdminAdapter['settleAuthorizedProviderQuota']>(),
+    releaseRejectedImageQuotaUsage: mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(),
+    recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(async () => {}),
+    commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
+  };
+  const journal = new ProviderQuotaJournal(store, 'app', async () => 'database', directory);
+  try {
+    await journal.prepare();
+    journal.recordActual('locked', 1);
+    journal.recordActual('independent', 1);
+    const path = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+    const blocker = openLocalQuotaJournal(join(directory, path));
+    try {
+      store.commitQuotaUsage.mockImplementation(async (key, amount) => {
+        if (key === 'locked') {
+          blocker.exec('BEGIN IMMEDIATE');
+          throw new Error('temporary PostgreSQL failure');
+        }
+        blocker.exec('ROLLBACK');
+        return {
+          idempotencyKey: key,
+          status: 'committed',
+          reservedAmount: 1,
+          actualAmount: amount,
+          usageDate: '2026-01-01',
+          idempotent: false
+        };
+      });
+      await journal.drainOnShutdown(new AbortController().signal);
+      expect(store.commitQuotaUsage.mock.calls.map(([key]) => key)).toEqual([
+        'locked',
+        'independent'
+      ]);
+      expect(blocker.query('SELECT key FROM measurements').all()).toEqual([{ key: 'locked' }]);
+    } finally {
+      blocker.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('shutdown persists memory-only outcomes beyond the periodic replay batch', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'silo-provider-drain-backlog-'));
   const identity = async () => 'database';

@@ -196,4 +196,52 @@ describe('QuotaReservationReconciler', () => {
     await reconciler.runOnce();
     expect(settle).toHaveBeenNthCalledWith(4, 90, { guildId: 'fixture-guild', after: cursor });
   });
+
+  test('does not query more pages after a direct stop during the first query', async () => {
+    const cursor = { expiry: '2000-01-01 00:00:00.000123+00', key: 'fixture-key' };
+    const page = { processed: 0, committed: 0, released: 0, failed: 0, cursor };
+    const settle = mock(async () => page);
+    const backlog = mock(async () => ({
+      reserved: 0,
+      attempted: 0,
+      staleAttempted: 0,
+      oldestAttemptedSeconds: 0
+    }));
+    const reconciler = new QuotaReservationReconciler({
+      reconcileQuotaUsageReservations: settle,
+      getQuotaReservationBacklog: backlog
+    });
+    await reconciler.runOnce();
+    settle.mockImplementationOnce(async () => {
+      reconciler.stop();
+      return page;
+    });
+    await reconciler.runOnce();
+    expect(settle).toHaveBeenCalledTimes(2);
+    expect(backlog).toHaveBeenCalledTimes(1);
+  });
+
+  test('continues to the backlog when the oldest page fails', async () => {
+    const cursor = { expiry: '2000-01-01 00:00:00.000123+00', key: 'fixture-key' };
+    const page = { processed: 1, committed: 0, released: 0, failed: 1, cursor };
+    const settle = mock(async () => page)
+      .mockResolvedValueOnce(page)
+      .mockResolvedValueOnce(page)
+      .mockRejectedValueOnce(new Error('retry page timed out'));
+    const backlog = mock(async () => ({
+      reserved: 0,
+      attempted: 0,
+      staleAttempted: 0,
+      oldestAttemptedSeconds: 0
+    }));
+    const reconciler = new QuotaReservationReconciler({
+      reconcileQuotaUsageReservations: settle,
+      getQuotaReservationBacklog: backlog
+    });
+    await reconciler.runOnce();
+    await reconciler.runOnce();
+    expect(backlog).toHaveBeenCalledTimes(2);
+    await reconciler.runOnce();
+    expect(settle).toHaveBeenNthCalledWith(4, 90, { guildId: undefined, after: cursor });
+  });
 });

@@ -237,6 +237,19 @@ describe('bounded current-status search', () => {
     );
   });
 
+  test('carries an outage topic into a demonstrative follow-up', () => {
+    const outage = 'Is Discord down now?';
+    const followup = 'Is that down now?';
+    expect(currentStatusSearchQuery(followup, [outage])).toBe(
+      `Prior topic: ${outage}\nFollow-up: ${followup}`
+    );
+    expect(currentStatusSearchQuery(followup, [])).toBeNull();
+    expect(currentStatusSearchQuery('Is that game down now?', [outage])).toBe(
+      'Is that game down now?'
+    );
+    expect(currentStatusSearchQuery('Is that down payment covered?', [outage])).toBeNull();
+  });
+
   test('returns the fallback when quota admission or settlement outlives shutdown', async () => {
     const shutdown = new AbortController();
     const f = fixture({ shutdownSignal: shutdown.signal });

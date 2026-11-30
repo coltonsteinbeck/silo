@@ -295,7 +295,11 @@ export class VoiceQuotaJournal {
       }
     };
     await Promise.all(Array.from({ length: concurrency }, worker));
-    this.retryJournalWrites(signal, deadlineMs);
+    while (this.retryJournalWrites(signal, deadlineMs)) {
+      const remainingMs = deadlineMs - performance.now();
+      if (signal.aborted || remainingMs <= 0) break;
+      await Bun.sleep(Math.min(5, remainingMs));
+    }
     if (!signal.aborted) this.cleanSettledStarts(deadlineMs);
     if (this.unjournaled.size) {
       logger.warn('Voice measurements still require recovery after shutdown', {
@@ -304,11 +308,13 @@ export class VoiceQuotaJournal {
     }
   }
 
-  private retryJournalWrites(signal: AbortSignal, deadlineMs: number): void {
+  private retryJournalWrites(signal: AbortSignal, deadlineMs: number): boolean {
+    let retry = false;
     for (const [key, minutes] of this.unjournaled) {
-      if (signal.aborted || performance.now() >= deadlineMs) return;
-      this.retryJournalWrite(key, minutes);
+      if (signal.aborted || performance.now() >= deadlineMs) return false;
+      if (this.retryJournalWrite(key, minutes)) retry = true;
     }
+    return retry;
   }
 
   private retryJournalWrite(key: string, minutes: number): boolean {

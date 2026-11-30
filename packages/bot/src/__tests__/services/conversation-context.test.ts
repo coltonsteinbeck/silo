@@ -127,6 +127,10 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Is Math.floor always rounding down?')).toBe(false);
     expect(isCurrentStatusQuestion('Is the job counter counting down?')).toBe(false);
     expect(isCurrentStatusQuestion('Was Discord down in 2020?')).toBe(false);
+    expect(isCurrentStatusQuestion('What was the latest version of Product X last year?')).toBe(
+      false
+    );
+    expect(isCurrentStatusQuestion('What is the latest version of Product X today?')).toBe(true);
     expect(isCurrentStatusQuestion('Is Adobe After Effects available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 still supported?')).toBe(true);

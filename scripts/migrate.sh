@@ -260,7 +260,9 @@ apply_migration_with_tracking() {
     local filename
     local acl_phase
     local acl_capture
+    local migration_sql
     local -a sources=() filenames=()
+    local grantors_capture="$SCRIPT_DIR/../supabase/migrations/20261130221000_record_voice_provider_quota_grantors.sql"
 
     for migration_file in "$@"; do
         filename=$(basename "$migration_file")
@@ -282,13 +284,25 @@ apply_migration_with_tracking() {
         if [ -n "$acl_phase" ]; then
             sources+=(-c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-before'" -f "$acl_capture")
         fi
-        sources+=(-f "$migration_file")
+        if [ "$acl_phase" = 'voice' ] || [ "$acl_phase" = 'provider' ]; then
+            sources+=(-f "$grantors_capture")
+        fi
+        if [ "$filename" = '20261129180106_validate_image_rejection_evidence.sql' ]; then
+            # Preserve the applied file while allowing a receipt table restored in a different column order.
+            migration_sql=$(sed 's/^INSERT INTO app_private\.image_rejection_reason_rewrite_receipts$/& (idempotency_key, reservation_created_at)/' "$migration_file")
+            sources+=(-c "$migration_sql")
+        else
+            sources+=(-f "$migration_file")
+        fi
         if [ "$acl_phase" = 'voice' ]; then
             # Retire the historical table-wide policies before this ACL replay commits.
             sources+=(-f "$SCRIPT_DIR/../supabase/migrations/20261130125800_keep_quota_reservations_guild_scoped.sql")
         fi
         if [ -n "$acl_phase" ]; then
             sources+=(-c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-after'" -f "$acl_capture")
+        fi
+        if [ "$acl_phase" = 'voice' ] || [ "$acl_phase" = 'provider' ]; then
+            sources+=(-f "$grantors_capture")
         fi
     done
 
@@ -513,6 +527,7 @@ assert_quota_replay_safe() {
                 20261129235900_confirm_quota_recovery.sql
                 20261130130000_lock_quota_guild_before_user.sql
                 20261130160100_lock_quota_guild_before_attempt.sql
+                20261130220500_skip_locked_quota_reservations.sql
             )
             ;;
         20261127082110_recover_voice_quota_starts.sql)
@@ -522,7 +537,10 @@ assert_quota_replay_safe() {
             )
             ;;
         20261125234019_settle_rejected_image_reservations.sql)
-            successors=(20261130145800_preserve_quota_recovery_lock_order.sql)
+            successors=(20261130145800_preserve_quota_recovery_lock_order.sql 20261130220500_skip_locked_quota_reservations.sql)
+            ;;
+        20261126202219_preserve_measured_voice_quota.sql)
+            successors=(20261130220500_skip_locked_quota_reservations.sql)
             ;;
         20261129164803_guard_journaled_provider_quota_attempts.sql)
             successors=(
@@ -531,13 +549,18 @@ assert_quota_replay_safe() {
                 20261130125900_confirm_journaled_provider_release.sql
                 20261130170500_page_quota_expiry_reconciliation.sql
                 20261130195500_resolve_abandoned_quota_without_estimates.sql
+                20261130220500_skip_locked_quota_reservations.sql
             )
             ;;
         20261129235900_confirm_quota_recovery.sql)
             successors=(
                 20261130120000_preserve_quota_reservation_scope.sql
                 20261130145900_scope_quota_receipt_visibility.sql
+                20261130220500_skip_locked_quota_reservations.sql
             )
+            ;;
+        20261130120000_preserve_quota_reservation_scope.sql|20261130170500_page_quota_expiry_reconciliation.sql)
+            successors=(20261130220500_skip_locked_quota_reservations.sql)
             ;;
         20261130123000_grant_backend_provider_quota_recovery.sql)
             successors=(20261130160200_record_quota_acl_provenance.sql)

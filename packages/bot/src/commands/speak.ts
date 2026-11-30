@@ -34,6 +34,7 @@ const BOT_VOICE_UNAVAILABLE =
 const REQUESTER_VOICE_UNAVAILABLE =
   'Ask a moderator to remove your server mute or deafen before using /speak.';
 const REQUESTER_VOICE_MUTED = 'Unmute and undeafen yourself in Discord before using /speak.';
+const VOICE_SHUTTING_DOWN = 'Silo is shutting down. Please try again shortly.';
 class VoiceParticipationError extends Error {}
 
 export class SpeakCommand implements Command {
@@ -67,7 +68,8 @@ export class SpeakCommand implements Command {
   constructor(
     private adminDb: AdminAdapter,
     private quotaMiddleware?: QuotaMiddleware,
-    private voiceQuotaJournal?: VoiceQuotaJournal
+    private voiceQuotaJournal?: VoiceQuotaJournal,
+    private shutdownSignal?: AbortSignal
   ) {}
 
   async execute(interaction: ChatInputCommandInteraction) {
@@ -153,6 +155,7 @@ export class SpeakCommand implements Command {
       return;
     }
     const requireParticipation = () => {
+      if (this.shutdownSignal?.aborted) throw new VoiceParticipationError(VOICE_SHUTTING_DOWN);
       requireChannelAccess();
       const voiceError = requesterVoiceError();
       if (voiceError) throw new VoiceParticipationError(voiceError);
@@ -234,10 +237,13 @@ export class SpeakCommand implements Command {
         member,
         usageType: 'voice_minutes',
         requestedAmount: MAX_VOICE_SESSION_MINUTES,
-        minimumAmount: 1
+        minimumAmount: 1,
+        signal: this.shutdownSignal
       });
       if (!admission.allowed) {
-        await interaction.editReply({ content: admission.reason });
+        await interaction.editReply({
+          content: this.shutdownSignal?.aborted ? VOICE_SHUTTING_DOWN : admission.reason
+        });
         return;
       }
       reservation = admission.reservation;

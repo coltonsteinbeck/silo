@@ -498,17 +498,26 @@ export async function handleModalSubmit(
         await denyEdit();
         return;
       }
-      if (signal?.aborted) {
-        await interaction
+      const cancelSave = () =>
+        interaction
           .editReply({ content: 'Silo stopped before saving the prompt. Please retry shortly.' })
           .catch(() => undefined);
+      if (signal?.aborted) {
+        await cancelSave();
         return;
       }
-      await adminDb.setSystemPrompt(guild.id, sanitizedPrompt || null, {
-        forVoice,
-        enabled: true,
-        actorUserId: interaction.user.id
-      });
+      try {
+        await adminDb.setSystemPrompt(guild.id, sanitizedPrompt || null, {
+          forVoice,
+          enabled: true,
+          actorUserId: interaction.user.id,
+          signal
+        });
+      } catch (error) {
+        if (!signal?.aborted || error !== signal.reason) throw error;
+        await cancelSave();
+        return;
+      }
 
       if (sanitizedPrompt) {
         await interaction.editReply({

@@ -1258,12 +1258,21 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           ),
           'utf8'
         );
+        const captureGrantors = readFileSync(
+          new URL(
+            '../../../../../supabase/migrations/20261130221000_record_voice_provider_quota_grantors.sql',
+            import.meta.url
+          ),
+          'utf8'
+        );
         await client.query("SET LOCAL silo.quota_acl_capture = 'voice-before'");
         await client.query(voiceCapture);
+        await client.query(captureGrantors);
         await client.query(migration);
         await client.query(scopeRepair);
         await client.query("SET LOCAL silo.quota_acl_capture = 'voice-after'");
         await client.query(voiceCapture);
+        await client.query(captureGrantors);
         expect(
           (
             await client.query(
@@ -1287,9 +1296,11 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         );
         await client.query("SET LOCAL silo.quota_acl_capture = 'provider-before'");
         await client.query(captureAcl);
+        await client.query(captureGrantors);
         await client.query(providerRecoveryMigration);
         await client.query("SET LOCAL silo.quota_acl_capture = 'provider-after'");
         await client.query(captureAcl);
+        await client.query(captureGrantors);
         await client.query(providerRecoveryMigration);
         expect(
           (
@@ -1298,6 +1309,16 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
             )
           ).rows
         ).toEqual([{ count: 3 }]);
+        const grantors = await client.query(`
+          SELECT grant_group, COUNT(*)::int AS count, BOOL_AND(grantor_name = current_user) AS exact_owner
+          FROM app_private.voice_provider_quota_acl_grantors
+          WHERE grantee_name = 'silo_quota_backend_fixture'
+          GROUP BY grant_group ORDER BY grant_group
+        `);
+        expect(grantors.rows).toEqual([
+          { grant_group: 'provider', count: 3, exact_owner: true },
+          { grant_group: 'voice', count: 2, exact_owner: true }
+        ]);
         const visibilityMigration = readFileSync(
           new URL(
             '../../../../../supabase/migrations/20261130145900_scope_quota_receipt_visibility.sql',
@@ -1787,9 +1808,9 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
-  test.each([false, true])(
-    'global reconciliation skips a locked guild without using its processing budget (concurrent insert: %s)',
-    async concurrentInsert => {
+  test.each(['guild row', 'guild insert', 'reservation row', 'paged reservation row'])(
+    'reconciliation skips a locked %s without using its processing budget',
+    async heldRow => {
       const pool = await openPool();
       const locker = await pool.connect();
       const olderGuild = randomUUID();
@@ -1816,34 +1837,47 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
             [keys[index], 2 - index]
           );
         }
-        if (concurrentInsert) {
+        if (heldRow === 'guild insert') {
           await pool.query('DELETE FROM public.guild_daily_usage WHERE guild_id = $1', [
             olderGuild
           ]);
         }
         await locker.query('BEGIN');
-        if (concurrentInsert) {
+        if (heldRow === 'guild insert') {
           await locker.query(
             'INSERT INTO public.guild_daily_usage (guild_id, usage_date) VALUES ($1, CURRENT_DATE)',
             [olderGuild]
           );
-        } else {
+        } else if (heldRow === 'guild row') {
           await locker.query(
             'SELECT 1 FROM public.guild_daily_usage WHERE guild_id = $1 FOR UPDATE',
             [olderGuild]
           );
+        } else {
+          await locker.query(
+            'SELECT 1 FROM public.quota_usage_reservations WHERE idempotency_key = $1 FOR UPDATE',
+            [keys[0]]
+          );
         }
         const query = {
-          text: 'SELECT * FROM public.reconcile_expired_quota_reservations(1)',
+          text:
+            heldRow === 'paged reservation row'
+              ? 'SELECT * FROM public.reconcile_expired_quota_reservation_page(1, NULL, NULL, NULL)'
+              : 'SELECT * FROM public.reconcile_expired_quota_reservations(1)',
           query_timeout: 2_000
         };
         const outcome = await pool.query(query);
-        expect(outcome.rows[0]).toEqual({ processed: 1, committed: 0, released: 1, failed: 0 });
+        expect(outcome.rows[0]).toMatchObject({
+          processed: 1,
+          committed: 0,
+          released: 1,
+          failed: 0
+        });
         const rows = await pool.query(
-          'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
-          [keys[1]]
+          'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = ANY($1) ORDER BY expires_at',
+          [keys]
         );
-        expect(rows.rows).toEqual([{ status: 'released' }]);
+        expect(rows.rows).toEqual([{ status: 'reserved' }, { status: 'released' }]);
       } finally {
         await locker.query('ROLLBACK');
         locker.release();
@@ -2177,22 +2211,94 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
   );
 
   test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
+    'both runners replay the image rewrite with restored receipt columns in a different order',
+    async () => {
+      const pool = await openPool();
+      const filename = '20261129180106_validate_image_rejection_evidence.sql';
+      const script = fileURLToPath(new URL('../../../../../scripts/migrate.sh', import.meta.url));
+      const connectionString = localConnectionString();
+      const adapter = new PostgresAdapter(connectionString, { maxConnections: 2, ssl: false });
+      const original = await pool.query(
+        'SELECT to_jsonb(m) AS row FROM public.schema_migrations m WHERE filename = $1',
+        [filename]
+      );
+      await pool.query(`
+        ALTER TABLE app_private.image_rejection_reason_rewrite_receipts
+          RENAME TO fixture_image_receipts_archive;
+        CREATE TABLE app_private.image_rejection_reason_rewrite_receipts (
+          reservation_created_at TIMESTAMPTZ NOT NULL,
+          idempotency_key TEXT NOT NULL,
+          PRIMARY KEY (idempotency_key, reservation_created_at)
+        );
+        INSERT INTO app_private.image_rejection_reason_rewrite_receipts
+          (reservation_created_at, idempotency_key) VALUES (NOW(), 'fixture-existing-receipt');
+      `);
+      try {
+        for (const runner of ['shell', 'application']) {
+          await pool.query('DELETE FROM public.schema_migrations WHERE filename = $1', [filename]);
+          if (runner === 'shell') {
+            execFileSync('/bin/bash', [script, '--target', 'local'], {
+              env: {
+                PATH: process.env.PATH,
+                MIGRATE_ENV_FILE: '/dev/null',
+                LOCAL_DB_URL: connectionString
+              },
+              stdio: 'ignore',
+              timeout: 20_000
+            });
+          } else {
+            await adapter.connect();
+            expect(adapter.getLastMigrationSummary()).toMatchObject({
+              applied: 1,
+              succeeded: true
+            });
+          }
+          expect(
+            (
+              await pool.query(
+                'SELECT idempotency_key FROM app_private.image_rejection_reason_rewrite_receipts'
+              )
+            ).rows
+          ).toEqual([{ idempotency_key: 'fixture-existing-receipt' }]);
+        }
+      } finally {
+        await adapter.disconnect();
+        await pool.query(`
+          DROP TABLE app_private.image_rejection_reason_rewrite_receipts;
+          ALTER TABLE app_private.fixture_image_receipts_archive
+            RENAME TO image_rejection_reason_rewrite_receipts;
+        `);
+        await pool.query('DELETE FROM public.schema_migrations WHERE filename = $1', [filename]);
+        await pool.query(
+          'INSERT INTO public.schema_migrations SELECT * FROM jsonb_populate_recordset(NULL::public.schema_migrations, $1::jsonb)',
+          [JSON.stringify(original.rows.map(row => row.row))]
+        );
+        await pool.end();
+      }
+    }
+  );
+
+  test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
     'both migration runners reject historical quota replay with a tracked successor',
     async () => {
       const pool = await openPool();
+      const pricingSeed = '20261129165058_seed_openai_flare_token_pricing.sql';
+      const providerAcl = '20261130123000_grant_backend_provider_quota_recovery.sql';
       const filenames = [
         '027_atomic_quota_reservations.sql',
         '20261127082110_recover_voice_quota_starts.sql',
         '20261129164803_guard_journaled_provider_quota_attempts.sql',
         '20261129235900_confirm_quota_recovery.sql',
-        '20261130123000_grant_backend_provider_quota_recovery.sql'
+        providerAcl,
+        '20261130120000_preserve_quota_reservation_scope.sql',
+        '20261130170500_page_quota_expiry_reconciliation.sql'
       ];
       const migrationScript = fileURLToPath(
         new URL('../../../../../scripts/migrate.sh', import.meta.url)
       );
       const original = await pool.query(
         'SELECT to_jsonb(m) AS row FROM public.schema_migrations m WHERE filename = ANY($1)',
-        [filenames]
+        [[...filenames, pricingSeed]]
       );
       const routines = () =>
         pool.query(`
@@ -2204,9 +2310,12 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       `);
       const before = (await routines()).rows;
       try {
-        expect(original.rowCount).toBe(filenames.length);
+        expect(original.rowCount).toBe(filenames.length + 1);
         for (const filename of filenames) {
-          await pool.query('DELETE FROM public.schema_migrations WHERE filename = $1', [filename]);
+          const pending = filename === providerAcl ? [pricingSeed, filename] : [filename];
+          await pool.query('DELETE FROM public.schema_migrations WHERE filename = ANY($1)', [
+            pending
+          ]);
           const shell = Bun.spawn(['/bin/bash', migrationScript, '--target', 'local'], {
             env: {
               PATH: process.env.PATH,
@@ -2230,6 +2339,11 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           } finally {
             await adapter.disconnect();
           }
+          const written = await pool.query(
+            'SELECT filename FROM public.schema_migrations WHERE filename = ANY($1)',
+            [pending]
+          );
+          expect(written.rows).toEqual([]);
           expect((await routines()).rows).toEqual(before);
           await pool.query(
             'INSERT INTO public.schema_migrations SELECT * FROM jsonb_populate_recordset(NULL::public.schema_migrations, $1::jsonb) ON CONFLICT (filename) DO NOTHING',

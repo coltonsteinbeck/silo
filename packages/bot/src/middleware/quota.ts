@@ -49,6 +49,7 @@ export interface QuotaReservationRequest {
   usageType: UsageType;
   requestedAmount: number;
   minimumAmount?: number;
+  signal?: AbortSignal;
 }
 
 export type QuotaReservationDecision =
@@ -186,7 +187,8 @@ export class QuotaMiddleware {
         roleTier,
         resource: request.usageType,
         requestedAmount,
-        minimumAmount
+        minimumAmount,
+        ...(request.signal ? { signal: request.signal } : {})
       });
 
       if (!reservation.allowed || reservation.status !== 'reserved') {

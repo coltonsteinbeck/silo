@@ -27,10 +27,7 @@ export class StopSpeakingCommand implements Command {
       if (stopped) {
         const remainingSpeakers = voiceSessionManager.getActiveSpeakerCount(guildId);
 
-        // If no more speakers, optionally leave the channel
         if (remainingSpeakers === 0) {
-          // Leave the voice channel when no one is speaking
-          await voiceSessionManager.leaveGuild(guildId);
           await interaction.reply({
             content: 'Voice session ended. Silo has left the voice channel.',
             ephemeral: false

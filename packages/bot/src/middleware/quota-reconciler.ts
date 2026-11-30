@@ -10,6 +10,7 @@ type QuotaReconciliationStore = Pick<
 export class QuotaReservationReconciler {
   private interval: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  private generation = 0;
   private pendingStart?: AbortSignal;
   private removeAbortListener?: () => void;
 
@@ -31,6 +32,7 @@ export class QuotaReservationReconciler {
   }
 
   stop(): void {
+    this.generation++;
     if (this.interval) clearInterval(this.interval);
     this.interval = null;
     this.pendingStart = undefined;
@@ -41,6 +43,8 @@ export class QuotaReservationReconciler {
   async runOnce(signal?: AbortSignal): Promise<void> {
     if (this.running || signal?.aborted) return;
     this.running = true;
+    const generation = this.generation;
+    const stopped = () => signal?.aborted || this.generation !== generation;
     try {
       const after = this.cursor;
       const page = await this.store
@@ -52,7 +56,7 @@ export class QuotaReservationReconciler {
           this.logFailure(error);
           return undefined;
         });
-      if (!page && !after) return;
+      if (stopped() || (!page && !after)) return;
       const { cursor, ...settled } = page ?? {
         cursor: after,
         processed: 0,
@@ -61,19 +65,24 @@ export class QuotaReservationReconciler {
         failed: 0
       };
       this.cursor = cursor;
-      if (signal?.aborted) return;
       if (after) {
         // Give rows skipped behind the cursor a bounded share of each batch.
-        const retry = await this.store.reconcileQuotaUsageReservations(10, {
-          guildId: this.guildId
-        });
-        settled.processed += retry.processed;
-        settled.committed += retry.committed;
-        settled.released += retry.released;
-        settled.failed += retry.failed;
+        const retry = await this.store
+          .reconcileQuotaUsageReservations(10, { guildId: this.guildId })
+          .catch(error => {
+            this.logFailure(error);
+            return undefined;
+          });
+        if (retry) {
+          settled.processed += retry.processed;
+          settled.committed += retry.committed;
+          settled.released += retry.released;
+          settled.failed += retry.failed;
+        }
       }
-      if (signal?.aborted) return;
+      if (stopped()) return;
       const backlog = await this.store.getQuotaReservationBacklog(this.guildId);
+      if (stopped()) return;
       const summary = {
         event: 'quota_reservation_reconciliation',
         ...settled,

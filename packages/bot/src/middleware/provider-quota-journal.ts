@@ -359,7 +359,15 @@ export class ProviderQuotaJournal {
             await this.settle(row);
             db.run(deleteOutcome[row.kind], [row.key]);
           } catch {
-            db.run(retryOutcome[row.kind], [Date.now() + REPLAY_INTERVAL_MS, row.key]);
+            if (stopped()) return;
+            try {
+              db.run(retryOutcome[row.kind], [Date.now() + REPLAY_INTERVAL_MS, row.key]);
+            } catch (error) {
+              logger.warn('Provider quota retry time could not be updated', {
+                outcome: row.kind,
+                errorType: error instanceof Error ? error.name : 'unknown'
+              });
+            }
             logger.warn(
               row.kind === 'unstarted'
                 ? 'Provider start remains queued until reservation recovery can be confirmed'

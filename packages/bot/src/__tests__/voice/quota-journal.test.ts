@@ -408,6 +408,50 @@ test('retries SQLite when a shutdown commit fails and journal storage recovers',
   }
 });
 
+test('a transient journal failure after PostgreSQL failure is retried during shutdown', async () => {
+  const commitQuotaUsage = mock(async () => {
+    throw new Error('temporary PostgreSQL failure');
+  });
+  const journal = new VoiceQuotaJournal(
+    { commitQuotaUsage, recoverVoiceQuotaStart, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+  const key = 'shutdown-retry';
+  journal.begin(key);
+  journal.authorize(key, 10);
+  const storageFailure = () => {
+    throw Object.assign(new Error('temporary journal write failure'), { code: 'EIO' });
+  };
+  const write = spyOn(journal as unknown as { write: (...args: unknown[]) => void }, 'write')
+    .mockImplementationOnce(storageFailure)
+    .mockImplementationOnce(storageFailure)
+    .mockImplementationOnce(storageFailure);
+  try {
+    journal.record(key, 2);
+    await journal.drainOnShutdown(AbortSignal.timeout(500), performance.now() + 500);
+    expect(commitQuotaUsage).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls).toEqual([
+      [key, 2, true],
+      [key, 2, false],
+      [key, 2, false],
+      [key, 2, false]
+    ]);
+    const path = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+    const db = openLocalQuotaJournal(join(directory, path));
+    try {
+      expect(db.query('SELECT reservation_key, minutes FROM pending').all()).toEqual([
+        { reservation_key: key, minutes: 2 }
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    write.mockRestore();
+  }
+});
+
 test('an unreadable voice start remains queued and replays after access returns', async () => {
   let visible = false;
   const recover = mock(async (_key: string, _minutes: number) => visible);

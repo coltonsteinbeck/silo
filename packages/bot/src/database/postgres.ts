@@ -13,30 +13,39 @@ import {
   logger
 } from '@silo/core';
 
+const QUOTA_SKIP_LOCKED = '20261130220500_skip_locked_quota_reservations.sql';
+const QUOTA_GRANTORS = '20261130221000_record_voice_provider_quota_grantors.sql';
 const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
   '027_atomic_quota_reservations.sql': [
     '20261129235900_confirm_quota_recovery.sql',
     '20261130130000_lock_quota_guild_before_user.sql',
-    '20261130160100_lock_quota_guild_before_attempt.sql'
+    '20261130160100_lock_quota_guild_before_attempt.sql',
+    QUOTA_SKIP_LOCKED
   ],
   '20261127082110_recover_voice_quota_starts.sql': [
     '20261130145800_preserve_quota_recovery_lock_order.sql',
     '20261130185500_reconcile_only_measured_voice_quota.sql'
   ],
   '20261125234019_settle_rejected_image_reservations.sql': [
-    '20261130145800_preserve_quota_recovery_lock_order.sql'
+    '20261130145800_preserve_quota_recovery_lock_order.sql',
+    QUOTA_SKIP_LOCKED
   ],
+  '20261126202219_preserve_measured_voice_quota.sql': [QUOTA_SKIP_LOCKED],
   '20261129164803_guard_journaled_provider_quota_attempts.sql': [
     '20261129235900_confirm_quota_recovery.sql',
     '20261130120000_preserve_quota_reservation_scope.sql',
     '20261130125900_confirm_journaled_provider_release.sql',
     '20261130170500_page_quota_expiry_reconciliation.sql',
-    '20261130195500_resolve_abandoned_quota_without_estimates.sql'
+    '20261130195500_resolve_abandoned_quota_without_estimates.sql',
+    QUOTA_SKIP_LOCKED
   ],
   '20261129235900_confirm_quota_recovery.sql': [
     '20261130120000_preserve_quota_reservation_scope.sql',
-    '20261130145900_scope_quota_receipt_visibility.sql'
+    '20261130145900_scope_quota_receipt_visibility.sql',
+    QUOTA_SKIP_LOCKED
   ],
+  '20261130120000_preserve_quota_reservation_scope.sql': [QUOTA_SKIP_LOCKED],
+  '20261130170500_page_quota_expiry_reconciliation.sql': [QUOTA_SKIP_LOCKED],
   '20261130123000_grant_backend_provider_quota_recovery.sql': [
     '20261130160200_record_quota_acl_provenance.sql'
   ]
@@ -156,6 +165,8 @@ export function resolvePostgresTransport(
       throw new Error('Database TLS requires server certificate verification.');
     }
     url.searchParams.set('sslmode', 'verify-full');
+    // The socket URI parser returns raw SSL options before processing sslmode.
+    if (url.protocol === 'socket:') url.searchParams.delete('ssl');
     return { connectionString: stringify(), ssl: { rejectUnauthorized: true } };
   }
   if (urlSslDisabled) {
@@ -572,19 +583,36 @@ export class PostgresAdapter implements DatabaseAdapter {
     file: string
   ): Promise<void> {
     const capture = QUOTA_ACL_CAPTURES[file];
-    const captureSql = capture && readFileSync(join(migrationsDir, capture.script), 'utf-8');
-    if (capture && captureSql) {
+    const captureScripts = capture
+      ? [
+          capture.script,
+          ...(capture.phase === 'voice' || capture.phase === 'provider' ? [QUOTA_GRANTORS] : [])
+        ]
+      : [];
+    const captureSql = captureScripts.map(script =>
+      readFileSync(join(migrationsDir, script), 'utf-8')
+    );
+    if (capture) {
       await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
         `${capture.phase}-before`
       ]);
-      await client.query(captureSql);
+      for (const sql of captureSql) await client.query(sql);
     }
-    await client.query(readFileSync(join(migrationsDir, file), 'utf-8'));
-    if (capture && captureSql) {
+    const source = readFileSync(join(migrationsDir, file), 'utf-8');
+    // Preserve the applied file while making historical replay independent of column order.
+    const migrationSql =
+      file === LEGACY_IMAGE_REWRITE
+        ? source.replace(
+            /^INSERT INTO app_private\.image_rejection_reason_rewrite_receipts$/m,
+            '$& (idempotency_key, reservation_created_at)'
+          )
+        : source;
+    await client.query(migrationSql);
+    if (capture) {
       await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
         `${capture.phase}-after`
       ]);
-      await client.query(captureSql);
+      for (const sql of captureSql) await client.query(sql);
     }
     if (file === '20261129192000_allow_backend_quota_identity_read.sql') {
       // Retire the historical table-wide policies before this ACL replay commits.
@@ -639,10 +667,22 @@ export class PostgresAdapter implements DatabaseAdapter {
         }
       }
       const appliedMigrations = new Set(migrationFiles.filter(isApplied));
+      const initiallyPending = migrationFiles.filter(file => !appliedMigrations.has(file));
+      const assertReplaySafe = (pending: string) => {
+        const trackedSuccessor = QUOTA_REPLAY_SUCCESSORS[pending]?.find(successor =>
+          appliedMigrations.has(successor)
+        );
+        if (trackedSuccessor) {
+          throw new Error(
+            `Cannot replay quota migration ${pending} while ${trackedSuccessor} is still tracked`
+          );
+        }
+      };
 
-      if (!canAlterTracker && migrationFiles.some(file => !appliedMigrations.has(file))) {
+      if (!canAlterTracker && initiallyPending.length) {
         throw new Error('Database has pending migrations that must be applied by the schema owner');
       }
+      for (const pending of initiallyPending) assertReplaySafe(pending);
 
       let appliedCount = 0;
       let skippedCount = 0;
@@ -686,16 +726,7 @@ export class PostgresAdapter implements DatabaseAdapter {
         const batch = [file, ...(QUOTA_MIGRATION_COMPANIONS[file] ?? [])].filter(
           pending => !appliedMigrations.has(pending)
         );
-        for (const pending of batch) {
-          const trackedSuccessor = QUOTA_REPLAY_SUCCESSORS[pending]?.find(successor =>
-            appliedMigrations.has(successor)
-          );
-          if (trackedSuccessor) {
-            throw new Error(
-              `Cannot replay quota migration ${pending} while ${trackedSuccessor} is still tracked`
-            );
-          }
-        }
+        for (const pending of batch) assertReplaySafe(pending);
 
         await client.query('BEGIN');
         try {
