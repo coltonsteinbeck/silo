@@ -210,6 +210,8 @@ const CODE_LIFECYCLE_SUBJECT =
   /^(?:(?:read|write|shared|exclusive|async|database)\s+)*(?:mutex|locks?|semaphores?|latches|threads?|process(?:es)?|transactions?|sockets?|memory|resources?)(?:\s|$)/i;
 const RELEASE_SUBJECT_CATEGORY =
   /\b(?:games?|expansions?|films?|movies?|albums?|updates?|patches?|trailers?)\b/i;
+const QUALIFIED_PRODUCT_TITLE =
+  /^[A-Z][\w.+-]*(?:\s+(?:[A-Z0-9][\w.+-]*|and|as|at|by|for|from|in|of|on|or|the|to|with))*\s+\((?:(?:the|an?)\s+)?([a-z]+(?:\s+[a-z]+){0,2})\)$/u;
 const LIFECYCLE_SUBJECT_MODIFIER =
   /\s+(?:used|held|owned|managed|required|for|from|in|by|within|during|of|that|which|with|while|when|using)\b/i;
 const EARLIER_RELEASE_PREDICATE = /\s+(?:releas(?:e|ed)|launch(?:ed)?|available|out|supported)\b/i;
@@ -272,8 +274,14 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
   );
   if (releaseSubject) {
     const subjectHead = releaseSubject.split(LIFECYCLE_SUBJECT_MODIFIER, 1)[0] ?? releaseSubject;
-    if (PRODUCT_SUPPORT_SUBJECT.test(subjectHead) || RELEASE_SUBJECT_CATEGORY.test(subjectHead))
+    const titleCategory = QUALIFIED_PRODUCT_TITLE.exec(releaseSubject)?.[1] ?? '';
+    const productSubject = subjectHead + ' ' + titleCategory;
+    if (
+      PRODUCT_SUPPORT_SUBJECT.test(productSubject) ||
+      RELEASE_SUBJECT_CATEGORY.test(productSubject)
+    ) {
       return true;
+    }
     if (CODE_LIFECYCLE_SUBJECT.test(subjectHead)) return false;
   }
   return (

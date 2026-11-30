@@ -74,6 +74,10 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Is the mutex released?')).toBe(false);
     expect(isCurrentStatusQuestion('Is the write lock released yet?')).toBe(false);
     expect(isCurrentStatusQuestion('Is the mutex used by the game released?')).toBe(false);
+    expect(
+      isCurrentStatusQuestion('Is the lock used by Threads of Time (the game) released?')
+    ).toBe(false);
+    expect(isCurrentStatusQuestion('Is Threads of Time (the game) out now?')).toBe(true);
     expect(isCurrentStatusQuestion('Is the thread for the mobile app released?')).toBe(false);
     expect(isCurrentStatusQuestion('Is the game released?')).toBe(true);
     expect(isCurrentStatusQuestion('Is the Life After Death app supported?')).toBe(true);
@@ -81,6 +85,7 @@ describe('conversation-context', () => {
       false
     );
     expect(isCurrentStatusQuestion('Is the Threads app available now?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is Threads App (beta) available now?')).toBe(true);
     expect(isCurrentStatusQuestion('Is the movie out?')).toBe(true);
     expect(isCurrentStatusQuestion('Is the film out?')).toBe(true);
     expect(isCurrentStatusQuestion('Did it Launch Before Windows Launched?')).toBe(false);
