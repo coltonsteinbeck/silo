@@ -205,11 +205,11 @@ const CURRENT_STATUS_CUE =
 const CURRENT_STATUS_SUBJECT =
   /\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|come out|out now|available|status|updates?|news|versions?)\b/i;
 const IMPLICIT_RELEASE_STATUS =
-  /^(?:has|have|is|are|did)\b.{1,180}\b(?:releas(?:e|ed)|launch(?:ed)?|out yet|available yet)\b[?.!]*$/i;
+  /^(?:has|have|is|are|did)\b.{1,180}\b(?:releas(?:e|ed)|launch(?:ed)?|out yet|available(?: yet)?)\b[?.!]*$/i;
 const CURRENT_STATUS_RECHECK =
   /^(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:check|look|verify|search)(?:\s+(?:that|it|this))?\s+again\s*[?.!]*$/i;
 const TEXT_TASK_REQUEST =
-  /^(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:translate|rewrite|paraphrase|proofread|edit|write|draft|compose)\s+/i;
+  /^(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:translate|rewrite|paraphrase|proofread|edit|write|draft|compose|explain|define|compare|describe)\s+/i;
 
 export function isLinkedPageContextRequest(text: string): boolean {
   const urlPattern = /\bhttps?:\/\/\S+/gi;

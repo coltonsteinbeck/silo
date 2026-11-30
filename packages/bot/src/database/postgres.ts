@@ -69,6 +69,8 @@ export function resolvePostgresTransport(
   }
   const hostedSupabase =
     url.protocol !== 'socket:' && isHostedPostgres(host || environment.PGHOST || '');
+  const unixSocket =
+    url.protocol === 'socket:' || (host || environment.PGHOST || '').startsWith('/');
   const mode = url.searchParams.getAll('sslmode').at(-1) || environment.PGSSLMODE;
   const urlSsl = url.searchParams.getAll('ssl').at(-1);
   const urlSslDisabled = urlSsl === '0' || urlSsl?.toLowerCase() === 'false';
@@ -85,7 +87,7 @@ export function resolvePostgresTransport(
   if (
     hostedSupabase ||
     ssl ||
-    (mode && mode !== 'disable' && mode !== 'allow') ||
+    (mode && mode !== 'disable' && mode !== 'allow' && !(unixSocket && mode === 'prefer')) ||
     hasCertificate ||
     (urlSsl && !urlSslDisabled)
   ) {
@@ -99,7 +101,8 @@ export function resolvePostgresTransport(
     url.searchParams.delete('ssl');
     url.searchParams.set('sslmode', 'disable');
   }
-  if (mode === 'allow' && !tlsDisabled) url.searchParams.set('sslmode', 'disable');
+  if ((mode === 'allow' || (unixSocket && mode === 'prefer')) && !tlsDisabled)
+    url.searchParams.set('sslmode', 'disable');
   return { connectionString: stringify(), ssl: false };
 }
 

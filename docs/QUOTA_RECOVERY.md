@@ -33,7 +33,7 @@ Keep the schema and migration history in place during an application-only rollba
 
 ## Migration ledgers during a schema downgrade
 
-Inspect each migration ledger used by the deployment runner: `public.schema_migrations`, `supabase_migrations.schema_migrations`, and `supabase_migrations.migrations` where present. In the same transaction as the downgrade, remove only the matching rows for the migrations being reversed. Match the full filename in a `filename` column and the numeric filename prefix in a `version` column. Check every available ledger since the runner treats a match in any ledger as applied. After committing, confirm that the runner lists the reversed migrations as pending. Application-only rollback keeps every ledger entry.
+Inspect the migration ledgers used by the deployment runner, including `public.schema_migrations`, `supabase_migrations.schema_migrations`, and `supabase_migrations.migrations` where present. In the same transaction as the downgrade, remove only the matching rows for the migrations being reversed. Match the full filename in a `filename` column, the numeric filename prefix in a `version` column, and the exact filename stem without `.sql` in a `name` column. Check for any of those exact key forms in each ledger's tracking columns. Check every available ledger since the runner treats a match in any ledger as applied. After committing, confirm that the runner lists the reversed migrations as pending. Application-only rollback keeps every ledger entry.
 
 ## Backend provisioning
 

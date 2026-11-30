@@ -277,6 +277,11 @@ describe('bounded current-status search', () => {
     const result = await f.lookup(f.input);
     expect(result.content.length).toBeLessThanOrEqual(2000);
     expect(result.content).toContain('https://example.org/releases/sample-game');
+    const withNotice = await fixture({
+      response: { ...sourced, content: 'A'.repeat(3000) }
+    }).lookup({ ...f.input, maxResponseLength: 1700 });
+    expect(withNotice.content.length).toBeLessThanOrEqual(1700);
+    expect(withNotice.content).toEndWith('https://example.org/releases/sample-game');
   });
 
   test('provider failure and safety denial fail honestly', async () => {

@@ -101,7 +101,7 @@ export class SpeakCommand implements Command {
     // Check if user is in a voice channel (if no channel specified)
     if (!voiceChannel) {
       await interaction.editReply({
-        content: 'You need to be in a voice channel or specify a channel to join.'
+        content: 'Join a regular voice channel before using /speak.'
       });
       return;
     }

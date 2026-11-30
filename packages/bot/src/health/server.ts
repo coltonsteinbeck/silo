@@ -51,7 +51,8 @@ export class HealthServer {
     private db: PostgresAdapter,
     private port: number = 3000,
     private readonly hasLeaderLease: () => boolean = () => false,
-    private readonly hasCompletedStartup: () => boolean = () => true
+    private readonly hasCompletedStartup: () => boolean = () => true,
+    private readonly discordNotificationsEnabled = true
   ) {
     // Support both HEALTHCHECKS_URL and HEALTH_CHECK_SECRET for healthcheck.io URL
     this.healthchecksUrl = process.env.HEALTHCHECKS_URL || process.env.HEALTH_CHECK_SECRET || null;
@@ -101,7 +102,7 @@ export class HealthServer {
     }
 
     // Start Discord channel health notifications
-    this.startDiscordHealthNotifications();
+    if (this.discordNotificationsEnabled) this.startDiscordHealthNotifications();
 
     this.recordRuntimeResources();
     this.resourceSampleInterval = setInterval(
@@ -133,12 +134,10 @@ export class HealthServer {
       this.server = null;
       logger.info('Health server stopped');
     }
+  }
 
-    // Keep shutdown alerts best effort. Quota settlement must run even when
-    // Discord or the alert-channel lookup is slow.
-    void this.notifyDiscordChannels('shutdown').catch(error =>
-      logger.warn('Shutdown health notification failed', error)
-    );
+  async notifyShutdown(signal: AbortSignal): Promise<void> {
+    if (this.discordNotificationsEnabled) await this.notifyDiscordChannels('shutdown', signal);
   }
 
   private recordRuntimeResources(): void {
@@ -387,20 +386,27 @@ export class HealthServer {
   /**
    * Send health status to all configured alert channels
    */
-  private async notifyDiscordChannels(status: 'healthy' | 'unhealthy' | 'shutdown'): Promise<void> {
+  private async notifyDiscordChannels(
+    status: 'healthy' | 'unhealthy' | 'shutdown',
+    signal?: AbortSignal
+  ): Promise<void> {
     if (!this.client.isReady() || !this.adminDb) return;
 
     const guilds = this.client.guilds.cache;
 
     for (const [guildId, guild] of guilds) {
+      if (signal?.aborted) return;
       try {
         const alertChannelId = await this.adminDb.getAlertsChannel(guildId);
+        if (signal?.aborted) return;
         if (!alertChannelId) continue;
 
         const channel = await guild.channels.fetch(alertChannelId);
+        if (signal?.aborted) return;
         if (!channel || !(channel instanceof TextChannel)) continue;
 
         const health = await this.getHealthStatus();
+        if (signal?.aborted) return;
         const embed = this.createHealthEmbed(status, health);
 
         await channel.send({ embeds: [embed] });

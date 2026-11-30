@@ -20,6 +20,7 @@ const TOPIC_PRONOUN = /^(it|they|that|this|those|these)\b\s*/i;
 const STATUS_PREDICATE =
   /^(?:(?:is|are|was|were|has|have|will|can|be|been|being|not|no longer|still|already|currently|right now|now|apparently|actually|definitely|really|ever)\s+)*(?:available|releas(?:e|ed)|out|come out|live|launch(?:ed)?|delayed|coming|supported)\b/i;
 const UNVERIFIED = 'I can’t verify that current status from fresh sources right now.';
+const RESPONSE_INTRO = 'Here is what the cited sources report; check their publication dates:\n\n';
 
 async function beforeDeadline<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   const { promise: deadline, reject } = Promise.withResolvers<never>();
@@ -87,6 +88,7 @@ export interface CurrentStatusSearchInput {
   userId: string;
   messageId: string;
   member: GuildMember | null;
+  maxResponseLength?: number;
 }
 
 export interface CurrentStatusSearchResult {
@@ -194,7 +196,8 @@ export function createCurrentStatusSearch(options: {
               ? tokens
               : null;
           if (response.refused || !response.searchCalls || response.searchCalls < 1) return null;
-          return formatSearchAnswer(response, moderatedQuery, 1900);
+          const room = Math.min(1900, (input.maxResponseLength ?? 2000) - RESPONSE_INTRO.length);
+          return formatSearchAnswer(response, moderatedQuery, room);
         },
         getActualAmount: () =>
           completionTokens !== null && completionTokens > 0 ? completionTokens : Number.NaN
@@ -224,7 +227,7 @@ export function createCurrentStatusSearch(options: {
         return { content: UNVERIFIED, searched: searchAttempted, providerName: provider.name };
       }
       return {
-        content: `Here is what the cited sources report; check their publication dates:\n\n${result.value}`,
+        content: RESPONSE_INTRO + result.value,
         searched: true,
         providerName: provider.name
       };

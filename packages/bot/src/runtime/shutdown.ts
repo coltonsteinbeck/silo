@@ -71,11 +71,13 @@ export async function shutdownApplication({
     log.error('Failed to stop radio playback during shutdown:', error);
   }
 
-  try {
-    await client.destroy();
-  } catch (error) {
-    log.error('Failed to destroy Discord client:', error);
-  }
+  const alertDeadline = AbortSignal.timeout(1_000);
+  const alert = Promise.race([
+    healthServer.notifyShutdown(alertDeadline),
+    new Promise<void>(resolve =>
+      alertDeadline.addEventListener('abort', () => resolve(), { once: true })
+    )
+  ]).catch(error => log.warn('Shutdown health notification failed', error));
 
   const quotaDeadline = AbortSignal.timeout(quotaShutdownTimeoutMs);
   const quotaTimedOut = new Promise<void>(resolve =>
@@ -85,6 +87,13 @@ export async function shutdownApplication({
     if (drainQuota) await Promise.race([drainQuota(quotaDeadline), quotaTimedOut]);
   } catch (error) {
     log.error('Failed to drain quota during shutdown:', error);
+  }
+
+  await alert;
+  try {
+    await client.destroy();
+  } catch (error) {
+    log.error('Failed to destroy Discord client:', error);
   }
 
   try {

@@ -105,6 +105,12 @@ test.each(['false', '0'])('normalizes ssl=%s to disabled for local PostgreSQL', 
   ).toThrow('server certificate verification');
 });
 
+test('prefers plaintext for a socket without an explicit TLS requirement', () => {
+  const socket = 'socket:///var/run/postgresql?db=silo&sslmode=prefer';
+  expect(new Client(resolvePostgresTransport(socket)).ssl).toBe(false);
+  expect(resolvePostgresTransport(socket, true).ssl).toEqual({ rejectUnauthorized: true });
+});
+
 test('keeps Unix socket paths out of hosted TCP policy', () => {
   const client = new Client(
     resolvePostgresTransport('postgresql:///silo?host=%2Ftmp%2Ffixture.supabase.co&port=6543')

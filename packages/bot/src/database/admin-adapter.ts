@@ -68,6 +68,10 @@ function asFiniteQuotaNumber(value: unknown, fallback = 0): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+function optionalTokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 function normalizeQuotaDate(value: unknown): string {
   if (value instanceof Date) {
     return Number.isNaN(value.getTime()) ? '' : value.toISOString().slice(0, 10);
@@ -661,8 +665,16 @@ export class AdminAdapter {
             inputTokens: event.inputTokens,
             imageInputTokens: event.imageInputTokens,
             outputTokens: event.outputTokens,
-            images: event.command === 'draw' && event.success ? 1 : 0,
+            images:
+              event.success && (event.command === 'draw' || event.command === 'image_generation')
+                ? 1
+                : 0,
             voiceMinutes: event.durationMs ? event.durationMs / 60000 : 0
+          }).catch(error => {
+            logger.warn('Analytics pricing lookup failed', {
+              errorType: error instanceof Error ? error.name : 'unknown'
+            });
+            return null;
           })
         : null;
       const metadata =
@@ -711,7 +723,7 @@ export class AdminAdapter {
       provider: row.provider,
       model: row.model,
       inputTokens: row.input_tokens,
-      imageInputTokens: row.metadata?.imageInputTokens,
+      imageInputTokens: optionalTokenCount(row.metadata?.imageInputTokens),
       outputTokens: row.output_tokens,
       tokensUsed: row.tokens_used,
       durationMs: row.duration_ms,
@@ -756,9 +768,9 @@ export class AdminAdapter {
                 COUNT(*) FILTER (WHERE provider IS NOT NULL AND estimated_cost_usd IS NULL) AS unknown_cost_events,
                 SUM(COALESCE(input_tokens, 0)) AS input_tokens,
                 SUM(COALESCE(output_tokens, 0)) AS output_tokens,
-                SUM(CASE WHEN command = 'draw' AND success AND provider IS NOT NULL THEN 1 ELSE 0 END) AS images,
-                COALESCE(SUM(CASE WHEN command NOT IN ('draw', 'speak') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS text_cost,
-                COALESCE(SUM(CASE WHEN command = 'draw' THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS image_cost,
+                SUM(CASE WHEN command IN ('draw', 'image_generation') AND success AND provider IS NOT NULL THEN 1 ELSE 0 END) AS images,
+                COALESCE(SUM(CASE WHEN command NOT IN ('draw', 'image_generation', 'speak') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS text_cost,
+                COALESCE(SUM(CASE WHEN command IN ('draw', 'image_generation') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS image_cost,
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS voice_cost,
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(duration_ms, 0) / 60000.0 ELSE 0 END), 0) AS voice_minutes
            FROM analytics_events

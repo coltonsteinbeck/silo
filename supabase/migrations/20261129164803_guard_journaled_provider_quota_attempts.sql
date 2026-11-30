@@ -235,8 +235,9 @@ BEGIN
       AND (r.status = 'reserved' OR (r.resource <> 'voice_minutes' AND NOT r.journaled_provider_start)
            OR r.reported_actual_amount IS NOT NULL)
     ORDER BY r.expires_at, r.idempotency_key
-    LIMIT p_limit
+    LIMIT LEAST(10000, p_limit * 10)
   LOOP
+    EXIT WHEN v_processed >= p_limit;
     BEGIN
       -- Marking and committing take the guild/day lock before modifying a
       -- reservation. Re-read eligibility while holding that same lock.

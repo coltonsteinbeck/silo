@@ -714,7 +714,8 @@ export async function startBot(): Promise<void> {
     db,
     3000,
     () => runtimeLease.isHeld(),
-    () => scopedReady && !commandShutdown.signal.aborted
+    () => scopedReady && !commandShutdown.signal.aborted,
+    commandSyncMode !== 'none'
   );
   await healthServer.start();
 
@@ -861,8 +862,12 @@ export async function startBot(): Promise<void> {
   // Handle slash command interactions
   client.on(Events.InteractionCreate, async interaction => {
     // Application commands can reach the app without bot membership in the caller's guild.
-    if (!admitsEvent(interaction.guildId)) return;
-    if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
+    if (
+      !admitsEvent(interaction.guildId) ||
+      !(await runtimeLease.verify()) ||
+      !admitsEvent(interaction.guildId)
+    )
+      return;
     const withInteractionRootTrace = async <T>(
       options: {
         name: string;
@@ -1086,8 +1091,7 @@ export async function startBot(): Promise<void> {
       await stopRuntime('guild scope change');
       return;
     }
-    if (!admitsEvent(guild.id)) return;
-    if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
+    if (!admitsEvent(guild.id) || !(await runtimeLease.verify()) || !admitsEvent(guild.id)) return;
     const metadataInput = {
       guildId: guild.id,
       messageType: 'system-event' as const,
@@ -1144,7 +1148,7 @@ export async function startBot(): Promise<void> {
       }
       return;
     }
-    if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
+    if (!admitsEvent(guild.id) || !(await runtimeLease.verify()) || !admitsEvent(guild.id)) return;
     const metadataInput = {
       guildId: guild.id,
       messageType: 'system-event' as const,
@@ -1194,8 +1198,12 @@ export async function startBot(): Promise<void> {
   client.on(Events.MessageCreate, async message => {
     if (message.author.bot) return;
     if (!message.guildId) return;
-    if (!admitsEvent(message.guildId)) return;
-    if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
+    if (
+      !admitsEvent(message.guildId) ||
+      !(await runtimeLease.verify()) ||
+      !admitsEvent(message.guildId)
+    )
+      return;
     const botUserId = client.user?.id;
     if (!botUserId) return;
     if (!(await shouldHandleAssistantMessage(message, botUserId))) return;
@@ -2009,7 +2017,10 @@ export async function startBot(): Promise<void> {
                   guildId,
                   userId: message.author.id,
                   messageId: message.id,
-                  member
+                  member,
+                  maxResponseLength:
+                    MAX_DISCORD_MESSAGE_LENGTH -
+                    (promptFallbackNotice ? promptFallbackNotice.length + 2 : 0)
                 })
               : null;
           const deterministicCurrentResponse =
@@ -2482,6 +2493,18 @@ export async function startBot(): Promise<void> {
                   registry: providers,
                   signal: textRoute.options.signal,
                   preferredProviderName: textProvider.name,
+                  onImageUsage: (provider, model, usage) => {
+                    void adminDb.logEvent({
+                      guildId,
+                      userId: message.author.id,
+                      eventType: 'provider_usage',
+                      command: 'image_generation',
+                      provider,
+                      model,
+                      success: true,
+                      ...usage
+                    });
+                  },
                   referenceImages: conversationContext.visionTargets
                     .map(target => target.url)
                     .slice(0, textProvider.capabilities?.maxImageReferences || 2),

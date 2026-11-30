@@ -72,6 +72,12 @@ describe('conversation-context', () => {
       isCurrentStatusQuestion('Could you please write a headline using "Available now"?')
     ).toBe(false);
     expect(isCurrentStatusQuestion('Is Product X available now?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is ExampleOS 5 available?')).toBe(true);
+    expect(
+      isCurrentStatusQuestion(
+        'Explain the difference between a current version and a supported version'
+      )
+    ).toBe(false);
     expect(isCurrentStatusQuestion('Has Product X launched already in 2026?')).toBe(true);
     expect(isCurrentStatusQuestion('Did Product X launch before Product Y launched?')).toBe(false);
     expect(isCurrentStatusQuestion('Is Product X available now after its launch?')).toBe(true);

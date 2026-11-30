@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import {
   type joinVoiceChannel,
   VoiceConnection,
@@ -10,7 +11,7 @@ import { performance } from 'node:perf_hooks';
 import { logger } from '@silo/core';
 import { RealtimeSession } from './realtime-session';
 import { guildVoiceCoordinator, type GuildVoiceLeaseToken } from './guild-voice-coordinator';
-import { joinSiloVoiceChannel } from './join-voice-channel';
+import { isVoiceReadyInChannel, joinSiloVoiceChannel } from './join-voice-channel';
 
 interface ActiveSpeaker {
   session: RealtimeSession;
@@ -44,13 +45,6 @@ const defaultRuntime: VoiceSessionRuntimeDependencies = {
 
 export class VoiceSessionConflictError extends Error {}
 
-function isReadyInChannel(connection: VoiceConnection, channelId: string): boolean {
-  return (
-    connection.state.status === VoiceConnectionStatus.Ready &&
-    connection.joinConfig.channelId === channelId
-  );
-}
-
 /**
  * Manages voice connections and realtime sessions across guilds.
  * Each guild has one speaker and one subscribed audio player.
@@ -81,7 +75,7 @@ export class VoiceSessionManager {
     return Boolean(
       state &&
       state.activeSpeakers.get(userId)?.session === expected &&
-      isReadyInChannel(state.connection, state.channelId)
+      isVoiceReadyInChannel(state.connection, state.channelId)
     );
   }
 
@@ -163,7 +157,17 @@ export class VoiceSessionManager {
 
     // Wait for connection to be ready
     try {
+      const deadline = performance.now() + 30_000;
       await this.runtime.waitForState(connection, VoiceConnectionStatus.Ready, 30_000);
+      if (!isVoiceReadyInChannel(connection, channel.id)) {
+        const signal = AbortSignal.timeout(Math.max(0, Math.ceil(deadline - performance.now())));
+        while (!isVoiceReadyInChannel(connection, channel.id)) {
+          if (connection.state.status === VoiceConnectionStatus.Destroyed) {
+            throw new Error('Discord voice connection was destroyed');
+          }
+          await once(connection, 'stateChange', { signal });
+        }
+      }
       logger.info('[VoiceSessionManager] Discord voice ready');
     } catch (error) {
       logger.error('[VoiceSessionManager] Discord voice did not become ready', {
@@ -173,7 +177,7 @@ export class VoiceSessionManager {
       throw new Error('Failed to connect to Discord voice before the timeout.', { cause: error });
     }
 
-    if (this.shuttingDown || !isReadyInChannel(connection, channel.id)) {
+    if (this.shuttingDown || !isVoiceReadyInChannel(connection, channel.id)) {
       abandon();
       throw new Error(
         this.shuttingDown ? 'Voice is shutting down.' : 'Discord voice connection changed channels.'
@@ -249,7 +253,7 @@ export class VoiceSessionManager {
         'Voice chat already has an active speaker. Wait for that session to end.'
       );
     }
-    if (!isReadyInChannel(sessionInfo.connection, sessionInfo.channelId)) {
+    if (!isVoiceReadyInChannel(sessionInfo.connection, sessionInfo.channelId)) {
       throw new Error('Voice connection changed before speech started.');
     }
 
@@ -315,7 +319,7 @@ export class VoiceSessionManager {
       if (
         stopping ||
         this.sessions.get(guildId) !== sessionInfo ||
-        !isReadyInChannel(sessionInfo.connection, sessionInfo.channelId)
+        !isVoiceReadyInChannel(sessionInfo.connection, sessionInfo.channelId)
       ) {
         throw new Error('Voice connection changed before speech started.');
       }
@@ -330,7 +334,7 @@ export class VoiceSessionManager {
         stopping ||
         this.sessions.get(guildId) !== sessionInfo ||
         sessionInfo.activeSpeakers.get(userId) !== speaker ||
-        !isReadyInChannel(sessionInfo.connection, sessionInfo.channelId)
+        !isVoiceReadyInChannel(sessionInfo.connection, sessionInfo.channelId)
       ) {
         throw new Error('Voice connection stopped before speech started.');
       }

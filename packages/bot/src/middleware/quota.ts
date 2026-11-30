@@ -361,10 +361,12 @@ export class QuotaMiddleware {
     reservation: QuotaReservationRow,
     journal: QuotaMiddleware['providerQuotaJournal']
   ): Promise<ReservedQuotaExecution<T>> {
-    if (params.beforeAttempt || journal) {
+    if (params.beforeAttempt || journal || params.signal) {
       try {
+        params.signal?.throwIfAborted();
         await params.beforeAttempt?.();
         await journal?.prepare();
+        params.signal?.throwIfAborted();
         journal?.beginStart(reservation.idempotencyKey);
       } catch (error) {
         try {

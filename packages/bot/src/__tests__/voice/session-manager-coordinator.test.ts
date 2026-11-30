@@ -126,6 +126,23 @@ describe('VoiceSessionManager guild voice coordination', () => {
     expect(created.destroy).toHaveBeenCalledTimes(1);
   });
 
+  test('a join waits past old-channel readiness for the requested channel', async () => {
+    const reused = connection();
+    const manager = new VoiceSessionManager({
+      joinVoice: mock(() => reused) as never,
+      waitForState: async value => value
+    });
+    const requested = { ...channel, id: 'requested-channel' };
+    const pending = manager.joinChannel(requested as never);
+    await Promise.resolve();
+    expect(manager.hasSession('guild')).toBe(false);
+    reused.joinConfig.channelId = requested.id;
+    reused.emit('stateChange', reused.state, reused.state);
+    expect(await pending).toBe(reused as never);
+    expect(manager.hasSession('guild')).toBe(true);
+    await manager.leaveGuild('guild');
+  });
+
   test('committed speech session remains reusable and releases on leave', async () => {
     const created = connection();
     const joinVoice = mock(() => created);
@@ -268,7 +285,7 @@ describe('VoiceSessionManager guild voice coordination', () => {
     expect(guildVoiceCoordinator.getActiveActivity('guild')).toBeNull();
   });
 
-  test('rejects a voice connection moved during its join', async () => {
+  test('releases a voice join when its connection closes in a different channel', async () => {
     const created = connection();
     const manager = new VoiceSessionManager({
       joinVoice: mock(() => created) as never,
@@ -277,10 +294,12 @@ describe('VoiceSessionManager guild voice coordination', () => {
         return value;
       }
     });
-    await expect(manager.joinChannel(channel as never)).rejects.toThrow(
-      'Discord voice connection changed channels'
-    );
-    expect(created.destroy).toHaveBeenCalledTimes(1);
+    const pending = manager.joinChannel(channel as never);
+    await Promise.resolve();
+    created.state.status = VoiceConnectionStatus.Destroyed;
+    created.emit('stateChange', created.state, created.state);
+    await expect(pending).rejects.toThrow('Failed to connect to Discord voice');
+    expect(created.destroy).not.toHaveBeenCalled();
     expect(manager.hasSession('guild')).toBe(false);
     expect(guildVoiceCoordinator.getActiveActivity('guild')).toBeNull();
   });

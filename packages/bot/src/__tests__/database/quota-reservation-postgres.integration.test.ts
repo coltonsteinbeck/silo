@@ -1340,6 +1340,54 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   }, 30_000);
 
+  test('global reconciliation skips a locked guild without using its processing budget', async () => {
+    const pool = await openPool();
+    const locker = await pool.connect();
+    const olderGuild = randomUUID();
+    const newerGuild = randomUUID();
+    const keys = [randomUUID(), randomUUID()];
+    try {
+      for (const [index, guildId] of [olderGuild, newerGuild].entries()) {
+        await installFixture(pool, guildId, generousLimits);
+        await reserve(pool, {
+          guildId,
+          key: keys[index]!,
+          userId: 'member',
+          resource: 'images',
+          requested: 1,
+          minimum: 1
+        });
+        await pool.query(
+          `
+          UPDATE public.quota_usage_reservations
+          SET created_at = NOW() - INTERVAL '4 hours',
+              expires_at = NOW() - make_interval(hours => $2)
+          WHERE idempotency_key = $1
+        `,
+          [keys[index], 2 - index]
+        );
+      }
+      await locker.query('BEGIN');
+      await locker.query('SELECT 1 FROM public.guild_daily_usage WHERE guild_id = $1 FOR UPDATE', [
+        olderGuild
+      ]);
+      const outcome = await pool.query(
+        'SELECT * FROM public.reconcile_expired_quota_reservations(1)'
+      );
+      expect(outcome.rows[0]).toEqual({ processed: 1, committed: 0, released: 1, failed: 0 });
+      const rows = await pool.query(
+        'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+        [keys[1]]
+      );
+      expect(rows.rows).toEqual([{ status: 'released' }]);
+    } finally {
+      await locker.query('ROLLBACK');
+      locker.release();
+      await cleanupFixtures(pool, [olderGuild, newerGuild]);
+      await pool.end();
+    }
+  });
+
   test('replays pre-existing quota and managed-policy schema without losing data', async () => {
     const pool = await openPool();
     const guildId = '5'.repeat(18);

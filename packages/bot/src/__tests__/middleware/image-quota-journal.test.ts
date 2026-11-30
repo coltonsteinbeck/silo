@@ -362,3 +362,61 @@ test.each(['periodic', 'shutdown'])(
     }
   }
 );
+
+test('persists a fifth deferred outcome while all shutdown settlement workers are busy', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-provider-drain-queued-'));
+  const identity = async () => 'database';
+  const blocked = Promise.withResolvers<never>();
+  const firstBatch = Promise.withResolvers<void>();
+  let healthy = false;
+  const release = mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(async key => {
+    if (!healthy) {
+      if (release.mock.calls.length === 4) firstBatch.resolve();
+      return blocked.promise;
+    }
+    return {
+      idempotencyKey: key,
+      status: 'released',
+      reservedAmount: 1,
+      actualAmount: null,
+      usageDate: '2026-01-01',
+      idempotent: false
+    };
+  });
+  const store = {
+    recoverUnstartedProviderQuota: mock<AdminAdapter['recoverUnstartedProviderQuota']>(),
+    settleAuthorizedProviderQuota: mock<AdminAdapter['settleAuthorizedProviderQuota']>(),
+    releaseRejectedImageQuotaUsage: release,
+    recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
+    commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
+  };
+  const journal = new ProviderQuotaJournal(store, 'app', identity, directory);
+  try {
+    await journal.prepare();
+    chmodSync(directory, 0o755);
+    for (let index = 1; index <= 5; index++) {
+      expect(() =>
+        journal.recordRejected('pending-' + index, 'guild', 'user', {
+          provider: 'openai',
+          status: 404,
+          code: 'model_not_found',
+          requestId: 'req_fixture'
+        })
+      ).toThrow();
+    }
+    const controller = new AbortController();
+    const shutdown = journal.drainOnShutdown(controller.signal);
+    await firstBatch.promise;
+    expect(release).toHaveBeenCalledTimes(4);
+    chmodSync(directory, 0o700);
+    controller.abort();
+    blocked.reject(new Error('database unavailable'));
+    await shutdown;
+    healthy = true;
+    await new ProviderQuotaJournal(store, 'app', identity, directory).flush();
+    expect(release.mock.calls.some(([key]) => key === 'pending-5')).toBe(true);
+    expect(release).toHaveBeenCalledTimes(9);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

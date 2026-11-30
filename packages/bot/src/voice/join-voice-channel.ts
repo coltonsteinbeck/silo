@@ -1,32 +1,73 @@
+import { GatewayOpcodes } from 'discord.js';
 import {
   joinVoiceChannel,
+  VoiceConnectionStatus,
   type DiscordGatewayAdapterLibraryMethods,
   type VoiceConnection
 } from '@discordjs/voice';
 
+type ServerPacket = Parameters<DiscordGatewayAdapterLibraryMethods['onVoiceServerUpdate']>[0];
+type StatePacket = Parameters<DiscordGatewayAdapterLibraryMethods['onVoiceStateUpdate']>[0];
+
+const transitions = new WeakMap<VoiceConnection, { channelId: string | null }>();
+
+export function isVoiceReadyInChannel(connection: VoiceConnection, channelId: string): boolean {
+  return (
+    !transitions.get(connection)?.channelId &&
+    connection.state.status === VoiceConnectionStatus.Ready &&
+    connection.joinConfig.channelId === channelId
+  );
+}
+
 export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
   let connection: VoiceConnection | undefined;
-  let lastState:
-    Parameters<DiscordGatewayAdapterLibraryMethods['onVoiceStateUpdate']>[0] | undefined;
+  let lastState: StatePacket | undefined;
   let stateAwaitingServer = false;
   let serverAwaitingState = false;
+  let transitionServer: ServerPacket | undefined;
+  const transition = { channelId: null as string | null };
+  let createdAdapter = false;
   connection = joinVoiceChannel({
     ...options,
-    adapterCreator: methods =>
-      options.adapterCreator({
+    adapterCreator: methods => {
+      createdAdapter = true;
+      const adapter = options.adapterCreator({
         ...methods,
         onVoiceServerUpdate(packet) {
+          if (transition.channelId && lastState?.channel_id !== transition.channelId) {
+            transitionServer = packet.endpoint ? packet : undefined;
+            if (packet.endpoint) return;
+          }
+          if (transition.channelId && packet.endpoint) transition.channelId = null;
           serverAwaitingState = Boolean(packet.endpoint) && !stateAwaitingServer;
           if (packet.endpoint) stateAwaitingServer = false;
           methods.onVoiceServerUpdate(packet);
         },
         onVoiceStateUpdate(packet) {
+          if (
+            transition.channelId &&
+            packet.channel_id &&
+            packet.channel_id !== transition.channelId
+          ) {
+            return;
+          }
           const previous = lastState;
           lastState = packet;
           methods.onVoiceStateUpdate(packet);
           if (!packet.channel_id) {
+            transitionServer = undefined;
             stateAwaitingServer = false;
             serverAwaitingState = false;
+            return;
+          }
+          if (transition.channelId) {
+            stateAwaitingServer = true;
+            if (transitionServer) {
+              transition.channelId = null;
+              stateAwaitingServer = false;
+              methods.onVoiceServerUpdate(transitionServer);
+              transitionServer = undefined;
+            }
             return;
           }
           if (
@@ -35,12 +76,29 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
           )
             return;
 
-          // Consume each pair once. A state-first move waits for a new server packet.
+          // Discord can also change the voice server without a requested move.
           if (serverAwaitingState) connection?.configureNetworking();
           stateAwaitingServer = !serverAwaitingState;
           serverAwaitingState = false;
         }
-      })
+      });
+      return {
+        ...adapter,
+        sendPayload(payload) {
+          if (
+            payload.op === GatewayOpcodes.VoiceStateUpdate &&
+            payload.d.channel_id !== lastState?.channel_id
+          ) {
+            transition.channelId = payload.d.channel_id;
+            transitionServer = undefined;
+            stateAwaitingServer = false;
+            serverAwaitingState = false;
+          }
+          return adapter.sendPayload(payload);
+        }
+      };
+    }
   });
+  if (createdAdapter) transitions.set(connection, transition);
   return connection;
 };

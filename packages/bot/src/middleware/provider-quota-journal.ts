@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -77,8 +78,8 @@ export class ProviderQuotaJournal {
     db.close();
   }
 
-  private open(path: string) {
-    const db = openLocalQuotaJournal(path);
+  private open(path: string, waitForWriter?: boolean) {
+    const db = openLocalQuotaJournal(path, waitForWriter);
     try {
       db.exec(`
         CREATE TABLE IF NOT EXISTS rejections (
@@ -193,9 +194,9 @@ export class ProviderQuotaJournal {
     }
   }
 
-  private persist(row: TerminalQuotaOutcome): void {
+  private persist(row: TerminalQuotaOutcome, waitForWriter?: boolean): void {
     if (!this.path) throw new Error('Provider quota journal was not prepared');
-    const db = openLocalQuotaJournal(this.path);
+    const db = openLocalQuotaJournal(this.path, waitForWriter);
     try {
       db.transaction(() => {
         if (row.kind === 'actual') {
@@ -218,10 +219,10 @@ export class ProviderQuotaJournal {
     }
   }
 
-  acknowledge(key: string, outcome: ImageOutcome): void {
+  acknowledge(key: string, outcome: ImageOutcome, waitForWriter = true): void {
     if (this.deferred.get(key)?.kind === outcome) this.deferred.delete(key);
     if (!this.path || !existsSync(this.path)) return;
-    const db = openLocalQuotaJournal(this.path);
+    const db = openLocalQuotaJournal(this.path, waitForWriter);
     try {
       db.transaction(() => {
         db.run(deleteOutcome[outcome], [key]);
@@ -252,7 +253,7 @@ export class ProviderQuotaJournal {
   async drainOnShutdown(signal: AbortSignal): Promise<void> {
     this.closing = true;
     if (signal.aborted) return;
-    const retryDisk = () => this.persistSettlingOutcomes();
+    const retryDisk = () => this.persistDeferredToDisk();
     retryDisk();
     const timer = setInterval(retryDisk, 100);
     timer.unref();
@@ -271,17 +272,18 @@ export class ProviderQuotaJournal {
     }
   }
 
-  private persistSettlingOutcomes(): void {
-    // Keep one PostgreSQL owner. A restored disk can still preserve the
-    // outcome while that owner is waiting for PostgreSQL.
-    for (const key of this.settlingDeferred) {
-      const row = this.deferred.get(key);
-      if (!row) continue;
+  private persistDeferredToDisk(): void {
+    // Disk recovery is independent of PostgreSQL ownership and can save keys
+    // whose database settlement has not started. Rotate failures across sweeps.
+    const deadline = performance.now() + 20;
+    for (const [key, row] of [...this.deferred]) {
+      if (performance.now() >= deadline) break;
       try {
-        this.persist(row);
+        this.persist(row, false);
         this.deferred.delete(key);
       } catch {
-        // The existing settlement still owns this outcome.
+        this.deferred.delete(key);
+        this.deferred.set(key, row);
       }
     }
   }
@@ -296,7 +298,7 @@ export class ProviderQuotaJournal {
         if (closingSignal) logger.info('No provider quota journal requires replay');
         return;
       }
-      const db = this.open(path);
+      const db = this.open(path, !closingSignal);
       try {
         const pending = db
           .query<PendingQuotaOutcome, [number, string, number]>(
@@ -417,10 +419,10 @@ export class ProviderQuotaJournal {
           this.settlingDeferred.add(key);
           try {
             try {
-              this.persist(row);
+              this.persist(row, !drain);
             } catch {
               await this.settle(row);
-              this.acknowledge(key, row.kind);
+              this.acknowledge(key, row.kind, !drain);
             }
             if (this.deferred.get(key) === row) this.deferred.delete(key);
           } catch {

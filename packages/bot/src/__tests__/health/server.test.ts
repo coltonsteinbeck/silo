@@ -18,7 +18,10 @@ function buildHealth(status: 'healthy' | 'unhealthy') {
   };
 }
 
-function createHealthServer(statuses: Array<'healthy' | 'unhealthy'>) {
+function createHealthServer(
+  statuses: Array<'healthy' | 'unhealthy'>,
+  discordNotificationsEnabled = true
+) {
   let index = 0;
   const client = {
     isReady: () => true,
@@ -29,7 +32,14 @@ function createHealthServer(statuses: Array<'healthy' | 'unhealthy'>) {
     pool: {},
     healthCheck: async () => true
   };
-  const server = new HealthServer(client as never, db as never);
+  const server = new HealthServer(
+    client as never,
+    db as never,
+    undefined,
+    undefined,
+    undefined,
+    discordNotificationsEnabled
+  );
   const notifyDiscordChannels = mock(async () => {});
 
   (server as unknown as { startTime: number }).startTime = Date.now() - 5 * 60_000;
@@ -161,15 +171,13 @@ describe('HealthServer Discord health notifications', () => {
     expect(notifyDiscordChannels).toHaveBeenNthCalledWith(2, 'healthy');
   });
 
-  test('starts the shutdown notification without waiting for Discord', async () => {
-    const { server, notifyDiscordChannels } = createHealthServer(['healthy']);
-    const notification = Promise.withResolvers<void>();
-    notifyDiscordChannels.mockReturnValue(notification.promise);
-    try {
-      await server.stop();
-      expect(notifyDiscordChannels).toHaveBeenCalledWith('shutdown');
-    } finally {
-      notification.resolve();
-    }
+  test.each([true, false])('honors the Discord shutdown notification policy: %s', async enabled => {
+    const { server, notifyDiscordChannels } = createHealthServer(['healthy'], enabled);
+    const signal = new AbortController().signal;
+    await server.stop();
+    expect(notifyDiscordChannels).not.toHaveBeenCalled();
+    await server.notifyShutdown(signal);
+    if (enabled) expect(notifyDiscordChannels).toHaveBeenCalledWith('shutdown', signal);
+    else expect(notifyDiscordChannels).not.toHaveBeenCalled();
   });
 });

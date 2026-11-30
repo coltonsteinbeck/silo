@@ -29,7 +29,7 @@ describe('shutdownApplication', () => {
     const exit = mock((() => undefined) as (code?: number) => never);
     const drainQuota = mock(async (signal: AbortSignal) => {
       expect(signal.aborted).toBe(false);
-      expect(destroy).toHaveBeenCalledTimes(1);
+      expect(destroy).not.toHaveBeenCalled();
       expect(disconnect).not.toHaveBeenCalled();
     });
 
@@ -37,7 +37,7 @@ describe('shutdownApplication', () => {
       signal: 'SIGTERM',
       client: { destroy } as never,
       db: { disconnect } as never,
-      healthServer: { stop } as never,
+      healthServer: { stop, notifyShutdown: async () => {} } as never,
       releaseProcessLock,
       releaseRuntimeLease,
       shutdownTracing,
@@ -71,7 +71,7 @@ describe('shutdownApplication', () => {
       signal: 'SIGTERM',
       client: { destroy: async () => {} } as never,
       db: { disconnect } as never,
-      healthServer: { stop: async () => {} } as never,
+      healthServer: { stop: async () => {}, notifyShutdown: async () => {} } as never,
       releaseProcessLock: null,
       releaseRuntimeLease,
       shutdownTracing: async () => {},
@@ -90,5 +90,29 @@ describe('shutdownApplication', () => {
     );
     settled.resolve();
     closed.resolve();
+  });
+
+  test('settles quota while a shutdown notification uses Discord', async () => {
+    const pending = Promise.withResolvers<void>();
+    const notifyShutdown = mock(() => pending.promise);
+    const destroy = mock(() => {});
+    const drainQuota = mock(async () => {
+      expect(notifyShutdown).toHaveBeenCalledTimes(1);
+      expect(destroy).not.toHaveBeenCalled();
+      pending.resolve();
+    });
+    await shutdownApplication({
+      signal: 'SIGTERM',
+      client: { destroy } as never,
+      db: { disconnect: async () => {} } as never,
+      healthServer: { stop: async () => {}, notifyShutdown } as never,
+      releaseProcessLock: null,
+      shutdownTracing: async () => {},
+      drainQuota,
+      log: createLogger(),
+      exit: (() => undefined) as never
+    });
+    expect(drainQuota).toHaveBeenCalledTimes(1);
+    expect(destroy).toHaveBeenCalledTimes(1);
   });
 });

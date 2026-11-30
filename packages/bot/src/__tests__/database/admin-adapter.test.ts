@@ -202,6 +202,34 @@ describe('AdminAdapter cost helpers', () => {
     expect(await adapter.calculateEventCost(request)).toBeNull();
   });
 
+  test('keeps image analytics when pricing fails and narrows metadata counts on read', async () => {
+    pool.query.mockRejectedValueOnce(new Error('pricing unavailable'));
+    await adapter.logEvent({
+      guildId: 'guild-1',
+      userId: 'user-1',
+      eventType: 'provider_usage',
+      command: 'image_generation',
+      provider: 'openai',
+      imageInputTokens: 0,
+      success: true
+    });
+    expect(pool.query.mock.calls[1]?.[1]?.[13]).toBeNull();
+    expect(JSON.parse(String(pool.query.mock.calls[1]?.[1]?.[12]))).toEqual({
+      imageInputTokens: 0
+    });
+    const created_at = new Date().toISOString();
+    pool.query.mockResolvedValueOnce({
+      rowCount: 2,
+      rows: [
+        { metadata: { imageInputTokens: 'invalid' }, created_at },
+        { metadata: { imageInputTokens: 0 }, created_at }
+      ]
+    });
+    expect(
+      (await adapter.getAnalytics('guild-1', new Date())).map(event => event.imageInputTokens)
+    ).toEqual([undefined, 0]);
+  });
+
   test('getGuildCostAggregate uses duration_ms for voice minute aggregation', async () => {
     pool._setQueryResults([
       {

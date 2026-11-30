@@ -25,6 +25,11 @@ export interface AgentMediaResult {
 export interface AgentToolExecutionContext {
   registry: ProviderRegistry;
   preferredProviderName: string;
+  onImageUsage?: (
+    provider: string,
+    model: string | undefined,
+    usage: ImageGenerationResponse['imageUsage']
+  ) => void;
   referenceImages?: string[];
   signal?: AbortSignal;
   quota?: {
@@ -97,7 +102,7 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
     const dispatch = provider.prepareImage
       ? await provider.prepareImage(prompt, options)
       : () => provider.generateImage(prompt, options);
-    return { dispatch, prompt, model };
+    return { dispatch, prompt, model, provider: provider.name };
   };
   type PreparedImage = Awaited<ReturnType<typeof prepareImage>>;
 
@@ -116,8 +121,10 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
       }
 
       if (request.name === 'image_generation') {
-        const { dispatch, prompt, model } = preparedImage ?? (await prepareImage(request));
+        const { dispatch, prompt, model, provider } =
+          preparedImage ?? (await prepareImage(request));
         const result = await dispatch();
+        context.onImageUsage?.(provider, result.model || model || undefined, result.imageUsage);
         context.signal?.throwIfAborted();
 
         if (result.moderationPassed === false) {

@@ -33,6 +33,35 @@ describe('QuotaReservationReconciler', () => {
       stop.mockRestore();
     }
   });
+  test.each([false, true])(
+    'a restart queues one pass after the previous one, aborted %s',
+    async aborted => {
+      const gate = Promise.withResolvers<void>();
+      const settled = { processed: 0, committed: 0, released: 0, failed: 0 };
+      const reconcile = mock(async () => settled).mockImplementationOnce(async () => {
+        await gate.promise;
+        return settled;
+      });
+      const reconciler = new QuotaReservationReconciler({
+        reconcileQuotaUsageReservations: reconcile,
+        getQuotaReservationBacklog: async () => ({
+          reserved: 0,
+          attempted: 0,
+          staleAttempted: 0,
+          oldestAttemptedSeconds: 0
+        })
+      });
+      const first = reconciler.runOnce();
+      const controller = new AbortController();
+      reconciler.start(controller.signal);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      if (aborted) controller.abort();
+      gate.resolve();
+      await first;
+      expect(reconcile).toHaveBeenCalledTimes(aborted ? 1 : 2);
+      reconciler.stop();
+    }
+  );
   test('runs a bounded batch and reads aggregate backlog only', async () => {
     const reconcileQuotaUsageReservations = mock(async () => ({
       processed: 1,

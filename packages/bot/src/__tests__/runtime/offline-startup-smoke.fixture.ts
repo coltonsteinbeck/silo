@@ -158,6 +158,8 @@ mock.module(source('health/server.ts'), () => ({
     async start() {
       calls.push('health-start-mocked');
     }
+    async stop() {}
+    async notifyShutdown() {}
   }
 }));
 mock.module(source('services/cost-aggregator.ts'), () => ({

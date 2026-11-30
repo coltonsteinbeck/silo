@@ -6,7 +6,7 @@ import {
   VoiceConnectionStatus,
   type DiscordGatewayAdapterLibraryMethods
 } from '@discordjs/voice';
-import { joinSiloVoiceChannel } from '../../voice/join-voice-channel';
+import { isVoiceReadyInChannel, joinSiloVoiceChannel } from '../../voice/join-voice-channel';
 
 test.each(['server-first', 'state-first', 'replacement-server-first'])(
   'voice starts the handshake with %s gateway packets',
@@ -96,6 +96,25 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
         connectionOptions: {
           endpoint: 'moved-voice.example.invalid',
           sessionId: 'moved-fixture-session'
+        }
+      });
+
+      connection.rejoin({ channelId: '5', selfDeaf: true, selfMute: false });
+      serverUpdate('requested-move.example.invalid');
+      expect(openSocket).toHaveBeenCalledTimes(4);
+      expect(isVoiceReadyInChannel(connection, '5')).toBe(false);
+      stateUpdate('old-state', '4');
+      expect(openSocket).toHaveBeenCalledTimes(4);
+      stateUpdate('requested-session', '5');
+      expect(openSocket).toHaveBeenCalledTimes(5);
+      const requested = connection.state;
+      if (requested.status !== VoiceConnectionStatus.Connecting)
+        throw new Error('Expected requested move');
+      expect(requested.networking.state).toMatchObject({
+        connectionOptions: {
+          endpoint: 'requested-move.example.invalid',
+          sessionId: 'requested-session',
+          channelId: '5'
         }
       });
     } finally {

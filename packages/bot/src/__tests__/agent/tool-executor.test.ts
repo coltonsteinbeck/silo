@@ -146,6 +146,30 @@ describe('createProviderToolExecutor', () => {
   });
 });
 
+test('reports image counters from the provider that generated the agent image', async () => {
+  const usage = { inputTokens: 24, imageInputTokens: 18, outputTokens: 400 };
+  const onImageUsage = mock();
+  const executor = createProviderToolExecutor({
+    registry: {
+      getImageProvider: () => ({
+        name: 'openai',
+        generateImage: async () => ({
+          url: 'https://example.test/image',
+          model: 'image-snapshot',
+          imageUsage: usage
+        })
+      }),
+      getConfiguredImageModel: () => 'image-model'
+    } as never,
+    preferredProviderName: 'xai',
+    onImageUsage
+  });
+  expect((await executor({ name: 'image_generation', input: { prompt: 'a scene' } })).status).toBe(
+    'success'
+  );
+  expect(onImageUsage).toHaveBeenCalledWith('openai', 'image-snapshot', usage);
+});
+
 for (const name of ['image_generation', 'video_generation'] as const) {
   test(`${name} propagates cancellation and discards a late media result`, async () => {
     const controller = new AbortController();
