@@ -135,6 +135,39 @@ describe('Realtime GA session', () => {
     await session.disconnect();
   });
 
+  test('Discord silence leaves the greeting pending and real audio removes its prompt', async () => {
+    const { session, internal, sent } = setup();
+    const safety = spyOn(promptSafety, 'evaluatePromptSafety').mockResolvedValue({
+      allowed: true
+    } as never);
+    try {
+      await internal.sendTextGuarded('Startup fixture', true);
+      const item = sent.find(message => message.type === 'conversation.item.create')?.item;
+      expect(item?.id).toMatch(/^item_/);
+      const stream = new PassThrough();
+      internal.connection = { receiver: { subscribe: () => stream } };
+      internal.startRecording();
+      const afterRequest = sent.length;
+      stream.write(Buffer.from([0xf8, 0xff, 0xfe]));
+      expect(sent.slice(afterRequest).map(message => message.type)).toEqual([
+        'input_audio_buffer.append'
+      ]);
+      expect(internal.sentUserAudio).toBe(false);
+
+      const encoder = new OpusEncoder(48000, 2);
+      const pcm = Buffer.alloc(3840);
+      for (let offset = 0; offset < pcm.length; offset += 2)
+        pcm.writeInt16LE(Math.round(8000 * Math.sin(offset / 20)), offset);
+      stream.write(encoder.encode(pcm));
+      expect(sent).toContainEqual({ type: 'conversation.item.delete', item_id: item.id });
+      expect(internal.sentUserAudio).toBe(true);
+      stream.destroy();
+    } finally {
+      safety.mockRestore();
+      await session.disconnect();
+    }
+  });
+
   test.each(['stale', 'empty'])('deletes %s unapproved input from provider history', async kind => {
     const { session, internal, sent, event } = setup();
     internal.latestInputItemId = 'current';

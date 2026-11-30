@@ -8,7 +8,11 @@ import { join } from 'node:path';
 import { logger } from '@silo/core';
 import type { ClientConfig } from 'pg';
 import type { AdminAdapter } from '../database/admin-adapter';
-import { openLocalQuotaJournal } from '../database/local-quota-journal';
+import {
+  isRetryableQuotaJournalError,
+  openLocalQuotaJournal,
+  retryQuotaJournalWrites
+} from '../database/local-quota-journal';
 import type { TerminalQuotaOutcome } from '../middleware/provider-quota-journal';
 
 const RETRY_INTERVAL_MS = 60_000;
@@ -153,7 +157,7 @@ export class VoiceQuotaJournal {
     this.active.delete(key);
   }
 
-  record(reservationKey: string, minutes: number, waitForWriter = true): void {
+  record(reservationKey: string, minutes: number, waitForWriter = true): boolean {
     const retained = this.unjournaled.get(reservationKey);
     if (retained !== undefined && retained !== minutes) {
       throw new ConflictingMeasurement('Conflicting terminal voice quota amount');
@@ -164,6 +168,7 @@ export class VoiceQuotaJournal {
       this.write(reservationKey, minutes, waitForWriter);
       this.unjournaled.delete(reservationKey);
       this.ownedMeasurements.delete(reservationKey);
+      return false;
     } catch (error) {
       if (error instanceof ConflictingMeasurement) {
         this.unjournaled.delete(reservationKey);
@@ -173,6 +178,7 @@ export class VoiceQuotaJournal {
       logger.warn('Voice quota measurement is waiting for journal storage', {
         errorType: error instanceof Error ? error.name : 'unknown'
       });
+      return isRetryableQuotaJournalError(error);
     }
   }
 
@@ -303,14 +309,15 @@ export class VoiceQuotaJournal {
     }
   }
 
-  private retryJournalWrite(key: string, minutes: number): void {
-    if (this.unjournaled.get(key) !== minutes) return;
+  private retryJournalWrite(key: string, minutes: number): boolean {
+    if (this.unjournaled.get(key) !== minutes) return false;
     try {
-      this.record(key, minutes, false);
+      return this.record(key, minutes, false);
     } catch (error) {
       logger.warn('Voice quota measurement conflicts with journal storage', {
         errorType: error instanceof Error ? error.name : 'unknown'
       });
+      return false;
     }
   }
 
@@ -479,10 +486,14 @@ export class VoiceQuotaJournal {
   }
 
   retryDeferredPersistenceOnLeaseLoss(deadlineMs: number): void {
-    for (const [key, minutes] of this.unjournaled) {
-      if (performance.now() >= deadlineMs) return;
-      if (this.ownedMeasurements.has(key)) this.retryJournalWrite(key, minutes);
-    }
+    retryQuotaJournalWrites(deadlineMs, () => {
+      let retry = false;
+      for (const [key, minutes] of this.unjournaled) {
+        if (performance.now() >= deadlineMs) break;
+        if (this.ownedMeasurements.has(key) && this.retryJournalWrite(key, minutes)) retry = true;
+      }
+      return retry;
+    });
   }
 
   finishOnLeaseLoss(settle: (measurements: [string, number][]) => void): void {

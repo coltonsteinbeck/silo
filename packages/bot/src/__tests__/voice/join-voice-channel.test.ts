@@ -14,6 +14,7 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
     const guildId = '1';
     const channelId = '2';
     const destroyAdapter = mock(() => {});
+    const sendPayload = mock(() => true);
     const makeSocket = () => Object.assign(new EventEmitter(), { destroy: mock(() => {}) });
     const openSocket = spyOn(
       Networking.prototype as unknown as { createWebSocket: typeof makeSocket },
@@ -25,13 +26,21 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       channelId,
       adapterCreator: methods => {
         adapter = methods;
-        return { destroy: destroyAdapter, sendPayload: () => true };
+        return { destroy: destroyAdapter, sendPayload };
       }
     });
 
     try {
       if (!adapter) throw new Error('Voice adapter was not initialized');
       const voiceAdapter = adapter;
+      const requestChannel = (target: string) =>
+        joinSiloVoiceChannel({
+          guildId,
+          channelId: target,
+          adapterCreator: () => {
+            throw new Error('Expected to reuse the voice adapter');
+          }
+        });
       const serverUpdate = (endpoint: string | null = 'voice.example.invalid') =>
         voiceAdapter.onVoiceServerUpdate({
           guild_id: guildId,
@@ -99,7 +108,7 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
         }
       });
 
-      connection.rejoin({ channelId: '5', selfDeaf: true, selfMute: false });
+      requestChannel('5');
       serverUpdate('requested-move.example.invalid');
       expect(openSocket).toHaveBeenCalledTimes(4);
       expect(isVoiceReadyInChannel(connection, '5')).toBe(false);
@@ -126,8 +135,8 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       serverUpdate('channel-six.example.invalid');
       expect(openSocket).toHaveBeenCalledTimes(7);
 
-      connection.rejoin({ channelId: '7', selfDeaf: true, selfMute: false });
-      connection.rejoin({ channelId: '6', selfDeaf: true, selfMute: false });
+      requestChannel('7');
+      requestChannel('6');
       serverUpdate('return-to-six.example.invalid');
       stateUpdate('superseded-session', '7');
       expect(openSocket).toHaveBeenCalledTimes(7);
@@ -168,11 +177,11 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
           }
         }
       });
-      connection.rejoin({ channelId: '7', selfDeaf: true, selfMute: false });
+      requestChannel('7');
       stateUpdate('stale-attempt-session', '7');
       serverUpdate(null);
       expect(connection.state).toHaveProperty('status', VoiceConnectionStatus.Disconnected);
-      connection.rejoin({ channelId: '7', selfDeaf: true, selfMute: false });
+      requestChannel('7');
       serverUpdate('fresh-attempt.example.invalid');
       expect(openSocket).toHaveBeenCalledTimes(9);
       stateUpdate('fresh-attempt-session', '7');
@@ -181,7 +190,7 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
         networking: { state: { connectionOptions: { sessionId: 'fresh-attempt-session' } } }
       });
 
-      connection.rejoin({ channelId: '8', selfDeaf: true, selfMute: false });
+      requestChannel('8');
       stateUpdate('state-first-session', '8');
       serverUpdate(null);
       serverUpdate('state-first.example.invalid');
@@ -209,8 +218,31 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       connection.state = { ...newTransport, status: VoiceConnectionStatus.Ready };
       expect(isVoiceReadyInChannel(connection, '9')).toBe(true);
 
+      serverUpdate('completed-failover.example.invalid');
+      const failover = getVoiceConnection(guildId)?.state;
+      if (failover?.status !== VoiceConnectionStatus.Connecting)
+        throw new Error('Expected failover handshake');
+      connection.state = { ...failover, status: VoiceConnectionStatus.Ready };
+      const handshakes = openSocket.mock.calls.length;
+      stateUpdate('later-move', '10');
+      expect(openSocket).toHaveBeenCalledTimes(handshakes);
+      serverUpdate('channel-ten.example.invalid');
+      expect(openSocket).toHaveBeenCalledTimes(handshakes + 1);
+
+      requestChannel('11');
+      const sentForSuccessor = sendPayload.mock.calls.length;
+      (connection as unknown as { onNetworkingClose: (code: number) => void }).onNetworkingClose(
+        4006
+      );
+      expect(sendPayload).toHaveBeenCalledTimes(sentForSuccessor);
+      serverUpdate('successor.example.invalid');
+      stateUpdate('successor', '11');
+      expect(connection.state).toMatchObject({
+        networking: { state: { connectionOptions: { channelId: '11', sessionId: 'successor' } } }
+      });
+
       stateUpdate('unsolicited-move', null);
-      expect(isVoiceReadyInChannel(connection, '9')).toBe(false);
+      expect(isVoiceReadyInChannel(connection, '11')).toBe(false);
     } finally {
       openSocket.mockRestore();
       connection.destroy();

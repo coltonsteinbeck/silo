@@ -1630,7 +1630,7 @@ export class AdminAdapter {
     key: string
   ): Promise<'settled' | 'pending' | 'unverified_image' | 'unexpected_resource'> {
     const query = {
-      text: `SELECT status, resource, reserved_amount, reported_actual_amount,
+      text: `SELECT status, resource, reported_actual_amount,
                     expires_at <= NOW() AS expired
                FROM public.quota_usage_reservations WHERE idempotency_key = $1`,
       values: [key],
@@ -1639,7 +1639,6 @@ export class AdminAdapter {
     const result = await this.pool.query<{
       status: QuotaReservationLifecycleRow['status'];
       resource: QuotaUsageResource;
-      reserved_amount: number;
       reported_actual_amount: number | null;
       expired: boolean;
     }>(query);
@@ -1652,11 +1651,13 @@ export class AdminAdapter {
     if (reservation.resource === 'images' && reservation.reported_actual_amount === null) {
       return 'unverified_image';
     }
-    const settlement = await this.commitQuotaUsage(
-      key,
-      reservation.reported_actual_amount ?? reservation.reserved_amount
-    );
-    if (settlement.status !== 'committed')
+    // A terminal SQLite measurement can arrive during this query or a lease handoff.
+    if (reservation.reported_actual_amount === null) return 'pending';
+    const settlement = await this.commitQuotaUsage(key, reservation.reported_actual_amount);
+    if (
+      settlement.status !== 'committed' ||
+      settlement.actualAmount !== reservation.reported_actual_amount
+    )
       throw new Error('Authorized provider quota did not settle');
     return 'settled';
   }

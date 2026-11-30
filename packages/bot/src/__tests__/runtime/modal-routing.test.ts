@@ -100,7 +100,10 @@ test.each(['permission revoked', 'member left', 'runtime stopped'])(
     expect(readPrompt).toHaveBeenCalledTimes(1);
     expect(fetchMember).toHaveBeenCalledTimes(2);
     expect(setSystemPrompt).not.toHaveBeenCalled();
-    if (change === 'runtime stopped') expect(reply).not.toHaveBeenCalled();
+    if (change === 'runtime stopped')
+      expect(reply).toHaveBeenCalledWith(
+        expect.objectContaining({ content: expect.stringContaining('stopped before saving') })
+      );
     else
       expect(reply).toHaveBeenCalledWith(
         expect.objectContaining({ content: expect.stringContaining('current server admin') })

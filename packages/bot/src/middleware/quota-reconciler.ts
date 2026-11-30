@@ -43,13 +43,23 @@ export class QuotaReservationReconciler {
     this.running = true;
     try {
       const after = this.cursor;
-      const { cursor, ...settled } = await this.store.reconcileQuotaUsageReservations(
-        after ? 90 : 100,
-        {
+      const page = await this.store
+        .reconcileQuotaUsageReservations(after ? 90 : 100, {
           guildId: this.guildId,
           after
-        }
-      );
+        })
+        .catch(error => {
+          this.logFailure(error);
+          return undefined;
+        });
+      if (!page && !after) return;
+      const { cursor, ...settled } = page ?? {
+        cursor: after,
+        processed: 0,
+        committed: 0,
+        released: 0,
+        failed: 0
+      };
       this.cursor = cursor;
       if (signal?.aborted) return;
       if (after) {
@@ -75,15 +85,19 @@ export class QuotaReservationReconciler {
         logger.info('Quota reservation settlement', summary);
       }
     } catch (error) {
-      logger.error('Quota reservation reconciliation failed', {
-        event: 'quota_reservation_reconciliation_failed',
-        errorType: error instanceof Error ? error.name : 'unknown'
-      });
+      this.logFailure(error);
     } finally {
       this.running = false;
       const pending = this.pendingStart;
       this.pendingStart = undefined;
       if (pending) void this.runOnce(pending);
     }
+  }
+
+  private logFailure(error: unknown): void {
+    logger.error('Quota reservation reconciliation failed', {
+      event: 'quota_reservation_reconciliation_failed',
+      errorType: error instanceof Error ? error.name : 'unknown'
+    });
   }
 }

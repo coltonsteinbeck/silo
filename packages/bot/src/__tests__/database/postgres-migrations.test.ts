@@ -36,17 +36,17 @@ describe('PostgresAdapter migrations', () => {
     const directory = mkdtempSync(join(tmpdir(), 'silo-migration-baseline-'));
     const adapter = new PostgresAdapter('postgresql://fixture:fixture@example.invalid/test_db');
     const query = mock(async (sql: string) => {
-      if (sql.includes('FROM information_schema.columns')) {
+      if (sql.includes('FROM pg_namespace ns'))
         return {
           rows: [
             {
               table_schema: 'supabase_migrations',
               table_name: 'migrations',
-              column_name: 'version'
+              column_name: 'version',
+              readable: true
             }
           ]
         };
-      }
       if (sql.includes('AS migration_key')) return { rows: [{ migration_key: 'unrelated' }] };
       if (sql.includes('AS user_memory')) {
         return { rows: [{ user_memory: 'user_memory', server_memory: 'server_memory' }] };
@@ -75,6 +75,57 @@ describe('PostgresAdapter migrations', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  test.each([true, false])(
+    'an unreadable secondary ledger matters only while migrations are pending (complete %s)',
+    async complete => {
+      const directory = mkdtempSync(join(tmpdir(), 'silo-migration-ledgers-'));
+      const adapter = new PostgresAdapter('postgresql://fixture:fixture@example.invalid/test_db');
+      const migration = '999_forward.sql';
+      const query = mock(async (sql: string, values: string[] = []) => {
+        if (sql.includes('FROM pg_namespace ns')) {
+          const table_schema = values[0];
+          const publicLedger = table_schema === 'public';
+          return {
+            rows: [
+              {
+                table_schema,
+                table_name: 'schema_migrations',
+                column_name: publicLedger ? 'filename' : 'version',
+                readable: publicLedger
+              }
+            ]
+          };
+        }
+        if (sql.includes('AS migration_key'))
+          return { rows: complete ? [{ migration_key: migration }] : [] };
+        return { rows: [] };
+      });
+      try {
+        writeFileSync(join(directory, migration), 'PENDING SQL');
+        const fixture = adapter as any;
+        fixture.resolveMigrationsDir = () => directory;
+        fixture.prepareMigrationTracker = async () => false;
+        fixture.assertControlTableSecurity = async () => {};
+        fixture.pool.connect = async () => ({ query, release: () => {} });
+        if (complete) {
+          await fixture.runMigrations();
+          expect(query.mock.calls.some(([, args]) => args?.[0] === 'supabase_migrations')).toBe(
+            false
+          );
+          expect(adapter.getLastMigrationSummary()).toMatchObject({ applied: 0, skipped: 1 });
+        } else {
+          await expect(fixture.runMigrations()).rejects.toThrow(
+            'Cannot read the supabase_migrations migration ledger'
+          );
+          expect(query).not.toHaveBeenCalledWith('PENDING SQL');
+        }
+      } finally {
+        await adapter.disconnect();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  );
 
   test.each([false, true])(
     'the legacy image rewrite and retry scope share one transaction (%s failure)',

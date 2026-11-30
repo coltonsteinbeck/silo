@@ -33,6 +33,7 @@ const BOT_VOICE_UNAVAILABLE =
   'Silo needs View Channel, Connect, and Speak permissions and must be unmuted and undeafened.';
 const REQUESTER_VOICE_UNAVAILABLE =
   'Ask a moderator to remove your server mute or deafen before using /speak.';
+const REQUESTER_VOICE_MUTED = 'Unmute and undeafen yourself in Discord before using /speak.';
 class VoiceParticipationError extends Error {}
 
 export class SpeakCommand implements Command {
@@ -115,7 +116,11 @@ export class SpeakCommand implements Command {
     const hasChannelAccess = () =>
       member.voice.channelId === voiceChannel.id &&
       voiceChannel.permissionsFor(interaction.user)?.has(VOICE_PARTICIPATION_PERMISSIONS);
-    const requesterCanSpeakAndHear = () => !member.voice.serverMute && !member.voice.serverDeaf;
+    const requesterVoiceError = () => {
+      if (member.voice.serverMute || member.voice.serverDeaf) return REQUESTER_VOICE_UNAVAILABLE;
+      if (member.voice.selfMute || member.voice.selfDeaf) return REQUESTER_VOICE_MUTED;
+      return null;
+    };
     const botCanParticipate = () => {
       const bot = voiceChannel.guild.members.me;
       return Boolean(
@@ -138,8 +143,9 @@ export class SpeakCommand implements Command {
       });
       return;
     }
-    if (!requesterCanSpeakAndHear()) {
-      await interaction.editReply({ content: REQUESTER_VOICE_UNAVAILABLE });
+    const requesterUnavailable = requesterVoiceError();
+    if (requesterUnavailable) {
+      await interaction.editReply({ content: requesterUnavailable });
       return;
     }
     if (!botCanParticipate()) {
@@ -148,8 +154,8 @@ export class SpeakCommand implements Command {
     }
     const requireParticipation = () => {
       requireChannelAccess();
-      if (!requesterCanSpeakAndHear())
-        throw new VoiceParticipationError(REQUESTER_VOICE_UNAVAILABLE);
+      const voiceError = requesterVoiceError();
+      if (voiceError) throw new VoiceParticipationError(voiceError);
       if (!botCanParticipate()) throw new VoiceParticipationError(BOT_VOICE_UNAVAILABLE);
     };
 
@@ -315,7 +321,7 @@ export class SpeakCommand implements Command {
     const canGreet = () =>
       voiceSessionManager.isReadyForSpeaker(guildId, userId, session) &&
       hasChannelAccess() &&
-      requesterCanSpeakAndHear() &&
+      !requesterVoiceError() &&
       botCanParticipate();
     const stopUnconfirmed = () =>
       voiceSessionManager.stopSpeaking(guildId, userId, session).catch(error =>

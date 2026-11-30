@@ -498,7 +498,12 @@ export async function handleModalSubmit(
         await denyEdit();
         return;
       }
-      if (signal?.aborted) return;
+      if (signal?.aborted) {
+        await interaction
+          .editReply({ content: 'Silo stopped before saving the prompt. Please retry shortly.' })
+          .catch(() => undefined);
+        return;
+      }
       await adminDb.setSystemPrompt(guild.id, sanitizedPrompt || null, {
         forVoice,
         enabled: true,
@@ -732,8 +737,10 @@ export async function startBot(): Promise<void> {
 
   // Initialize health server
   let scopedReady = commandSyncMode === 'legacy';
+  const pendingSpeakCommands = new Set<Promise<void>>();
   const drainQuota = async (signal: AbortSignal, deadlineMs: number) => {
     await Promise.all([
+      Promise.allSettled([...pendingSpeakCommands]),
       voiceQuotaJournal?.drainOnShutdown(signal, deadlineMs),
       providerQuotaJournal?.drainOnShutdown(signal)
     ]);
@@ -1064,8 +1071,12 @@ export async function startBot(): Promise<void> {
           });
         }
 
+        let execution: Promise<void> | undefined;
         try {
-          await executeCommandWithAnalytics(command, interaction, adminDb);
+          if (!admitsEvent(interaction.guildId)) return;
+          execution = executeCommandWithAnalytics(command, interaction, adminDb);
+          if (interaction.commandName === 'speak') pendingSpeakCommands.add(execution);
+          await execution;
         } catch (error) {
           logger.error(`Error executing ${interaction.commandName}:`, error);
           const reply: InteractionReplyOptions = {
@@ -1079,6 +1090,8 @@ export async function startBot(): Promise<void> {
           } else {
             await interaction.reply(reply);
           }
+        } finally {
+          if (execution) pendingSpeakCommands.delete(execution);
         }
       }
     );
@@ -3370,7 +3383,9 @@ export async function startBot(): Promise<void> {
 
           const deliverySafeguardsEnabled = await areGuildSafeguardsEnabled(guildId);
           if (deliverySafeguardsEnabled && !allowMildAssistantProfanity) {
-            const scrubbed = sanitizeAssistantProfanity(responseContent);
+            const scrubbed = sanitizeAssistantProfanity(responseContent, {
+              preserveUrls: generationSource === 'current_status_search'
+            });
             if (scrubbed.changed) {
               logger.info('Scrubbed mild profanity from assistant output', {
                 guildId,
@@ -3838,23 +3853,29 @@ export async function startBot(): Promise<void> {
     logger.error('Discord client error:', error);
   });
 
-  // Cleanup expired memories periodically
-  setInterval(
-    async () => {
-      try {
-        const [count] = await Promise.all([
-          db.cleanupExpiredMemories(),
-          db.cleanupAssistantMessageIngress()
-        ]);
-        if (count > 0) {
-          logger.info(`Cleaned up ${count} expired memories`);
+  // These cleanup queries cover every guild in the database.
+  if (commandSyncMode === 'legacy') {
+    const cleanupTimer = setInterval(
+      async () => {
+        try {
+          const [count] = await Promise.all([
+            db.cleanupExpiredMemories(),
+            db.cleanupAssistantMessageIngress()
+          ]);
+          if (count > 0) {
+            logger.info(`Cleaned up ${count} expired memories`);
+          }
+        } catch (error) {
+          logger.error('Error cleaning up memories:', error);
         }
-      } catch (error) {
-        logger.error('Error cleaning up memories:', error);
-      }
-    },
-    60 * 60 * 1000
-  ); // Every hour
+      },
+      60 * 60 * 1000
+    );
+    cleanupTimer.unref();
+    commandShutdown.signal.addEventListener('abort', () => clearInterval(cleanupTimer), {
+      once: true
+    });
+  }
 
   await client.login(config.discord.token);
 }

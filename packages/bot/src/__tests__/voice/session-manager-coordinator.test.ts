@@ -299,6 +299,28 @@ describe('VoiceSessionManager guild voice coordination', () => {
     await manager.leaveGuild('guild');
   });
 
+  test('shutdown aborts an uncommitted Discord join and releases its voice slot', async () => {
+    const created = connection();
+    changeState(created, VoiceConnectionStatus.Connecting);
+    const waiting = Promise.withResolvers<void>();
+    const manager = new VoiceSessionManager({
+      joinVoice: mock(() => created) as never,
+      waitForState: (_connection, _state, _timeout, signal) => {
+        waiting.resolve();
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+    });
+    const joining = manager.joinChannel(channel as never);
+    await waiting.promise;
+    manager.shutdown();
+    await expect(joining).rejects.toThrow('Failed to connect to Discord voice');
+    expect(manager.hasSession('guild')).toBe(false);
+    expect(guildVoiceCoordinator.getActiveActivity('guild')).toBeNull();
+    expect(created.destroy).toHaveBeenCalledTimes(1);
+  });
+
   test('committed speech session remains reusable and releases on leave', async () => {
     const created = connection();
     const joinVoice = mock(() => created);

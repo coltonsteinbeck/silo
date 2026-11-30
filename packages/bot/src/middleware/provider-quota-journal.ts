@@ -5,7 +5,11 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { logger } from '@silo/core';
 import type { AdminAdapter } from '../database/admin-adapter';
-import { openLocalQuotaJournal } from '../database/local-quota-journal';
+import {
+  isRetryableQuotaJournalError,
+  openLocalQuotaJournal,
+  retryQuotaJournalWrites
+} from '../database/local-quota-journal';
 import type { ImageModelRejectionEvidence } from '../providers/image-rejection';
 
 const REPLAY_INTERVAL_MS = 60_000;
@@ -290,32 +294,25 @@ export class ProviderQuotaJournal {
   }
 
   retryDeferredPersistenceOnLeaseLoss(deadline: number): void {
-    while (this.persistDeferredToDisk(deadline)) {
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) return;
-      Bun.sleepSync(Math.min(5, remaining));
-    }
+    retryQuotaJournalWrites(deadline, () => this.persistDeferredToDisk(deadline));
   }
 
   private persistDeferredToDisk(deadline = performance.now() + 20): boolean {
     // Disk recovery is independent of PostgreSQL ownership. Rotate failures
     // across sweeps so later outcomes also get a chance to reach the journal.
-    let busy = false;
+    let retry = false;
     for (const [key, row] of [...this.deferred]) {
       if (performance.now() >= deadline) break;
       try {
         this.persist(row, false);
         this.deferred.delete(key);
       } catch (error) {
-        const code = (error as { code?: string } | null)?.code;
-        busy ||=
-          typeof code === 'string' &&
-          (code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED'));
+        retry ||= isRetryableQuotaJournalError(error);
         this.deferred.delete(key);
         this.deferred.set(key, row);
       }
     }
-    return busy;
+    return retry;
   }
 
   private async replay(now: number, closingSignal?: AbortSignal): Promise<void> {
@@ -413,6 +410,7 @@ export class ProviderQuotaJournal {
       );
     for (const { key, authorized_at } of authorized) {
       if (stopped()) return;
+      if (!db.query('SELECT 1 FROM authorized_starts WHERE key = ?').get(key)) continue;
       try {
         const result = await this.store.settleAuthorizedProviderQuota(key);
         if (result !== 'pending') {

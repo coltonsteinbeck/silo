@@ -30,7 +30,8 @@ const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
     '20261129235900_confirm_quota_recovery.sql',
     '20261130120000_preserve_quota_reservation_scope.sql',
     '20261130125900_confirm_journaled_provider_release.sql',
-    '20261130170500_page_quota_expiry_reconciliation.sql'
+    '20261130170500_page_quota_expiry_reconciliation.sql',
+    '20261130195500_resolve_abandoned_quota_without_estimates.sql'
   ],
   '20261129235900_confirm_quota_recovery.sql': [
     '20261130120000_preserve_quota_reservation_scope.sql',
@@ -130,8 +131,8 @@ export function resolvePostgresTransport(
   const unixSocket =
     url.protocol === 'socket:' || (host || environment.PGHOST || '').startsWith('/');
   const urlMode = url.searchParams.getAll('sslmode').at(-1);
-  const mode = urlMode || environment.PGSSLMODE;
   const urlSsl = url.searchParams.getAll('ssl').at(-1);
+  const mode = urlMode || (urlSsl ? undefined : environment.PGSSLMODE);
   const urlSslDisabled = urlSsl === '0' || urlSsl?.toLowerCase() === 'false';
   const tlsDisabled = mode === 'disable' || urlSslDisabled;
   const hasCertificate = ['sslcert', 'sslkey', 'sslrootcert'].some(name =>
@@ -521,20 +522,37 @@ export class PostgresAdapter implements DatabaseAdapter {
     return canAlter;
   }
 
-  private async readAppliedMigrationKeys(client: PoolClient): Promise<Set<string>> {
+  private async readAppliedMigrationKeys(
+    client: PoolClient,
+    schema: 'public' | 'supabase_migrations'
+  ): Promise<Set<string>> {
     const columns = await client.query<{
       table_schema: string;
       table_name: string;
       column_name: string;
-    }>(`
-      SELECT table_schema, table_name, column_name
-      FROM information_schema.columns
-      WHERE (
-        (table_schema = 'public' AND table_name = 'schema_migrations') OR
-        (table_schema = 'supabase_migrations' AND table_name IN ('schema_migrations', 'migrations'))
-      ) AND column_name IN ('filename', 'version', 'name')
-    `);
+      readable: boolean;
+    }>(
+      `SELECT ns.nspname AS table_schema, ledger.relname AS table_name,
+              column_info.attname AS column_name,
+              has_schema_privilege(ns.oid, 'USAGE') AND
+                has_column_privilege(ledger.oid, column_info.attnum, 'SELECT') AS readable
+       FROM pg_namespace ns
+       JOIN pg_class ledger ON ledger.relnamespace = ns.oid
+       JOIN pg_attribute column_info ON column_info.attrelid = ledger.oid
+       WHERE ns.nspname = $1
+         AND (ledger.relname = 'schema_migrations'
+           OR ($1 = 'supabase_migrations' AND ledger.relname = 'migrations'))
+         AND ledger.relkind IN ('r', 'p', 'v', 'm', 'f')
+         AND NOT column_info.attisdropped
+         AND column_info.attname IN ('filename', 'version', 'name')`,
+      [schema]
+    );
     if (!columns.rows.length) return new Set();
+    if (columns.rows.some(column => !column.readable)) {
+      throw new Error(
+        `Cannot read the ${schema} migration ledger while resolving pending migrations`
+      );
+    }
     const reads = columns.rows.map(({ table_schema, table_name, column_name }) => {
       const column = escapeIdentifier(column_name);
       const table = `${escapeIdentifier(table_schema)}.${escapeIdentifier(table_name)}`;
@@ -609,14 +627,18 @@ export class PostgresAdapter implements DatabaseAdapter {
 
       const canAlterTracker = await this.prepareMigrationTracker(client);
 
-      const appliedKeys = await this.readAppliedMigrationKeys(client);
-      const appliedMigrations = new Set(
-        migrationFiles.filter(file => {
-          const stem = file.slice(0, -'.sql'.length);
-          const version = stem.split('_', 1)[0]!;
-          return appliedKeys.has(file) || appliedKeys.has(stem) || appliedKeys.has(version);
-        })
-      );
+      const appliedKeys = await this.readAppliedMigrationKeys(client, 'public');
+      const isApplied = (file: string) => {
+        const stem = file.slice(0, -'.sql'.length);
+        const version = stem.split('_', 1)[0]!;
+        return appliedKeys.has(file) || appliedKeys.has(stem) || appliedKeys.has(version);
+      };
+      if (migrationFiles.some(file => !isApplied(file))) {
+        for (const key of await this.readAppliedMigrationKeys(client, 'supabase_migrations')) {
+          appliedKeys.add(key);
+        }
+      }
+      const appliedMigrations = new Set(migrationFiles.filter(isApplied));
 
       if (!canAlterTracker && migrationFiles.some(file => !appliedMigrations.has(file))) {
         throw new Error('Database has pending migrations that must be applied by the schema owner');

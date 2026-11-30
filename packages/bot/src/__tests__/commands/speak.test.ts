@@ -30,7 +30,14 @@ function createVoiceInteraction() {
     id: 'fixture-member',
     permissions: { has: () => true },
     roles: { cache: new Map() },
-    voice: { channel: voice, channelId: voice.id, serverMute: false, serverDeaf: false }
+    voice: {
+      channel: voice,
+      channelId: voice.id,
+      serverMute: false,
+      serverDeaf: false,
+      selfMute: false,
+      selfDeaf: false
+    }
   };
   return {
     ...createMockInteraction({ guildId: voice.guild.id, userId: member.id, member }),
@@ -121,7 +128,7 @@ describe('SpeakCommand', () => {
       }
     });
 
-    test.each(['serverMute', 'serverDeaf'] as const)(
+    test.each(['serverMute', 'serverDeaf', 'selfMute', 'selfDeaf'] as const)(
       'denies a requester with %s before using quota',
       async restriction => {
         const interaction = createVoiceInteraction();
@@ -132,7 +139,9 @@ describe('SpeakCommand', () => {
         );
         expect(interaction._getReplies()).toEqual([
           {
-            content: 'Ask a moderator to remove your server mute or deafen before using /speak.'
+            content: restriction.startsWith('server')
+              ? 'Ask a moderator to remove your server mute or deafen before using /speak.'
+              : 'Unmute and undeafen yourself in Discord before using /speak.'
           }
         ]);
         expect(reserveQuota).not.toHaveBeenCalled();

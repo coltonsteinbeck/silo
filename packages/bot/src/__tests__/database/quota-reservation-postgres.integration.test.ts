@@ -873,7 +873,9 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         ).toBe(true);
         expect(await store.recoverUnstartedProviderQuota(voiceKey)).toBe(false);
         const authorized = `${key}:authorized`;
-        expect((await reserve(pool, { ...request, key: authorized })).allowed).toBe(true);
+        expect(
+          (await reserve(pool, { ...request, key: authorized, requested: 3, minimum: 3 })).allowed
+        ).toBe(true);
         await restarted.prepare();
         restarted.beginStart(authorized);
         await store.markQuotaUsageAttempted(authorized, resource !== 'images');
@@ -888,7 +890,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         );
         await journal().flush(Date.now() + 121 * 60_000);
         const recovered = await read(authorized);
-        expect(recovered.status).toBe(resource === 'images' ? 'attempted' : 'committed');
+        expect(recovered.status).toBe('attempted');
         const stored = openLocalQuotaJournal(
           join(
             directory,
@@ -896,13 +898,23 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           )
         );
         try {
-          expect(stored.query('SELECT key FROM authorized_starts').all()).toEqual([]);
+          expect(stored.query('SELECT key FROM authorized_starts').all()).toEqual(
+            resource === 'images' ? [] : [{ key: authorized }]
+          );
           expect(
             stored.query('SELECT key, reason FROM unresolved_authorized_starts').all()
           ).toEqual(resource === 'images' ? [{ key: authorized, reason: 'unverified_image' }] : []);
         } finally {
           stored.close();
         }
+        restarted.recordActual(authorized, 1);
+        await journal().flush(Date.now() + 122 * 60_000);
+        expect((await read(authorized)).status).toBe('committed');
+        const exact = await pool.query(
+          'SELECT actual_amount FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+          [authorized]
+        );
+        expect(exact.rows).toEqual([{ actual_amount: 1 }]);
       } finally {
         await cleanupFixtures(pool, [guildId]);
         await pool.end();
@@ -910,6 +922,65 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       }
     }
   );
+
+  test('an operator can retire an expired unmeasured voice start without debiting quota', async () => {
+    const pool = await openPool();
+    const guildId = randomUUID();
+    const key = randomUUID();
+    const measured = randomUUID();
+    const release = async (target: string) =>
+      (
+        await pool.query('SELECT app_private.release_abandoned_quota_usage($1) AS released', [
+          target
+        ])
+      ).rows[0]?.released;
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      for (const reservationKey of [key, measured]) {
+        await reserve(pool, {
+          key: reservationKey,
+          guildId,
+          userId: 'fixture',
+          resource: 'voice_minutes',
+          requested: 10,
+          minimum: 1
+        });
+        await lifecycle(pool, 'mark_quota_usage_attempted', reservationKey);
+      }
+      expect(await release(key)).toBe(false);
+      await pool.query('SELECT public.record_quota_usage_actual($1, 2)', [measured]);
+      await pool.query(
+        `UPDATE public.quota_usage_reservations
+         SET created_at = NOW() - interval '2 hours', expires_at = NOW() - interval '1 hour'
+         WHERE idempotency_key = ANY($1::text[])`,
+        [[key, measured]]
+      );
+      expect(await release(measured)).toBe(false);
+      expect(await release(key)).toBe(true);
+      expect(await release(key)).toBe(true);
+      const { rows } = await pool.query(
+        `SELECT r.status, r.reason, r.actual_amount, d.total_voice_minutes
+         FROM public.quota_usage_reservations r JOIN public.guild_daily_usage d USING (guild_id, usage_date)
+         WHERE r.idempotency_key = $1`,
+        [key]
+      );
+      expect(rows[0]).toMatchObject({
+        status: 'released',
+        reason: 'confirmed_abandoned_unmeasured',
+        actual_amount: null,
+        total_voice_minutes: 0
+      });
+      const permissions = await pool.query(`
+        SELECT rolname FROM pg_roles
+        WHERE rolname IN ('anon', 'authenticated', 'authenticator', 'service_role')
+          AND has_function_privilege(oid, 'app_private.release_abandoned_quota_usage(text)', 'EXECUTE')
+      `);
+      expect(permissions.rows).toEqual([]);
+    } finally {
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
+    }
+  });
 
   test('replays guard migrations without weakening expiry or losing CHECK validation', async () => {
     const pool = await openPool();

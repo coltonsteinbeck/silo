@@ -1,6 +1,20 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
+import { performance } from 'node:perf_hooks';
+
+export function isRetryableQuotaJournalError(error: unknown): boolean {
+  const code = typeof error === 'object' && error && 'code' in error ? error.code : undefined;
+  return typeof code === 'string' && /^SQLITE_(?:BUSY|LOCKED|FULL|IOERR)(?:_|$)/.test(code);
+}
+
+export function retryQuotaJournalWrites(deadline: number, attempt: () => boolean): void {
+  while (performance.now() < deadline && attempt()) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return;
+    Bun.sleepSync(Math.min(5, remaining));
+  }
+}
 
 export function openLocalQuotaJournal(path: string, waitForWriter = true): Database {
   const directory = dirname(path);

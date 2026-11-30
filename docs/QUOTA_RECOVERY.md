@@ -29,9 +29,11 @@
 
 4. Switch to an older binary after the provider and voice replay queues are empty and after accounting for unsettled records. If PostgreSQL is unavailable or outcomes remain pending, keep the journal directory and SQLite WAL files. Restore PostgreSQL connectivity, then replay with the current binary while incoming work stays paused. Shut it down and recheck the queues before switching binaries.
 
-Keep the schema and migration history in place during an application-only rollback. Preserve unknown image attempts for evidence-based review. Keep the image expiry guard during a schema rollback until every unmeasured attempt has an explicit disposition. SQL expiry only settles a journaled attempt when a measurement exists. Separately, a durable authorization record permits replay to charge the reserved quota for text, video, or vision after expiry when measured usage is unavailable. Authorization can survive a crash immediately before dispatch.
+Keep the schema and migration history in place during an application-only rollback. Preserve unknown provider attempts for evidence-based review. Keep the expiry guards during a schema rollback until every unmeasured attempt has a recorded resolution. SQL expiry and authorized journal replay settle a journaled attempt only when a measurement exists. Authorization can survive a crash immediately before dispatch.
 
 Voice recovery releases a confirmed undispatched start and settles a reported measurement exactly. An authorized start without measured minutes stays reserved and queued, including after a process handoff. Review surviving measurement and provider receipts before manually settling an unresolved start.
+
+To retire a confirmed abandoned attempt whose reservation still exists, first pause admission and stop every Silo process that can write either journal for that database and application. Preserve the journals with their WAL files. Verify the exact key, provider outcome, elapsed reservation deadline, and absence of a terminal measurement in both the journals and PostgreSQL. A DBA can then call `app_private.release_abandoned_quota_usage` with that key. The function confirms an eligible, expired reservation with no recorded actual amount and records `confirmed_abandoned_unmeasured` without billing an estimate. Read back that exact release, then run compatible journal replay before resuming admission. When evidence surfaces later or a writer may still report usage, preserve the reservation and its journal records for review.
 
 ## Migration ledgers during a schema downgrade
 
@@ -47,7 +49,7 @@ The migration runners apply the legacy image-rejection rewrite, matching retry e
 
 For a schema downgrade that removes `journaled_provider_start`, stop provider admission and account for every journal entry first. Drop `reconcile_expired_quota_reservation_page(integer, text, timestamptz, text)` and restore a guild-first, pre-journal definition of `reconcile_expired_quota_reservations(integer)` before dropping the column. Remove or restore the provider recovery functions and ACL grants that depend on it. Reverse the affected ledger entries for `20261129164803_guard_journaled_provider_quota_attempts.sql`, `20261129235900_confirm_quota_recovery.sql`, `20261130120000_preserve_quota_reservation_scope.sql`, `20261130123000_grant_backend_provider_quota_recovery.sql`, `20261130125900_confirm_journaled_provider_release.sql`, and `20261130170500_page_quota_expiry_reconciliation.sql` in the same transaction. Include companion provenance and receipt entries when reversing their migrations, following the procedures below.
 
-For a downgrade of `20261127082110_recover_voice_quota_starts.sql`, include `20261130145800_preserve_quota_recovery_lock_order.sql`, `20261130185500_reconcile_only_measured_voice_quota.sql`, and the voice identity ACL in the reviewed downgrade. The lock-order migration also repairs image rejection. If image rejection remains installed, retain its repaired routine while downgrading voice. Clear the affected ledger entries together. During reapply, restore the voice function, reapply its identity ACL and scope repair, and verify the forward lock-order and measured-settlement migrations.
+For a downgrade of `20261127082110_recover_voice_quota_starts.sql`, include `20261130145800_preserve_quota_recovery_lock_order.sql`, `20261130185500_reconcile_only_measured_voice_quota.sql`, and the voice identity ACL in the reviewed downgrade. The lock-order migration also repairs image rejection. If image rejection remains installed, retain its repaired routine while downgrading voice. Clear the affected ledger entries together, including the measured-only migration in every active ledger. Reapply the start recovery, voice identity ACL and scope repair, guild-first lock order, and measured-only migration before resuming admission. In a disposable database, confirm that an unmeasured authorized start stays pending and a reported two-minute start settles for exactly two minutes.
 
 Keep the guild/day aggregate insert and row lock before reservation locks or user/day inserts when downgrading the recovery routines from `20261130145800_preserve_quota_recovery_lock_order.sql`. Keep that order in `mark_quota_usage_attempted` during an attempt-only downgrade of `20261130160100_lock_quota_guild_before_attempt.sql`. The historical definitions are safe to restore only after coordinating all affected routines and matching ledgers. For a partial ledger, keep the image settlement lock-order repair tracked and confirm that the runner rejects reapplying the earlier image recovery definition in isolation.
 
@@ -56,6 +58,8 @@ The receipt helper migration `20261129235900_confirm_quota_recovery.sql` can add
 Provider-quota ACL receipts contain the original role OID and routine signature. Both Silo runners capture the role name for new provider receipts, and the forward image-rejection migration records it directly. After a logical restore, resolve the name and routine on the restored cluster and compare them with the receipt's OID and the direct ACL entry. On a rename or any identity mismatch, use the documented role history to approve the exact grantee before revoking a grant. Legacy receipts without a name require a pre-restore role inventory or equivalent deployment evidence. Preserve the receipts and stop the downgrade if the exact grantee or provenance cannot be confirmed.
 
 When reversing `20261130123000_grant_backend_provider_quota_recovery.sql`, also clear the dependent `20261130160200_record_quota_acl_provenance.sql` entries in every active migration ledger. Preserve `app_private.quota_schema_usage_acl_receipts`. It tracks grants from a different migration. After reapplying both migrations, verify the routine grants and their recorded grantees.
+
+For a provider-only ACL downgrade, revoke and remove receipts only for `public.mark_journaled_provider_quota_attempted(text)`, `public.recover_unstarted_provider_quota(text)`, and `public.recover_unstarted_image_quota(text)`. Preserve the separate `public.release_rejected_image_quota_usage(text, text, text, integer, text, text)` grants and receipts from `20261130160000_grant_backend_image_rejection_recovery.sql`. Keep the shared provider receipt table while any installed migration uses it.
 
 Before dropping `public.recover_unstarted_image_quota(text)` during a downgrade of `20261129035103_recover_unstarted_image_quota.sql`, capture its direct `EXECUTE` grants and grant options by grantee, including grants provisioned outside the migration. Restore the prior provider wrapper before dropping the helper. On reapply, restore the verified direct grants and grant options on the recreated helper, and resolve any provider ACL receipts that still reference its old OID. Verify recovery through the wrapper as each configured backend role before admitting traffic. When reversing and reapplying the provider ACL migration as part of this procedure, follow the dependent-ledger steps above and restore separately provisioned grants explicitly.
 
@@ -97,11 +101,11 @@ Provision the backend login's grants and row policies for the usage tables and q
 
 Before narrowing a backend login's guild scope, drain the quota journals under the original login and check both journals. Unreadable reservations keep their measured voice entries, unconfirmed voice starts, and unconfirmed provider starts queued. Replay with a login that can see and settle the reservation.
 
-## Archiving provider starts after a restore
+## Archiving provider entries after a restore
 
 Stop all Silo processes using the provider journal and preserve a consistent backup of the journal and its WAL. Have a database administrator verify the singleton identity and confirm that the exact reservation key is absent using a role that sees every reservation. A scoped backend's empty result cannot prove absence. Leave existing reservations queued and replay them under a login that can see and settle them.
 
-In the provider journal for that database and application, bind the confirmed key to `:reservation_key` and run this transaction. It retains unstarted and authorized entries separately, including their original retry and authorization fields.
+In the provider journal for that database and application, bind the confirmed key to `:reservation_key` and run this transaction. It preserves the exact measured amount, rejection evidence, and original retry and authorization fields.
 
 ```sql
 BEGIN IMMEDIATE;
@@ -114,6 +118,44 @@ CREATE TABLE IF NOT EXISTS archived_absent_provider_starts (
   recovering INTEGER,
   PRIMARY KEY (kind, key)
 );
+
+CREATE TABLE IF NOT EXISTS archived_absent_provider_measurements (
+  key TEXT PRIMARY KEY,
+  actual_amount INTEGER NOT NULL,
+  retry_at INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO archived_absent_provider_measurements
+SELECT key, actual_amount, retry_at FROM measurements WHERE key = :reservation_key;
+
+DELETE FROM measurements
+WHERE key = :reservation_key
+  AND EXISTS (
+    SELECT 1 FROM archived_absent_provider_measurements AS archived
+    WHERE (archived.key, archived.actual_amount, archived.retry_at) =
+          (measurements.key, measurements.actual_amount, measurements.retry_at)
+  );
+
+CREATE TABLE IF NOT EXISTS archived_absent_provider_rejections (
+  key TEXT PRIMARY KEY,
+  guild TEXT NOT NULL,
+  user TEXT NOT NULL,
+  status INTEGER NOT NULL,
+  request_id TEXT NOT NULL,
+  retry_at INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO archived_absent_provider_rejections
+SELECT key, guild, user, status, request_id, retry_at
+FROM rejections WHERE key = :reservation_key;
+
+DELETE FROM rejections
+WHERE key = :reservation_key
+  AND EXISTS (
+    SELECT 1 FROM archived_absent_provider_rejections AS archived
+    WHERE (archived.key, archived.guild, archived.user, archived.status, archived.request_id, archived.retry_at) =
+          (rejections.key, rejections.guild, rejections.user, rejections.status, rejections.request_id, rejections.retry_at)
+  );
 
 INSERT OR IGNORE INTO archived_absent_provider_starts
 SELECT 'unstarted', key, NULL, retry_at, recovering

@@ -360,7 +360,7 @@ test('a slow initial journal sweep still leaves time for every PostgreSQL attemp
   const write = spyOn(journal, 'record').mockImplementation((key, minutes, waitForWriter) => {
     operations.push('sqlite');
     Bun.sleepSync(70);
-    record(key, minutes, waitForWriter);
+    return record(key, minutes, waitForWriter);
   });
   try {
     await journal.drainOnShutdown(AbortSignal.timeout(600), performance.now() + 600);
@@ -565,6 +565,45 @@ test('late replay claims keep the full recovery cooldown', async () => {
     expect(recover).toHaveBeenCalledTimes(2);
   } finally {
     clock.mockRestore();
+  }
+});
+
+test('lease-loss persistence retries a busy voice journal before its deadline', async () => {
+  const journal = new VoiceQuotaJournal(
+    {
+      commitQuotaUsage: mock(),
+      recoverVoiceQuotaStart,
+      getVoiceQuotaReservation
+    },
+    'app',
+    database,
+    directory
+  );
+  journal.begin('voice-busy');
+  journal.authorize('voice-busy', 10);
+  chmodSync(directory, 0o755);
+  journal.record('voice-busy', 2);
+  chmodSync(directory, 0o700);
+  const write = spyOn(
+    journal as unknown as { write: (...args: unknown[]) => void },
+    'write'
+  ).mockImplementationOnce(() => {
+    throw Object.assign(new Error('transient SQLite fixture error'), { code: 'SQLITE_BUSY' });
+  });
+  try {
+    journal.retryDeferredPersistenceOnLeaseLoss(performance.now() + 250);
+    expect(write).toHaveBeenCalledTimes(2);
+    const filename = readdirSync(directory).find(name => name.endsWith('.sqlite'))!;
+    const db = openLocalQuotaJournal(join(directory, filename));
+    try {
+      expect(db.query('SELECT reservation_key, minutes FROM pending').all()).toEqual([
+        { reservation_key: 'voice-busy', minutes: 2 }
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    write.mockRestore();
   }
 });
 

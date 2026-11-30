@@ -1,5 +1,6 @@
 import { GatewayOpcodes } from 'discord.js';
 import {
+  getVoiceConnection,
   joinVoiceChannel,
   VoiceConnectionStatus,
   type DiscordGatewayAdapterLibraryMethods,
@@ -9,10 +10,13 @@ import {
 type ServerPacket = Parameters<DiscordGatewayAdapterLibraryMethods['onVoiceServerUpdate']>[0];
 type StatePacket = Parameters<DiscordGatewayAdapterLibraryMethods['onVoiceStateUpdate']>[0];
 
-const transitions = new WeakMap<
-  VoiceConnection,
-  { channelId: string | null; confirmedChannelId: string | null }
->();
+interface VoiceTransition {
+  channelId: string | null;
+  confirmedChannelId: string | null;
+  explicitJoin?: string;
+}
+
+const transitions = new WeakMap<VoiceConnection, VoiceTransition>();
 
 export function isVoiceReadyInChannel(connection: VoiceConnection, channelId: string): boolean {
   const state = connection.state;
@@ -34,16 +38,27 @@ export function isVoiceReadyInChannel(connection: VoiceConnection, channelId: st
 }
 
 export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
+  const existing = getVoiceConnection(options.guildId, options.group);
+  const active = existing && transitions.get(existing);
+  if (existing && active && existing.state.status !== VoiceConnectionStatus.Destroyed) {
+    active.explicitJoin = options.channelId;
+    try {
+      return joinVoiceChannel(options);
+    } finally {
+      active.explicitJoin = undefined;
+    }
+  }
+
   let connection: VoiceConnection | undefined;
   let lastState: StatePacket | undefined;
   let stateAwaitingServer = false;
-  let serverAwaitingState = false;
+  let serverAwaitingState: ServerPacket | undefined;
   let transitionServer: ServerPacket | undefined;
   let outboundChannel: string | null | undefined;
   let transitionStateReceived = false;
-  const transition = {
-    channelId: null as string | null,
-    confirmedChannelId: null as string | null
+  const transition: VoiceTransition = {
+    channelId: null,
+    confirmedChannelId: null
   };
   let createdAdapter = false;
   connection = joinVoiceChannel({
@@ -58,7 +73,7 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
             if (packet.endpoint) return;
           }
           if (transition.channelId && packet.endpoint) transition.channelId = null;
-          serverAwaitingState = Boolean(packet.endpoint) && !stateAwaitingServer;
+          serverAwaitingState = packet.endpoint && !stateAwaitingServer ? packet : undefined;
           if (packet.endpoint) stateAwaitingServer = false;
           methods.onVoiceServerUpdate(packet);
         },
@@ -78,7 +93,7 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
             transitionStateReceived = false;
             transitionServer = undefined;
             stateAwaitingServer = false;
-            serverAwaitingState = false;
+            serverAwaitingState = undefined;
             return;
           }
           if (transition.channelId) {
@@ -96,19 +111,29 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
             packet.channel_id === previous?.channel_id &&
             packet.session_id === previous.session_id
           ) {
-            serverAwaitingState = false;
+            serverAwaitingState = undefined;
             return;
           }
 
           // Discord can also change the voice server without a requested move.
           if (serverAwaitingState) connection?.configureNetworking();
           stateAwaitingServer = !serverAwaitingState;
-          serverAwaitingState = false;
+          serverAwaitingState = undefined;
         }
       });
       return {
         ...adapter,
         sendPayload(payload) {
+          if (
+            payload.op === GatewayOpcodes.VoiceStateUpdate &&
+            payload.d.channel_id &&
+            transition.channelId &&
+            payload.d.channel_id !== transition.channelId &&
+            payload.d.channel_id !== transition.explicitJoin
+          ) {
+            // A transport can retry its original channel while a new join is pending.
+            return true;
+          }
           if (
             payload.op === GatewayOpcodes.VoiceStateUpdate &&
             (payload.d.channel_id !== outboundChannel ||
@@ -124,13 +149,25 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
             transitionStateReceived = false;
             transitionServer = undefined;
             stateAwaitingServer = false;
-            serverAwaitingState = false;
+            serverAwaitingState = undefined;
           }
           return adapter.sendPayload(payload);
         }
       };
     }
   });
-  if (createdAdapter) transitions.set(connection, transition);
+  if (createdAdapter) {
+    transitions.set(connection, transition);
+    connection.on('stateChange', (_previous, current) => {
+      if (!serverAwaitingState || current.status !== VoiceConnectionStatus.Ready) return;
+      const networking = current.networking.state;
+      if (
+        'connectionOptions' in networking &&
+        networking.connectionOptions.token === serverAwaitingState.token
+      ) {
+        serverAwaitingState = undefined;
+      }
+    });
+  }
   return connection;
 };

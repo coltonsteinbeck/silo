@@ -121,6 +121,8 @@ describe('conversation-context', () => {
       isCurrentStatusQuestion('Is Read the Docs available now? https://readthedocs.org/')
     ).toBe(true);
     expect(isCurrentStatusQuestion('Read https://readthedocs.org/')).toBe(false);
+    expect(isCurrentStatusQuestion('Is Discord down right now?')).toBe(true);
+    expect(isCurrentStatusQuestion('Was Discord down in 2020?')).toBe(false);
     expect(isCurrentStatusQuestion('Is Adobe After Effects available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 still supported?')).toBe(true);

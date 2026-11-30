@@ -66,6 +66,7 @@ export class VoiceSessionConflictError extends Error {}
 export class VoiceSessionManager {
   private sessions: Map<string, SessionInfo> = new Map(); // guildId -> SessionInfo
   private shuttingDown = false;
+  private readonly joinShutdown = new AbortController();
 
   constructor(
     private readonly runtime: VoiceSessionRuntimeDependencies = defaultRuntime,
@@ -180,7 +181,11 @@ export class VoiceSessionManager {
       if (connection.state.status === VoiceConnectionStatus.Destroyed) abortDestroyed();
     };
     connection.on('stateChange', onJoinStateChange);
-    const signal = AbortSignal.any([destroyed.signal, AbortSignal.timeout(30_000)]);
+    const signal = AbortSignal.any([
+      destroyed.signal,
+      this.joinShutdown.signal,
+      AbortSignal.timeout(30_000)
+    ]);
     try {
       onJoinStateChange();
       signal.throwIfAborted();
@@ -429,6 +434,7 @@ export class VoiceSessionManager {
 
   shutdown(): void {
     this.shuttingDown = true;
+    this.joinShutdown.abort(new Error('Voice is shutting down.'));
     for (const { activeSpeakers } of this.sessions.values()) {
       for (const speaker of activeSpeakers.values()) {
         void speaker.stop().catch(() => {});

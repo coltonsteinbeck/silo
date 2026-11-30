@@ -35,24 +35,33 @@ export function detectMildProfanity(content: string): string[] {
   return [...matches];
 }
 
-export function sanitizeAssistantProfanity(content: string): {
+export function sanitizeAssistantProfanity(
+  content: string,
+  options?: { preserveUrls?: boolean }
+): {
   sanitized: string;
   changed: boolean;
   matchedTerms: string[];
 } {
-  let sanitized = content;
   const matchedTerms: string[] = [];
-
-  for (const { term, testPattern, replacePattern } of TERM_PATTERNS) {
-    if (testPattern.test(sanitized)) {
-      const count = (sanitized.match(new RegExp(replacePattern.source, replacePattern.flags)) || [])
-        .length;
-      for (let index = 0; index < count; index += 1) {
-        matchedTerms.push(term);
+  const scrub = (text: string) => {
+    let sanitized = text;
+    for (const { term, testPattern, replacePattern } of TERM_PATTERNS) {
+      if (testPattern.test(sanitized)) {
+        sanitized = sanitized.replace(replacePattern, () => {
+          matchedTerms.push(term);
+          return '***';
+        });
       }
-      sanitized = sanitized.replace(new RegExp(replacePattern.source, replacePattern.flags), '***');
     }
-  }
+    return sanitized;
+  };
+  const sanitized = options?.preserveUrls
+    ? content
+        .split(/(https?:\/\/[^\s<>"'`]+)/gi)
+        .map((part, index) => (index % 2 ? part : scrub(part)))
+        .join('')
+    : scrub(content);
 
   return {
     sanitized,

@@ -36,6 +36,22 @@ test('rejects malformed connection URLs without logging their credentials', () =
   }
 });
 
+test('an explicit URL TLS flag overrides the environment default', () => {
+  expect(
+    resolvePostgresTransport('postgresql://db.example.invalid/silo?ssl=1', false, {
+      PGSSLMODE: 'disable'
+    }).ssl
+  ).toEqual({ rejectUnauthorized: true });
+  expect(
+    resolvePostgresTransport('postgresql://db.example.invalid/silo?ssl=false', false, {
+      PGSSLMODE: 'verify-full'
+    }).ssl
+  ).toBe(false);
+  expect(() =>
+    resolvePostgresTransport('postgresql://db.example.invalid/silo?ssl=1&sslmode=disable')
+  ).toThrow('requires server certificate verification');
+});
+
 test('requires verification for the effective host and checks the effective lease port', () => {
   const transport = resolvePostgresTransport('postgresql:///silo?port=6543', false, {
     PGHOST: 'db.example.pooler.supabase.com'

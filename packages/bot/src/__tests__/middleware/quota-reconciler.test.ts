@@ -170,4 +170,30 @@ describe('QuotaReservationReconciler', () => {
     expect(reconcile).toHaveBeenCalledTimes(3);
     expect(backlog).toHaveBeenCalledTimes(1);
   });
+
+  test('retries the oldest reservations when the cursor page fails', async () => {
+    const cursor = { expiry: '2000-01-01 00:00:00.000123+00', key: 'fixture-key' };
+    const empty = { processed: 0, committed: 0, released: 0, failed: 0 };
+    const settle = mock(async (): Promise<typeof empty & { cursor?: typeof cursor }> => empty)
+      .mockResolvedValueOnce({ ...empty, cursor })
+      .mockRejectedValueOnce(new Error('cursor scan timed out'))
+      .mockResolvedValueOnce({ ...empty, processed: 1, released: 1 });
+    const reconciler = new QuotaReservationReconciler(
+      {
+        reconcileQuotaUsageReservations: settle,
+        getQuotaReservationBacklog: mock(async () => ({
+          reserved: 0,
+          attempted: 0,
+          staleAttempted: 0,
+          oldestAttemptedSeconds: 0
+        }))
+      },
+      'fixture-guild'
+    );
+    await reconciler.runOnce();
+    await reconciler.runOnce();
+    expect(settle).toHaveBeenNthCalledWith(3, 10, { guildId: 'fixture-guild' });
+    await reconciler.runOnce();
+    expect(settle).toHaveBeenNthCalledWith(4, 90, { guildId: 'fixture-guild', after: cursor });
+  });
 });

@@ -530,6 +530,7 @@ assert_quota_replay_safe() {
                 20261130120000_preserve_quota_reservation_scope.sql
                 20261130125900_confirm_journaled_provider_release.sql
                 20261130170500_page_quota_expiry_reconciliation.sql
+                20261130195500_resolve_abandoned_quota_without_estimates.sql
             )
             ;;
         20261129235900_confirm_quota_recovery.sql)
