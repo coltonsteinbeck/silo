@@ -203,6 +203,8 @@ describe('VoiceSessionManager guild voice coordination', () => {
       expect(manager.hasSession('guild')).toBe(false);
       expect(onEnd).toHaveBeenCalledTimes(1);
       expect(disconnect).toHaveBeenCalledTimes(1);
+      expect(created.destroy).toHaveBeenCalledTimes(1);
+      expect(guildVoiceCoordinator.getActiveActivity('guild')).toBeNull();
     }
   );
 
@@ -217,6 +219,7 @@ describe('VoiceSessionManager guild voice coordination', () => {
     changeState(created, VoiceConnectionStatus.Ready);
     await Bun.sleep(30);
     expect(manager.hasSession('guild')).toBe(true);
+    expect(created.destroy).not.toHaveBeenCalled();
     await manager.leaveGuild('guild');
   });
 

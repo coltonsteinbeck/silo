@@ -213,7 +213,19 @@ export class VoiceSessionManager {
       }
       reconnectTimer ??= setTimeout(() => {
         reconnectTimer = undefined;
-        if (!isVoiceReadyInChannel(connection, channel.id)) this.cleanup(guildId, sessionInfo);
+        if (
+          this.sessions.get(guildId) !== sessionInfo ||
+          isVoiceReadyInChannel(connection, channel.id)
+        ) {
+          return;
+        }
+        this.cleanup(guildId, sessionInfo);
+        if (
+          connection.state.status !== VoiceConnectionStatus.Destroyed &&
+          !guildVoiceCoordinator.getActiveActivity(guildId)
+        ) {
+          connection.destroy();
+        }
       }, this.reconnectGraceMs);
       reconnectTimer.unref();
     };
