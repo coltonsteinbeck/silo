@@ -5,6 +5,7 @@ import * as promptSafety from '../../security/prompt-safety';
 import { PassThrough } from 'node:stream';
 import { EventEmitter, once } from 'node:events';
 import { OpusEncoder } from 'mediaplex';
+import { AudioPlayerStatus } from '@discordjs/voice';
 
 function setup(approve = async () => true) {
   const delivered = mock(() => {});
@@ -167,6 +168,38 @@ describe('Realtime GA session', () => {
       await session.disconnect();
     }
   });
+
+  test.each([true, false])(
+    'first user speech interrupts an approved greeting only while it plays (%s)',
+    async playing => {
+      const { session, internal, sent, event } = setup();
+      internal.requestResponse(true);
+      event({
+        type: 'response.created',
+        response: { id: 'approved-greeting', metadata: { turn_id: internal.pendingResponseToken } }
+      });
+      event({
+        type: 'response.output_audio.delta',
+        response_id: 'approved-greeting',
+        delta: Buffer.alloc(2).toString('base64')
+      });
+      internal.isPlaying = true;
+      await internal.finishVoiceResponse({
+        id: 'approved-greeting',
+        status: 'completed',
+        output: [{ id: 'greeting-output', type: 'message', content: [{ transcript: 'Hello' }] }]
+      });
+      if (!playing) internal.audioPlayer.emit(AudioPlayerStatus.Idle);
+      const before = sent.length;
+      session.sendAudio(Buffer.alloc(2), false);
+      expect(sent.slice(before).map(message => message.type)).toEqual([
+        'input_audio_buffer.append'
+      ]);
+      session.sendAudio(Buffer.from([1, 0]));
+      expect(sent.slice(before).some(message => message.type === 'response.cancel')).toBe(playing);
+      await session.disconnect();
+    }
+  );
 
   test.each(['stale', 'empty'])('deletes %s unapproved input from provider history', async kind => {
     const { session, internal, sent, event } = setup();

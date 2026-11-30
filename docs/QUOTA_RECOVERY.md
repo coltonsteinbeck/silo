@@ -33,6 +33,10 @@ Keep the schema and migration history in place during an application-only rollba
 
 Voice recovery releases a confirmed undispatched start and settles a reported measurement exactly. An authorized start without measured minutes stays reserved and queued, including after a process handoff. Review surviving measurement and provider receipts before manually settling an unresolved start.
 
+## Recovering expired authorizations with no usage record
+
+An expired, authorized text, vision, or video reservation with no measurement remains `attempted` and counts against the quota for its original accounting day. Journal replay records it as `unverified_provider` after the authorization grace period. A late measurement still settles the exact amount. When no measurement survives and the attempt is confirmed abandoned, the operator release below is the required recovery procedure for the database reservation. The same procedure covers unmeasured voice and image attempts. It preserves the audit record and releases the hold without recording an estimated charge.
+
 To retire a confirmed abandoned attempt whose reservation still exists, first pause admission and stop every Silo process that can write either journal for that database and application. Preserve the journals with their WAL files. Verify the exact key, provider outcome, elapsed reservation deadline, and absence of a terminal measurement in both the journals and PostgreSQL. A DBA can then call `app_private.release_abandoned_quota_usage` with that key. The function confirms an eligible, expired reservation with no recorded actual amount and records `confirmed_abandoned_unmeasured` without billing an estimate. Read back that exact release, then run compatible journal replay before resuming admission. When evidence surfaces later or a writer may still report usage, preserve the reservation and its journal records for review.
 
 ## Migration ledgers during a schema downgrade

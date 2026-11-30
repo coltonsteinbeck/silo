@@ -898,12 +898,15 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           )
         );
         try {
-          expect(stored.query('SELECT key FROM authorized_starts').all()).toEqual(
-            resource === 'images' ? [] : [{ key: authorized }]
-          );
+          expect(stored.query('SELECT key FROM authorized_starts').all()).toEqual([]);
           expect(
             stored.query('SELECT key, reason FROM unresolved_authorized_starts').all()
-          ).toEqual(resource === 'images' ? [{ key: authorized, reason: 'unverified_image' }] : []);
+          ).toEqual([
+            {
+              key: authorized,
+              reason: resource === 'images' ? 'unverified_image' : 'unverified_provider'
+            }
+          ]);
         } finally {
           stored.close();
         }

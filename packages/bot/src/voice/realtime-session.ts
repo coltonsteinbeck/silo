@@ -63,6 +63,7 @@ export class RealtimeSession {
   private greetingResponseToken: string | null = null;
   private greetingResponseId: string | null = null;
   private greetingInputItemId: string | null = null;
+  private playingGreeting = false;
   private latestInputItemId: string | null = null;
   private lastTranscriptItemId: string | null = null;
   private playbackItem: { id: string; startedAt: number; durationMs: number } | null = null;
@@ -109,16 +110,17 @@ export class RealtimeSession {
    * Setup the audio player for playing responses
    */
   private setupAudioPlayer(): void {
-    this.audioPlayer.on(AudioPlayerStatus.Playing, () => this.traceStage('playback_started'));
-    this.audioPlayer.on(AudioPlayerStatus.Idle, () => {
+    const advancePlayback = () => {
       this.isPlaying = false;
       this.playNextInQueue();
-    });
+      if (!this.isPlaying) this.playingGreeting = false;
+    };
+    this.audioPlayer.on(AudioPlayerStatus.Playing, () => this.traceStage('playback_started'));
+    this.audioPlayer.on(AudioPlayerStatus.Idle, advancePlayback);
 
     this.audioPlayer.on('error', (error: Error) => {
       logger.error('[RealtimeSession] Audio player error:', error);
-      this.isPlaying = false;
-      this.playNextInQueue();
+      advancePlayback();
     });
   }
 
@@ -326,8 +328,8 @@ export class RealtimeSession {
     if (
       hasSpeech &&
       !this.sentUserAudio &&
-      this.greetingResponseToken &&
-      this.greetingResponseToken === this.pendingResponseToken
+      (this.playingGreeting ||
+        (this.greetingResponseToken && this.greetingResponseToken === this.pendingResponseToken))
     ) {
       this.interruptPlayback();
     }
@@ -400,8 +402,10 @@ export class RealtimeSession {
     if (response.id === this.greetingResponseId) {
       this.greetingResponseId = null;
       this.greetingResponseToken = null;
-      if (approved) this.greetingInputItemId = null;
-      else this.discardGreetingInput();
+      if (approved) {
+        this.greetingInputItemId = null;
+        this.playingGreeting = this.isPlaying;
+      } else this.discardGreetingInput();
     }
     this.traceStage('output_checked', { approved });
     if (!approved) {
@@ -628,6 +632,7 @@ export class RealtimeSession {
     this.pendingResponseToken = null;
     this.greetingResponseToken = null;
     this.greetingResponseId = null;
+    this.playingGreeting = false;
     this.outputGate.cancel();
     if (this.playbackItem && this.isPlaying) {
       this.send({

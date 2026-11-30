@@ -415,6 +415,7 @@ export class ProviderQuotaJournal {
         const result = await this.store.settleAuthorizedProviderQuota(key);
         if (result !== 'pending') {
           db.transaction(() => {
+            if (db.run('DELETE FROM authorized_starts WHERE key = ?', [key]).changes !== 1) return;
             if (result !== 'settled') {
               db.run(
                 `INSERT INTO unresolved_authorized_starts (key, authorized_at, reason)
@@ -422,7 +423,6 @@ export class ProviderQuotaJournal {
                 [key, authorized_at, result]
               );
             }
-            db.run('DELETE FROM authorized_starts WHERE key = ?', [key]);
           })();
           continue;
         }

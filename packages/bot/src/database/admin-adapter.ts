@@ -1628,7 +1628,9 @@ export class AdminAdapter {
 
   async settleAuthorizedProviderQuota(
     key: string
-  ): Promise<'settled' | 'pending' | 'unverified_image' | 'unexpected_resource'> {
+  ): Promise<
+    'settled' | 'pending' | 'unverified_image' | 'unverified_provider' | 'unexpected_resource'
+  > {
     const query = {
       text: `SELECT status, resource, reported_actual_amount,
                     expires_at <= NOW() AS expired
@@ -1648,11 +1650,9 @@ export class AdminAdapter {
     if (reservation.status === 'released' || reservation.status === 'committed') return 'settled';
     if (!reservation.expired || reservation.status !== 'attempted') return 'pending';
     if (reservation.resource === 'voice_minutes') return 'unexpected_resource';
-    if (reservation.resource === 'images' && reservation.reported_actual_amount === null) {
-      return 'unverified_image';
-    }
     // A terminal SQLite measurement can arrive during this query or a lease handoff.
-    if (reservation.reported_actual_amount === null) return 'pending';
+    if (reservation.reported_actual_amount === null)
+      return reservation.resource === 'images' ? 'unverified_image' : 'unverified_provider';
     const settlement = await this.commitQuotaUsage(key, reservation.reported_actual_amount);
     if (
       settlement.status !== 'committed' ||

@@ -1,7 +1,7 @@
 import { expect, mock, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdminAdapter } from '../../database/admin-adapter';
@@ -125,6 +125,50 @@ test.each(['SQLITE_BUSY', 'SQLITE_FULL'])(
     }
   }
 );
+
+test('an authorization replay cannot archive a concurrent exact measurement', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-quota-handoff-'));
+  const reading = Promise.withResolvers<void>();
+  const result = Promise.withResolvers<'unverified_provider'>();
+  const store = {
+    recoverUnstartedProviderQuota: mock(async () => true),
+    settleAuthorizedProviderQuota: mock(() => {
+      reading.resolve();
+      return result.promise;
+    }),
+    releaseRejectedImageQuotaUsage: mock(),
+    recordQuotaUsageActual: mock(),
+    commitQuotaUsage: mock()
+  };
+  const journal = () => new ProviderQuotaJournal(store, 'app', async () => 'fixture', directory);
+  const previous = journal();
+  try {
+    await previous.prepare();
+    previous.beginStart('fixture-key');
+    previous.authorizeStart('fixture-key');
+    previous.finish('fixture-key');
+    const replay = journal().flush(Date.now() + 3 * 60 * 60 * 1000);
+    await reading.promise;
+    try {
+      previous.recordActual('fixture-key', 300);
+    } finally {
+      result.resolve('unverified_provider');
+      await replay;
+    }
+    const file = readdirSync(directory).find(name => name.endsWith('.sqlite'))!;
+    const db = openLocalQuotaJournal(join(directory, file));
+    try {
+      expect(db.query('SELECT key, actual_amount FROM measurements').all()).toEqual([
+        { key: 'fixture-key', actual_amount: 300 }
+      ]);
+      expect(db.query('SELECT key FROM unresolved_authorized_starts').all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test('a restarted worker claims recovery before the previous worker can authorize dispatch', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'silo-image-start-claim-'));
