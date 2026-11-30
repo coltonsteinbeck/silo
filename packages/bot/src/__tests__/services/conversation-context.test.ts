@@ -137,6 +137,12 @@ describe('conversation-context', () => {
     ).toBe(true);
     expect(isCurrentStatusQuestion('Did the game launch in 2020?')).toBe(false);
     expect(isCurrentStatusQuestion('Was Product X still supported in 2019 or 2020?')).toBe(false);
+    expect(isCurrentStatusQuestion('What was the latest release in 2020 for Linux?')).toBe(false);
+    expect(isCurrentStatusQuestion('Was Product X still available in 2020 in Europe?')).toBe(false);
+    expect(isCurrentStatusQuestion('Was the game announced in 2020 released yet?')).toBe(true);
+    expect(
+      isCurrentStatusQuestion('Did the game released in 2020 still receive updates in 2021?')
+    ).toBe(false);
     expect(
       isCurrentStatusQuestion('What updates did the game released in 2020 get this week?')
     ).toBe(true);

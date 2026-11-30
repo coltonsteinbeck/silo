@@ -43,3 +43,8 @@ BEGIN
   END IF;
 END;
 $image_receipt_acl_provenance$;
+
+-- DOWN MIGRATION (schema rollback only)
+-- Preserve the receipts before dropping this table. They identify which
+-- column grants can be reversed when downgrading the receipt visibility repair.
+-- DROP TABLE IF EXISTS app_private.image_receipt_acl_receipts;
