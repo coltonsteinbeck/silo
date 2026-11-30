@@ -242,6 +242,7 @@ export class SpeakCommand implements Command {
       await voiceSessionManager.joinChannel(voiceChannel, rollback => {
         rollbackUnusedConnection = rollback;
       });
+      requireParticipation();
 
       // Start the realtime session for this user with custom instructions
       const voice = interaction.options.getString('voice') || 'alloy';

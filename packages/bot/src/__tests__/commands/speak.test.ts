@@ -145,6 +145,7 @@ describe('SpeakCommand', () => {
       'left channel',
       'left during reservation',
       'other request joined during reservation',
+      'left during join',
       'left during connection',
       'bot muted before authorization',
       'success reply failed twice',
@@ -205,6 +206,7 @@ describe('SpeakCommand', () => {
       const manager = new VoiceSessionManager({
         joinVoice: (({ channelId }: { channelId: string }) => {
           activity.push('join');
+          if (access === 'left during join') interaction.member.voice.channelId = 'another-channel';
           return Object.assign(new EventEmitter(), {
             joinConfig: { channelId },
             state: { status: 'ready' },
@@ -344,6 +346,14 @@ describe('SpeakCommand', () => {
             content:
               'Join the selected voice channel with View Channel, Connect, and Speak permissions first.'
           });
+          return;
+        }
+        if (access === 'left during join') {
+          expect(activity).toEqual(['journal', 'reserve', 'join']);
+          expect(voiceSessionManager.startSpeaking).not.toHaveBeenCalled();
+          expect(releaseUnattemptedQuota).toHaveBeenCalledTimes(1);
+          expect(record).not.toHaveBeenCalled();
+          expect(manager.hasSession(interaction.guildId)).toBe(false);
           return;
         }
         if (access === 'left during connection') {
