@@ -457,7 +457,10 @@ export function settleVoiceQuotaOnLeaseLoss(
     }));
     const concurrency = ${SHUTDOWN_SETTLEMENT_CONCURRENCY};
     const shared = voiceOutcomes.length > 0 && providerOutcomes.length > 0;
-    const voiceSlots = shared ? Math.floor(concurrency / 2) : concurrency;
+    // Give each active lane a share of the pool, then lend slots it cannot use.
+    const voiceSlots = shared
+      ? Math.min(voiceOutcomes.length, Math.max(Math.floor(concurrency / 2), concurrency - providerOutcomes.length))
+      : concurrency;
     const providerSlots = shared ? concurrency - voiceSlots : concurrency;
     const runLane = async (outcomes, slots) => {
       if (!outcomes.length) return;
