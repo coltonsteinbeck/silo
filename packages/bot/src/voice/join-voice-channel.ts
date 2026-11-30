@@ -94,7 +94,10 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
           if (
             payload.op === GatewayOpcodes.VoiceStateUpdate &&
             (payload.d.channel_id !== outboundChannel ||
-              (!transition.channelId && payload.d.channel_id !== lastState?.channel_id))
+              (!transition.channelId &&
+                (payload.d.channel_id !== lastState?.channel_id ||
+                  (payload.d.channel_id !== null &&
+                    connection?.state.status !== VoiceConnectionStatus.Ready))))
           ) {
             outboundChannel = payload.d.channel_id;
             transition.channelId = outboundChannel ?? null;

@@ -147,6 +147,36 @@ describe('VoiceSessionManager guild voice coordination', () => {
     expect(created.destroy).toHaveBeenCalledTimes(1);
   });
 
+  test('reusing a connection retires the previous reconnect listeners and waits', async () => {
+    const reused = connection();
+    const waiting = Promise.withResolvers<void>();
+    const manager = new VoiceSessionManager({
+      joinVoice: mock(() => reused) as never,
+      waitForState: async (value, status) => {
+        if (status !== VoiceConnectionStatus.Ready) {
+          await waiting.promise;
+          throw new Error('reconnect timed out');
+        }
+        return value;
+      }
+    });
+    await manager.joinChannel(channel as never);
+    const oldDisconnect = reused.listeners(VoiceConnectionStatus.Disconnected)[0]!;
+    const pending = oldDisconnect();
+    await manager.leaveGuild('guild');
+    expect(reused.listenerCount(VoiceConnectionStatus.Disconnected)).toBe(0);
+    expect(reused.listenerCount(VoiceConnectionStatus.Destroyed)).toBe(0);
+    reused.state.status = VoiceConnectionStatus.Ready;
+    await manager.joinChannel(channel as never);
+    waiting.resolve();
+    await pending;
+    expect(manager.hasSession('guild')).toBe(true);
+    expect(reused.listenerCount(VoiceConnectionStatus.Disconnected)).toBe(1);
+    expect(reused.listenerCount(VoiceConnectionStatus.Destroyed)).toBe(1);
+    expect(reused.listenerCount('error')).toBe(1);
+    await manager.leaveGuild('guild');
+  });
+
   test('a join waits past old-channel readiness for the requested channel', async () => {
     const reused = connection();
     const manager = new VoiceSessionManager({

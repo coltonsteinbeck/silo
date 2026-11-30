@@ -71,6 +71,9 @@ describe('conversation-context', () => {
     expect(
       isCurrentStatusQuestion('Could you please write a headline using "Available now"?')
     ).toBe(false);
+    expect(isCurrentStatusQuestion('Is the mutex released?')).toBe(false);
+    expect(isCurrentStatusQuestion('Is the write lock released yet?')).toBe(false);
+    expect(isCurrentStatusQuestion('Has Product X launched?')).toBe(true);
     expect(isCurrentStatusQuestion('Is Product X available now?')).toBe(true);
     expect(isCurrentStatusQuestion('Is Adobe After Effects available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 available?')).toBe(true);

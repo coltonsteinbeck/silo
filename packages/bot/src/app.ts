@@ -713,9 +713,9 @@ export async function startBot(): Promise<void> {
 
   // Initialize health server
   let scopedReady = commandSyncMode === 'legacy';
-  const drainQuota = async (signal: AbortSignal) => {
+  const drainQuota = async (signal: AbortSignal, deadlineMs: number) => {
     await Promise.all([
-      voiceQuotaJournal?.drainOnShutdown(signal),
+      voiceQuotaJournal?.drainOnShutdown(signal, deadlineMs),
       providerQuotaJournal?.drainOnShutdown(signal)
     ]);
   };
@@ -1294,8 +1294,9 @@ export async function startBot(): Promise<void> {
           const mentionLabelSuffix = aliasKey
             ? createConversationLabelSuffix(aliasKey, guildId, message.channelId)
             : undefined;
+          const contentWithoutBotMention = message.content.replace(botMentionPattern, '').trim();
           const userContent = renderReadableUserMentions(
-            message.content.replace(botMentionPattern, '').trim(),
+            contentWithoutBotMention,
             message,
             mentionLabelSuffix
           );
@@ -3673,8 +3674,14 @@ export async function startBot(): Promise<void> {
 
           // Fire-and-forget: post-LLM writes don't block the user-facing response
           const assistantUserId = message.client.user?.id || message.author.id;
-          // Turn-local fallback aliases cannot be resolved on a later turn.
-          const conversationWrite = aliasKey
+          // Keep standalone turns when the alias lookup fails. Reply text and
+          // speaker labels sent to the model can carry turn-local aliases.
+          const canStoreConversation =
+            Boolean(aliasKey) ||
+            (userContent === contentWithoutBotMention &&
+              !conversationContext.referencedContent &&
+              speakerLabels.size === 0);
+          const conversationWrite = canStoreConversation
             ? db.storeConversationTurn({
                 turnId: randomUUID(),
                 requesterUserId: message.author.id,
@@ -3711,7 +3718,7 @@ export async function startBot(): Promise<void> {
                 }
               })
             : Promise.resolve();
-          if (aliasKey && !finalPersistenceEligible) {
+          if (canStoreConversation && !finalPersistenceEligible) {
             logger.info('Stored conversation turn as ineligible for future prompt context', {
               guildId,
               channelId: message.channelId,

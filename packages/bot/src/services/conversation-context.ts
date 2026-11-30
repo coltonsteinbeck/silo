@@ -205,7 +205,11 @@ const CURRENT_STATUS_CUE =
 const CURRENT_STATUS_SUBJECT =
   /\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|come out|out now|available|status|updates?|news|versions?)\b/i;
 const IMPLICIT_RELEASE_STATUS =
-  /^(?:has|have|is|are|did)\b.{1,180}\b(?:releas(?:e|ed)|launch(?:ed)?|out yet|available(?: yet)?)\b[?.!]*$/i;
+  /^(?:has|have|is|are|did)\s+(.{1,180}?)\s+(?:releas(?:e|ed)|launch(?:ed)?|out|available)(?:\s+(?:yet|already|now))?[?.!]*$/i;
+const CODE_LIFECYCLE_SUBJECT =
+  /^(?:(?:read|write|shared|exclusive|async|database)\s+)*(?:mutex|locks?|semaphores?|latches|threads?|process(?:es)?|transactions?|sockets?|memory|resources?)(?:\s|$)/i;
+const NAMED_RELEASE_SUBJECT = /\b[A-Z][\w.+-]+\b/;
+const RELEASE_SUBJECT_DETERMINER = /^(?:(?:the|a|an|this|that|these|those|our|my|your)\s+)+/i;
 const PRODUCT_SUPPORT_QUESTION =
   /^(?:(?:is|are)\b.{1,180}\bsupported\b|(?:does|do)\b.{1,180}\b(?:still|currently|now)\s+support\s).{0,100}$/i;
 const PRODUCT_SUPPORT_SUBJECT =
@@ -247,9 +251,19 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
   }
   if (TEXT_TASK_REQUEST.test(normalized) || isLinkedPageContextRequest(normalized)) return false;
   if (hasHistoricalStatusReference(normalized)) return false;
+  const releaseSubject = IMPLICIT_RELEASE_STATUS.exec(normalized)?.[1]?.replace(
+    RELEASE_SUBJECT_DETERMINER,
+    ''
+  );
+  if (releaseSubject && CODE_LIFECYCLE_SUBJECT.test(releaseSubject)) return false;
   return (
     (CURRENT_STATUS_CUE.test(normalized) && CURRENT_STATUS_SUBJECT.test(normalized)) ||
-    IMPLICIT_RELEASE_STATUS.test(normalized) ||
+    (releaseSubject !== undefined &&
+      (PRODUCT_SUPPORT_SUBJECT.test(releaseSubject) ||
+        /\b(?:games?|expansions?|films?|albums?|updates?|patches?|trailers?)\b/i.test(
+          releaseSubject
+        ) ||
+        NAMED_RELEASE_SUBJECT.test(releaseSubject))) ||
     (PRODUCT_SUPPORT_QUESTION.test(normalized) &&
       (PRODUCT_SUPPORT_SUBJECT.test(normalized) || VERSIONED_PRODUCT_NAME.test(normalized)))
   );

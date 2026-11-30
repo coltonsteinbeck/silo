@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import { VoiceQuotaJournal } from '../../voice/quota-journal';
 import { openLocalQuotaJournal } from '../../database/local-quota-journal';
@@ -15,7 +16,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
-test.each(['reserved', 'released', 'missing'] as const)(
+test.each(['reserved', 'released'] as const)(
   'preserves a measurement as unsettled when the restored reservation is %s',
   async status => {
     const commitQuotaUsage = mock(async () => {
@@ -24,8 +25,7 @@ test.each(['reserved', 'released', 'missing'] as const)(
     const store = {
       commitQuotaUsage,
       recoverVoiceQuotaStart,
-      getVoiceQuotaReservation: async () =>
-        status === 'missing' ? null : { status, actualAmount: null }
+      getVoiceQuotaReservation: async () => ({ status, actualAmount: null })
     };
     const original = new VoiceQuotaJournal(store, 'app', database, directory);
     original.record('restored-voice', 2);
@@ -45,6 +45,48 @@ test.each(['reserved', 'released', 'missing'] as const)(
     }
   }
 );
+
+test('replays an unreadable measurement after the backend regains access', async () => {
+  let visible = false;
+  const commit = mock(async (key: string, amount: number) => {
+    if (!visible) throw new Error('cannot commit');
+    return {
+      idempotencyKey: key,
+      status: 'committed' as const,
+      reservedAmount: 10,
+      actualAmount: amount,
+      usageDate: '2026-01-01',
+      idempotent: false
+    };
+  });
+  const journal = new VoiceQuotaJournal(
+    {
+      commitQuotaUsage: commit,
+      recoverVoiceQuotaStart,
+      getVoiceQuotaReservation: async () => (visible ? getVoiceQuotaReservation() : null)
+    },
+    'app',
+    database,
+    directory
+  );
+  journal.record('scoped-voice', 2);
+  await journal.flush();
+  const journalPath = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+  const db = openLocalQuotaJournal(join(directory, journalPath));
+  try {
+    expect(db.query('SELECT minutes FROM pending').all()).toEqual([{ minutes: 2 }]);
+    expect(db.query('SELECT * FROM unsettled').all()).toEqual([]);
+    visible = true;
+    await journal.flush(Date.now() + 61_000);
+    expect(db.query('SELECT * FROM pending').all()).toEqual([]);
+    expect(commit.mock.calls.map(call => call.slice(0, 2))).toEqual([
+      ['scoped-voice', 2],
+      ['scoped-voice', 2]
+    ]);
+  } finally {
+    db.close();
+  }
+});
 
 test('retries ambiguous acknowledgements for the same amount, then removes the journaled entry', async () => {
   const commit = mock(async (key: string, amount: number, _timeout?: number) => ({
@@ -272,7 +314,7 @@ test('later voice measurements run when the first shutdown batch stalls', async 
     database,
     directory
   );
-  const keys = ['locked-1', 'locked-2', 'locked-3', 'locked-4', 'later'];
+  const keys = [...Array.from({ length: 20 }, (_, index) => `locked-${index}`), 'later'];
   for (const key of keys) {
     journal.begin(key);
     journal.authorize(key, 10);
@@ -280,11 +322,44 @@ test('later voice measurements run when the first shutdown batch stalls', async 
   chmodSync(directory, 0o755);
   try {
     for (const key of keys) journal.record(key, 2);
-    await journal.drainOnShutdown(AbortSignal.timeout(4_000));
+    await journal.drainOnShutdown(AbortSignal.timeout(750), performance.now() + 750);
     expect(commit.mock.calls.map(call => call.slice(0, 2))).toEqual(keys.map(key => [key, 2]));
   } finally {
     locked.resolve();
     chmodSync(directory, 0o700);
+  }
+});
+
+test('retries SQLite when a shutdown commit fails and journal storage recovers', async () => {
+  const commitQuotaUsage = mock(async () => {
+    chmodSync(directory, 0o700);
+    throw new Error('temporary PostgreSQL failure');
+  });
+  const journal = new VoiceQuotaJournal(
+    { commitQuotaUsage, recoverVoiceQuotaStart, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+  journal.begin('restart-measurement');
+  journal.authorize('restart-measurement', 10);
+  chmodSync(directory, 0o755);
+  try {
+    journal.record('restart-measurement', 2);
+    await journal.drainOnShutdown(AbortSignal.timeout(1_000));
+  } finally {
+    chmodSync(directory, 0o700);
+  }
+  expect(commitQuotaUsage).toHaveBeenCalledTimes(1);
+  const journalPath = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+  const db = openLocalQuotaJournal(join(directory, journalPath));
+  try {
+    expect(db.query('SELECT reservation_key, minutes FROM pending').all()).toEqual([
+      { reservation_key: 'restart-measurement', minutes: 2 }
+    ]);
+    expect(db.query('SELECT * FROM voice_starts').all()).toEqual([]);
+  } finally {
+    db.close();
   }
 });
 

@@ -143,6 +143,31 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
           channelId: '6'
         }
       });
+
+      connection.state = { ...returned, status: VoiceConnectionStatus.Ready };
+      connection.rejoin({ channelId: '6', selfDeaf: true, selfMute: true });
+      stateUpdate('returned-session', '6');
+      expect(isVoiceReadyInChannel(connection, '6')).toBe(true);
+      expect(openSocket).toHaveBeenCalledTimes(8);
+
+      (connection as unknown as { onNetworkingClose: (code: number) => void }).onNetworkingClose(
+        4006
+      );
+      serverUpdate('reconnected.example.invalid');
+      expect(openSocket).toHaveBeenCalledTimes(8);
+      stateUpdate('reconnected-session', '6');
+      expect(openSocket).toHaveBeenCalledTimes(9);
+      expect(connection.state).toMatchObject({
+        status: VoiceConnectionStatus.Connecting,
+        networking: {
+          state: {
+            connectionOptions: {
+              endpoint: 'reconnected.example.invalid',
+              sessionId: 'reconnected-session'
+            }
+          }
+        }
+      });
     } finally {
       openSocket.mockRestore();
       connection.destroy();

@@ -24,6 +24,7 @@ interface SessionInfo {
   guildId: string;
   channelId: string;
   leaseToken: GuildVoiceLeaseToken;
+  detachConnectionListeners: () => void;
 }
 
 export interface VoiceSessionRuntimeDependencies {
@@ -44,6 +45,8 @@ const defaultRuntime: VoiceSessionRuntimeDependencies = {
   waitForState: (connection, status, timeoutMs, signal) =>
     entersState(connection, status, signal ?? timeoutMs)
 };
+
+const monitoredConnections = new WeakSet<VoiceConnection>();
 
 export class VoiceSessionConflictError extends Error {}
 
@@ -146,16 +149,19 @@ export class VoiceSessionManager {
     };
 
     logger.debug('[VoiceSessionManager] Joining Discord voice', { state: connection.state.status });
-    connection.on('stateChange', (oldState, newState) => {
-      logger.debug('[VoiceSessionManager] Discord voice state changed', {
-        previousState: oldState.status,
-        state: newState.status
+    // Keep one error handler while the Discord connection remains reusable.
+    if (!monitoredConnections.has(connection)) {
+      monitoredConnections.add(connection);
+      connection.on('stateChange', (oldState, newState) => {
+        logger.debug('[VoiceSessionManager] Discord voice state changed', {
+          previousState: oldState.status,
+          state: newState.status
+        });
       });
-    });
-
-    connection.on('error', (error: Error) => {
-      logger.error('[VoiceSessionManager] Connection error:', error);
-    });
+      connection.on('error', (error: Error) => {
+        logger.error('[VoiceSessionManager] Connection error:', error);
+      });
+    }
 
     const destroyed = new AbortController();
     const abortDestroyed = () =>
@@ -191,12 +197,47 @@ export class VoiceSessionManager {
       );
     }
 
+    const retired = new AbortController();
+    const onDisconnected = async () => {
+      const reconnectWait = new AbortController();
+      const reconnectSignal = AbortSignal.any([
+        retired.signal,
+        reconnectWait.signal,
+        AbortSignal.timeout(5_000)
+      ]);
+      try {
+        await Promise.race([
+          this.runtime.waitForState(
+            connection,
+            VoiceConnectionStatus.Signalling,
+            5_000,
+            reconnectSignal
+          ),
+          this.runtime.waitForState(
+            connection,
+            VoiceConnectionStatus.Connecting,
+            5_000,
+            reconnectSignal
+          )
+        ]);
+      } catch {
+        this.cleanup(guildId, sessionInfo);
+      } finally {
+        reconnectWait.abort();
+      }
+    };
+    const onDestroyed = () => this.cleanup(guildId, sessionInfo);
     const sessionInfo: SessionInfo = {
       connection,
       activeSpeakers: new Map(),
       guildId,
       channelId: channel.id,
-      leaseToken: reservation.token
+      leaseToken: reservation.token,
+      detachConnectionListeners: () => {
+        connection.off(VoiceConnectionStatus.Disconnected, onDisconnected);
+        connection.off(VoiceConnectionStatus.Destroyed, onDestroyed);
+        retired.abort();
+      }
     };
     if (!guildVoiceCoordinator.commit(guildId, reservation.token, sessionInfo)) {
       abandon();
@@ -204,23 +245,8 @@ export class VoiceSessionManager {
     }
     this.sessions.set(guildId, sessionInfo);
 
-    // Handle disconnection
-    connection.on(VoiceConnectionStatus.Disconnected, async () => {
-      try {
-        await Promise.race([
-          this.runtime.waitForState(connection, VoiceConnectionStatus.Signalling, 5_000),
-          this.runtime.waitForState(connection, VoiceConnectionStatus.Connecting, 5_000)
-        ]);
-        // Connection is reconnecting
-      } catch {
-        // Connection is truly disconnected
-        this.cleanup(guildId, connection);
-      }
-    });
-
-    connection.on(VoiceConnectionStatus.Destroyed, () => {
-      this.cleanup(guildId, connection);
-    });
+    connection.on(VoiceConnectionStatus.Disconnected, onDisconnected);
+    connection.on(VoiceConnectionStatus.Destroyed, onDestroyed);
 
     onCreated?.(async () => {
       if (this.sessions.get(guildId) === sessionInfo && sessionInfo.activeSpeakers.size === 0) {
@@ -359,7 +385,7 @@ export class VoiceSessionManager {
     const sessionInfo = this.sessions.get(guildId);
     if (!sessionInfo || sessionInfo.channelId === channelId) return;
     const { connection } = sessionInfo;
-    this.cleanup(guildId, connection);
+    this.cleanup(guildId, sessionInfo);
     if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
   }
 
@@ -413,6 +439,7 @@ export class VoiceSessionManager {
     if (!sessionInfo) return;
 
     this.sessions.delete(guildId);
+    sessionInfo.detachConnectionListeners();
     // Stop all active speakers while the guild voice lease still protects the connection.
     for (const [userId, speaker] of sessionInfo.activeSpeakers) {
       try {
@@ -433,16 +460,17 @@ export class VoiceSessionManager {
   /**
    * Cleanup a guild's session (internal)
    */
-  private cleanup(guildId: string, connection: VoiceConnection): void {
-    const sessionInfo = this.sessions.get(guildId);
-    if (!sessionInfo || sessionInfo.connection !== connection) return;
+  private cleanup(guildId: string, sessionInfo: SessionInfo): void {
+    if (this.sessions.get(guildId) !== sessionInfo) return;
+
+    this.sessions.delete(guildId);
+    sessionInfo.detachConnectionListeners();
 
     // Stop all active speakers
     for (const speaker of sessionInfo.activeSpeakers.values()) {
       void speaker.stop().catch(() => {});
     }
 
-    this.sessions.delete(guildId);
     if (!guildVoiceCoordinator.release(guildId, sessionInfo.leaseToken)) {
       guildVoiceCoordinator.stop(guildId, 'speech', sessionInfo);
     }

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import { logger } from '@silo/core';
 import type { ClientConfig } from 'pg';
@@ -242,10 +243,31 @@ export class VoiceQuotaJournal {
     }));
   }
 
-  async drainOnShutdown(signal: AbortSignal): Promise<void> {
+  async drainOnShutdown(
+    signal: AbortSignal,
+    deadlineMs = performance.now() + COMMIT_TIMEOUT_MS
+  ): Promise<void> {
     this.closing = true;
-    // Memory-only measurements must start before unrelated durable lookups finish.
-    await this.flushUnjournaled(signal);
+    // Try every SQLite write before waiting on PostgreSQL. Leave time to retry
+    // SQLite after failed commits, and share the remaining time across waves.
+    this.retryJournalWrites(signal);
+    const batch = [...this.unjournaled].filter(([key]) => this.ownedMeasurements.has(key));
+    const concurrency = Math.min(SHUTDOWN_SETTLEMENT_CONCURRENCY, batch.length);
+    let next = 0;
+    const worker = async () => {
+      while (!signal.aborted && next < batch.length) {
+        const waves = Math.ceil((batch.length - next) / concurrency);
+        const attemptMs = Math.min(
+          SHUTDOWN_SETTLEMENT_ATTEMPT_MS,
+          Math.max(1, Math.floor((deadlineMs - performance.now()) / (waves + 1)))
+        );
+        const [key, minutes] = batch[next++]!;
+        await this.settleUnjournaled(key, minutes, attemptMs);
+        if (!signal.aborted) this.retryJournalWrite(key, minutes);
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, worker));
+    this.retryJournalWrites(signal);
     if (!signal.aborted) this.cleanSettledStarts();
     if (this.unjournaled.size) {
       logger.warn('Voice measurements still require recovery after shutdown', {
@@ -254,44 +276,52 @@ export class VoiceQuotaJournal {
     }
   }
 
-  private async flushUnjournaled(signal?: AbortSignal): Promise<void> {
-    const pending = [...this.unjournaled];
-    const batch = signal ? pending : pending.slice(0, REPLAY_BATCH_SIZE);
-    let next = 0;
-    const worker = async () => {
-      while (!signal?.aborted && (signal || !this.closing) && next < batch.length) {
-        const [key, minutes] = batch[next++]!;
-        await this.settleUnjournaled(key, minutes, Boolean(signal));
-      }
-    };
-    const concurrency = signal ? SHUTDOWN_SETTLEMENT_CONCURRENCY : 1;
-    await Promise.all(Array.from({ length: Math.min(concurrency, batch.length) }, worker));
+  private retryJournalWrites(signal: AbortSignal): void {
+    for (const [key, minutes] of this.unjournaled) {
+      if (signal.aborted) return;
+      this.retryJournalWrite(key, minutes);
+    }
   }
 
-  private async settleUnjournaled(key: string, minutes: number, draining: boolean): Promise<void> {
+  private retryJournalWrite(key: string, minutes: number): void {
     if (this.unjournaled.get(key) !== minutes) return;
     try {
-      this.record(key, minutes, !draining);
+      this.record(key, minutes, false);
+    } catch (error) {
+      logger.warn('Voice quota measurement conflicts with journal storage', {
+        errorType: error instanceof Error ? error.name : 'unknown'
+      });
+    }
+  }
+
+  private async flushUnjournaled(): Promise<void> {
+    for (const [key, minutes] of [...this.unjournaled].slice(0, REPLAY_BATCH_SIZE)) {
+      if (this.closing) return;
+      await this.settleUnjournaled(key, minutes);
+    }
+  }
+
+  private async settleUnjournaled(key: string, minutes: number, attemptMs?: number): Promise<void> {
+    if (this.unjournaled.get(key) !== minutes) return;
+    try {
+      if (attemptMs === undefined) this.record(key, minutes);
       // A measurement owned by this runtime can settle directly if SQLite is unavailable.
       if (this.unjournaled.has(key) && this.ownedMeasurements.has(key)) {
-        if (draining) {
+        if (attemptMs === undefined) {
+          await this.commit(key, minutes);
+        } else {
           const expired = Promise.withResolvers<never>();
-          // A periodic settlement may already own this key. Give it the same
-          // wait budget without starting another commit or blocking later keys.
+          // A periodic settlement may already own this key. Limit the wait
+          // without starting another commit or delaying later measurements.
           const timer = setTimeout(
             () => expired.reject(new Error('Voice settlement timed out')),
-            SHUTDOWN_SETTLEMENT_ATTEMPT_MS
+            attemptMs
           );
           try {
-            await Promise.race([
-              this.commit(key, minutes, SHUTDOWN_SETTLEMENT_ATTEMPT_MS),
-              expired.promise
-            ]);
+            await Promise.race([this.commit(key, minutes, attemptMs), expired.promise]);
           } finally {
             clearTimeout(timer);
           }
-        } else {
-          await this.commit(key, minutes);
         }
         this.unjournaled.delete(key);
         this.ownedMeasurements.delete(key);
@@ -348,9 +378,11 @@ export class VoiceQuotaJournal {
           } catch (error) {
             if (this.closing) return;
             const reservation = await this.store.getVoiceQuotaReservation(key);
-            if (reservation?.status === 'attempted') throw error;
-            if (reservation?.status !== 'committed' || reservation.actualAmount !== minutes) {
-              unsettledStatus = reservation?.status ?? 'missing';
+            // Missing and out-of-scope reservations are indistinguishable to
+            // a scoped login. Keep the measurement eligible for replay.
+            if (!reservation || reservation.status === 'attempted') throw error;
+            if (reservation.status !== 'committed' || reservation.actualAmount !== minutes) {
+              unsettledStatus = reservation.status;
             }
           }
           journal.transaction(() => {

@@ -35,6 +35,8 @@ Keep the schema and migration history in place during an application-only rollba
 
 Inspect the migration ledgers used by the deployment runner, including `public.schema_migrations`, `supabase_migrations.schema_migrations`, and `supabase_migrations.migrations` where present. In the same transaction as the downgrade, remove only the matching rows for the migrations being reversed. Match the full filename in a `filename` column, the numeric filename prefix in a `version` column, and the exact filename stem without `.sql` in a `name` column. Check for any of those exact key forms in each ledger's tracking columns. Check every available ledger since the runner treats a match in any ledger as applied. After committing, confirm that the runner lists the reversed migrations as pending. Application-only rollback keeps every ledger entry.
 
+The migration that retires the two table-wide reservation policies stays applied during identity ACL and reconciler downgrades. Reapplying the identity ACL restores the recorded grants and the identity policy. The reservation policies continue to come from backend provisioning.
+
 ## Backend provisioning
 
 The conversation alias key and quota journal namespace depend on the database's singleton identity. Use the same namespace after restoring the database when the existing journal must be replayed.
@@ -54,5 +56,7 @@ GRANT EXECUTE ON FUNCTION app_private.has_legacy_image_release_receipt(text, tim
 ```
 
 Provision the backend login's grants and row policies for the usage tables and quota routines. The quota identity and recovery grants leave the reservation scope defined by those policies. The migration removes only the two table-wide fallback policies. Custom policies and the existing service role policy continue to apply. A custom role that previously relied on a fallback needs an explicit reservation policy for its intended guild scope. Verify identity lookup, a reservation, and recovery using that login in a disposable database before using it to run Silo. If the identity migration reports public or API access, inspect the table and column grants and role memberships. Remove the unintended access through an operator-reviewed change before retrying.
+
+Before narrowing a backend login's guild scope, drain the quota journals under the original login and check both queues for the guilds being removed. If a reservation cannot be read, its measured voice entry and its unconfirmed provider start stay queued. Replay with a login that can see and settle the reservation. If a database administrator confirms the reservation is absent after a restore, account for the journal entry as part of reconciliation and preserve the measured amount for review.
 
 Voice quota starts at authorized provider dispatch. An attempt rejected after dispatch can still consume the one-minute minimum. Failures before authorization release the reservation without a debit.

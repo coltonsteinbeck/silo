@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import type { Client } from 'discord.js';
 import type { logger as coreLogger } from '@silo/core';
 import type { PostgresAdapter } from '../database/postgres';
@@ -32,7 +33,7 @@ export async function shutdownApplication({
   releaseRuntimeLease?: () => Promise<void>;
   shutdownTracing: () => Promise<void>;
   stopRadio?: () => Promise<void>;
-  drainQuota?: (signal: AbortSignal) => Promise<void>;
+  drainQuota?: (signal: AbortSignal, deadlineMs: number) => Promise<void>;
   log: Logger;
   exit?: (code?: number) => never;
   tracingShutdownTimeoutMs?: number;
@@ -71,12 +72,13 @@ export async function shutdownApplication({
     log.error('Failed to stop radio playback during shutdown:', error);
   }
 
+  const quotaDeadlineMs = performance.now() + quotaShutdownTimeoutMs;
   const quotaDeadline = AbortSignal.timeout(quotaShutdownTimeoutMs);
   const quotaTimedOut = new Promise<void>(resolve =>
     quotaDeadline.addEventListener('abort', () => resolve(), { once: true })
   );
   try {
-    if (drainQuota) await Promise.race([drainQuota(quotaDeadline), quotaTimedOut]);
+    if (drainQuota) await Promise.race([drainQuota(quotaDeadline, quotaDeadlineMs), quotaTimedOut]);
   } catch (error) {
     log.error('Failed to drain quota during shutdown:', error);
   }

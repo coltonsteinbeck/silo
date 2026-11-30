@@ -1126,15 +1126,30 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         CREATE POLICY fixture_usage ON public.usage_tracking TO silo_quota_backend_fixture USING (TRUE);
       `);
         await client.query(migration);
+        await client.query(`
+          CREATE POLICY quota_backend_read ON public.quota_usage_reservations
+            FOR SELECT USING (TRUE);
+          CREATE POLICY quota_backend_update ON public.quota_usage_reservations
+            FOR UPDATE USING (TRUE);
+        `);
         await client.query(
           readFileSync(
             new URL(
-              '../../../../../supabase/migrations/20261130120000_preserve_quota_reservation_scope.sql',
+              '../../../../../supabase/migrations/20261130125800_keep_quota_reservations_guild_scoped.sql',
               import.meta.url
             ),
             'utf8'
           )
         );
+        // Roll back and reapply only the identity ACL, with the scope repair still applied.
+        await client.query(`
+          REVOKE SELECT ON public.voice_quota_database_identity FROM silo_quota_backend_fixture;
+          REVOKE EXECUTE ON FUNCTION public.recover_voice_quota_start(text, integer)
+            FROM silo_quota_backend_fixture;
+          DROP POLICY voice_quota_existing_backend_read ON public.voice_quota_database_identity;
+          DROP TABLE app_private.voice_quota_acl_receipts;
+        `);
+        await client.query(migration);
         const providerRecoveryMigration = readFileSync(
           new URL(
             '../../../../../supabase/migrations/20261130123000_grant_backend_provider_quota_recovery.sql',
@@ -1177,6 +1192,11 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
             ])
           ).rows
         ).toEqual([{ recovered: true }]);
+        const recoverSql = 'SELECT public.recover_unstarted_provider_quota($1) AS recovered';
+        expect((await client.query(recoverSql, [randomUUID()])).rows).toEqual([
+          { recovered: false }
+        ]);
+        expect((await client.query(recoverSql, [otherKey])).rows).toEqual([{ recovered: false }]);
         expect(
           (await client.query('SELECT status FROM public.commit_quota_usage($1, 1)', [key])).rows
         ).toEqual([{ status: 'committed' }]);
@@ -1632,6 +1652,73 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       }
     }
   );
+
+  test('settlement and the sweep lock the guild before recreating its user aggregate', async () => {
+    const pool = await openPool();
+    const sweeper = await pool.connect();
+    const direct = await pool.connect();
+    const guildId = randomUUID();
+    const key = randomUUID();
+    const userId = 'retained-member';
+    let settled: Promise<unknown> | undefined;
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      await reserve(pool, {
+        guildId,
+        key,
+        userId,
+        resource: 'text_tokens',
+        requested: 5,
+        minimum: 5
+      });
+      await lifecycle(pool, 'mark_quota_usage_attempted', key);
+      await pool.query(
+        `UPDATE public.quota_usage_reservations
+          SET created_at = NOW() - INTERVAL '2 hours',
+              expires_at = NOW() - INTERVAL '1 hour',
+              reported_actual_amount = 2
+          WHERE idempotency_key = $1`,
+        [key]
+      );
+      await pool.query('DELETE FROM public.usage_tracking WHERE guild_id = $1', [guildId]);
+      const pids = await Promise.all([
+        sweeper.query<{ pid: number }>('SELECT pg_backend_pid() AS pid'),
+        direct.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
+      ]);
+      const sweepPid = pids[0].rows[0]!.pid;
+      const directPid = pids[1].rows[0]!.pid;
+      await sweeper.query('BEGIN');
+      await sweeper.query("SET LOCAL lock_timeout = '250ms'");
+      await sweeper.query('SELECT 1 FROM public.guild_daily_usage WHERE guild_id = $1 FOR UPDATE', [
+        guildId
+      ]);
+      const outcome = direct.query('SELECT status FROM public.commit_quota_usage($1, 2)', [key]);
+      settled = outcome.catch(() => {});
+      let waiting = false;
+      for (let attempt = 0; attempt < 100 && !waiting; attempt++) {
+        const blocked = await pool.query<{ blocked: boolean }>(
+          'SELECT $1::int = ANY(pg_blocking_pids($2::int)) AS blocked',
+          [sweepPid, directPid]
+        );
+        waiting = Boolean(blocked.rows[0]?.blocked);
+        if (!waiting) await Bun.sleep(5);
+      }
+      expect(waiting).toBe(true);
+      const sweep = await sweeper.query(
+        'SELECT * FROM public.reconcile_expired_quota_reservations(1)'
+      );
+      expect(sweep.rows).toEqual([{ processed: 1, committed: 1, released: 0, failed: 0 }]);
+      await sweeper.query('COMMIT');
+      expect((await outcome).rows).toEqual([{ status: 'committed' }]);
+    } finally {
+      await sweeper.query('ROLLBACK');
+      await settled;
+      sweeper.release();
+      direct.release();
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
+    }
+  });
 
   test('replays pre-existing quota and managed-policy schema without losing data', async () => {
     const pool = await openPool();

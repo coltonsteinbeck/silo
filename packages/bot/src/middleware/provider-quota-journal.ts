@@ -350,9 +350,12 @@ export class ProviderQuotaJournal {
             db.run(deleteOutcome[row.kind], [row.key]);
           } catch {
             db.run(retryOutcome[row.kind], [Date.now() + REPLAY_INTERVAL_MS, row.key]);
-            logger.warn('Provider quota outcome remains queued for settlement', {
-              outcome: row.kind
-            });
+            logger.warn(
+              row.kind === 'unstarted'
+                ? 'Provider start remains queued until reservation recovery can be confirmed'
+                : 'Provider quota outcome remains queued for settlement',
+              { outcome: row.kind }
+            );
           }
         }
         if (closingSignal) {
