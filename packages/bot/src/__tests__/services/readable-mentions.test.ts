@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { Message } from 'discord.js';
 import {
+  containsTurnLocalUserLabel,
   conversationSpeakerLabels,
   createConversationLabelSuffix,
   readableMessageAuthor,
@@ -11,6 +12,14 @@ import {
 
 const FIRST_ID = '1'.repeat(17);
 const SECOND_ID = '2'.repeat(17);
+
+test('only rejects stored text that contains a turn-local label', () => {
+  const labels = ['Alex #1', 'someone #2', 'Jordan'];
+  expect(containsTurnLocalUserLabel('Jordan said to run issue #100.', labels)).toBe(false);
+  expect(containsTurnLocalUserLabel('Ask ALEX #1 for details.', labels)).toBe(true);
+  expect(containsTurnLocalUserLabel('Ask user “Morgan #3”.', labels)).toBe(true);
+  expect(containsTurnLocalUserLabel('[Reply level 1 | user Morgan #3]', labels)).toBe(true);
+});
 
 test('disambiguates repeated display names without emitting Discord IDs', () => {
   const labels = conversationSpeakerLabels(

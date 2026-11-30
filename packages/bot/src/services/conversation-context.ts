@@ -291,7 +291,7 @@ export function hasHistoricalStatusReference(text: string): boolean {
   }
   return (
     (/\b(?:in|during|back in|from)\s+(?:19|20)\d{2}\b/i.test(text) &&
-      (/^(?:what|which|when)\s+(?:was|were|did)\b/i.test(text) ||
+      (/^(?:(?:what|which|when)\s+)?(?:was|were|did)\b/i.test(text) ||
         !CURRENT_STATUS_CUE.test(text))) ||
     (/\b(?:before|after|prior to|earlier than|later than)\b/i.test(comparisonText) &&
       !CURRENT_STATUS_CUE.test(text))

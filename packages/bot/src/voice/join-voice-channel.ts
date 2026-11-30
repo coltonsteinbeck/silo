@@ -23,11 +23,13 @@ export function isVoiceReadyInChannel(connection: VoiceConnection, channelId: st
     return false;
   }
   const transition = transitions.get(connection);
-  if (!transition) return true;
-  if (transition.channelId || transition.confirmedChannelId !== channelId) return false;
+  if (transition && (transition.channelId || transition.confirmedChannelId !== channelId)) {
+    return false;
+  }
 
   // A voice state packet updates joinConfig before the matching transport exists.
-  const networking = state.networking.state;
+  const networking = state.networking?.state;
+  if (!networking) return !transition;
   return 'connectionOptions' in networking && networking.connectionOptions.channelId === channelId;
 }
 

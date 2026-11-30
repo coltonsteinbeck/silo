@@ -137,6 +137,7 @@ import {
   conversationSpeakerLabels,
   createConversationLabelSuffix,
   renderHistoricalUserMentions,
+  containsTurnLocalUserLabel,
   renderReadableUserMentions
 } from './services/readable-mentions';
 import { shouldHandleAssistantMessage } from './services/message-trigger';
@@ -3699,13 +3700,16 @@ export async function startBot(): Promise<void> {
 
           // Fire-and-forget: post-LLM writes don't block the user-facing response
           const assistantUserId = message.client.user?.id || message.author.id;
-          // Keep standalone turns when the alias lookup fails. Reply text and
-          // speaker labels sent to the model can carry turn-local aliases.
+          // Preserve stable text even if the model saw turn-local labels in its history.
+          const localLabels = [
+            ...speakerLabels.values(),
+            ...replyContext.chain.map(message => message.userName)
+          ];
           const canStoreConversation =
             Boolean(aliasKey) ||
-            (userContent === contentWithoutBotMention &&
-              !conversationContext.referencedContent &&
-              speakerLabels.size === 0);
+            ![processedContent, conversationContext.referencedContent, responseContent].some(
+              content => content && containsTurnLocalUserLabel(content, localLabels)
+            );
           const conversationWrite = canStoreConversation
             ? db.storeConversationTurn({
                 turnId: randomUUID(),

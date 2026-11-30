@@ -83,6 +83,15 @@ export function renderHistoricalUserMentions(
   );
 }
 
+export function containsTurnLocalUserLabel(content: string, labels: Iterable<string>): boolean {
+  if (/\buser “[^”\r\n]+ #\d+”|\| user [^\]\r\n]+ #\d+\]/i.test(content)) return true;
+  const normalized = content.toLowerCase();
+  for (const label of labels) {
+    if (/ #\d+$/.test(label) && normalized.includes(label.toLowerCase())) return true;
+  }
+  return false;
+}
+
 /** Render only Discord-resolved user mentions; keep IDs in message metadata. */
 export function renderReadableUserMentions(
   content: string,

@@ -127,6 +127,8 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Is my conclusion supported?')).toBe(false);
     expect(isCurrentStatusQuestion('Is my 5-year-old still supported?')).toBe(false);
     expect(isCurrentStatusQuestion('Was ExampleOS 5 supported in 2014?')).toBe(false);
+    expect(isCurrentStatusQuestion('Was Product X still available in 2020?')).toBe(false);
+    expect(isCurrentStatusQuestion('Is Product X still available now?')).toBe(true);
     expect(
       isCurrentStatusQuestion(
         'Explain the difference between a current version and a supported version'

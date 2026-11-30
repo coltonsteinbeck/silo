@@ -271,6 +271,10 @@ apply_migration_with_tracking() {
             ;;
         20261129235900_confirm_quota_recovery.sql) acl_phase='schema' ;;
         20261130123000_grant_backend_provider_quota_recovery.sql) acl_phase='provider' ;;
+        20261130145900_scope_quota_receipt_visibility.sql)
+            acl_phase='receipt'
+            acl_capture="$SCRIPT_DIR/../supabase/migrations/20261130174500_record_image_receipt_acl_roles.sql"
+            ;;
     esac
     if [ -n "$acl_phase" ]; then
         sources=(-c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-before'"

@@ -1,6 +1,7 @@
 import { describe, expect, mock, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { PostgresAdapter } from '../../database/postgres';
 
 describe('PostgresAdapter migrations', () => {
@@ -29,6 +30,50 @@ describe('PostgresAdapter migrations', () => {
     expect(source).toContain("await client.query('ROLLBACK')");
     expect(source).not.toContain('Migration appears already applied');
     expect(source).not.toContain('isAlreadyAppliedMigrationError');
+  });
+
+  test('unrelated Supabase keys do not prevent baselining a legacy Silo schema', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'silo-migration-baseline-'));
+    const adapter = new PostgresAdapter('postgresql://fixture:fixture@example.invalid/test_db');
+    const query = mock(async (sql: string) => {
+      if (sql.includes('FROM information_schema.columns')) {
+        return {
+          rows: [
+            {
+              table_schema: 'supabase_migrations',
+              table_name: 'migrations',
+              column_name: 'version'
+            }
+          ]
+        };
+      }
+      if (sql.includes('AS migration_key')) return { rows: [{ migration_key: 'unrelated' }] };
+      if (sql.includes('AS user_memory')) {
+        return { rows: [{ user_memory: 'user_memory', server_memory: 'server_memory' }] };
+      }
+      if (sql === 'LEGACY MIGRATION') throw new Error('Legacy migration was replayed');
+      return { rows: [] };
+    });
+    try {
+      writeFileSync(join(directory, '001_legacy.sql'), 'LEGACY MIGRATION');
+      writeFileSync(join(directory, '999_forward.sql'), 'FORWARD MIGRATION');
+      const fixture = adapter as any;
+      fixture.resolveMigrationsDir = () => directory;
+      fixture.prepareMigrationTracker = async () => true;
+      fixture.assertControlTableSecurity = async () => {};
+      fixture.pool.connect = async () => ({ query, release: () => {} });
+      await fixture.runMigrations();
+      expect(adapter.getLastMigrationSummary()).toMatchObject({
+        baselineMarked: 1,
+        skipped: 1,
+        applied: 1,
+        succeeded: true
+      });
+      expect(query).toHaveBeenCalledWith('FORWARD MIGRATION');
+    } finally {
+      await adapter.disconnect();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   test('protects internal migration and ingress tables from Data API roles', () => {

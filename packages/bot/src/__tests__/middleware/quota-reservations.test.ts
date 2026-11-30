@@ -321,6 +321,64 @@ describe('QuotaMiddleware', () => {
       }
     );
 
+    test('retries a known cancellation after both settlement stores recover', async () => {
+      const directory = mkdtempSync(join(tmpdir(), 'silo-provider-cancellation-'));
+      const journal = new ProviderQuotaJournal(
+        mockAdminDb,
+        'app',
+        async () => 'fixture-database',
+        directory
+      );
+      const execute = mock(async () => ({ usage: 1 }));
+      const key = 'quota:unsent';
+      mockAdminDb.recoverUnstartedProviderQuota.mockResolvedValue(false);
+      try {
+        await journal.prepare();
+        const name = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+        const db = openLocalQuotaJournal(join(directory, name));
+        try {
+          const authorize = journal.authorizeStart.bind(journal);
+          spyOn(journal, 'authorizeStart').mockImplementation(requestKey => {
+            authorize(requestKey);
+            db.exec(`CREATE TRIGGER reject_cancellation BEFORE INSERT ON starts
+              BEGIN SELECT RAISE(FAIL, 'fixture journal unavailable'); END`);
+            Bun.sleepSync(180);
+          });
+          const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
+          await expect(
+            middleware.executeReserved({
+              operationKey: key,
+              guildId: 'guild1',
+              userId: 'user1',
+              member: { id: 'user1' } as never,
+              usageType: 'text_tokens',
+              requestedAmount: 1200,
+              signal: createTimedAbortSignal(120),
+              execute,
+              getActualAmount: value => value.usage
+            })
+          ).rejects.toThrow('Provider request deadline exceeded');
+          const afterExpiry = Date.now() + 3 * 60 * 60 * 1000;
+          await journal.flush(afterExpiry);
+          expect(execute).not.toHaveBeenCalled();
+          expect(db.query('SELECT key FROM authorized_starts').all()).toEqual([{ key }]);
+          expect(mockAdminDb.settleAuthorizedProviderQuota).not.toHaveBeenCalled();
+
+          db.exec('DROP TRIGGER reject_cancellation');
+          mockAdminDb.recoverUnstartedProviderQuota.mockResolvedValue(true);
+          await journal.flush(afterExpiry);
+          expect(mockAdminDb.recoverUnstartedProviderQuota).toHaveBeenCalledWith(key);
+          expect(db.query('SELECT key FROM authorized_starts').all()).toEqual([]);
+          expect(db.query('SELECT key FROM starts').all()).toEqual([]);
+          expect(mockAdminDb.settleAuthorizedProviderQuota).not.toHaveBeenCalled();
+        } finally {
+          db.close();
+        }
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
     test('does not execute paid work for a duplicate still-reserved operation', async () => {
       mockAdminDb.reserveQuotaUsage = mock(async () => ({
         idempotencyKey: 'discord:duplicate:search',

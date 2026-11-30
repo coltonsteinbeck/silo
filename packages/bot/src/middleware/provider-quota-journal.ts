@@ -13,8 +13,7 @@ const REPLAY_BATCH_SIZE = 25;
 const AUTHORIZED_GRACE_MS = 2 * 60 * 60 * 1000;
 const MAX_OUTSTANDING_OUTCOMES = 256;
 
-type ImageOutcome = 'rejected' | 'actual';
-type PendingQuotaOutcome =
+export type TerminalQuotaOutcome =
   | {
       kind: 'rejected';
       key: string;
@@ -25,7 +24,6 @@ type PendingQuotaOutcome =
     }
   | { kind: 'actual'; key: string; actual_amount: number }
   | { kind: 'unstarted'; key: string };
-export type TerminalQuotaOutcome = Exclude<PendingQuotaOutcome, { kind: 'unstarted' }>;
 
 const deleteOutcome = {
   rejected: 'DELETE FROM rejections WHERE key = ?',
@@ -157,21 +155,12 @@ export class ProviderQuotaJournal {
   }
 
   cancelStart(key: string, authorized = false): void {
-    if (authorized) {
-      if (!this.path) throw new Error('Provider quota journal was not prepared');
-      const db = openLocalQuotaJournal(this.path, false);
-      try {
-        db.transaction(() => {
-          if (db.run('DELETE FROM authorized_starts WHERE key = ?', [key]).changes === 1) {
-            db.run('INSERT INTO starts (key) VALUES (?)', [key]);
-          }
-        })();
-      } finally {
-        db.close();
-      }
-    }
     this.starting.delete(key);
-    void this.flush();
+    try {
+      if (authorized) this.record({ kind: 'unstarted', key }, false);
+    } finally {
+      void this.flush();
+    }
   }
 
   finish(key: string): void {
@@ -199,9 +188,9 @@ export class ProviderQuotaJournal {
     this.record({ kind: 'actual', key, actual_amount: actualAmount });
   }
 
-  private record(row: TerminalQuotaOutcome): void {
+  private record(row: TerminalQuotaOutcome, waitForWriter = !this.closing): void {
     try {
-      this.persist(row, !this.closing);
+      this.persist(row, waitForWriter);
     } catch (error) {
       // Admission reserves room for each in-flight call's terminal outcome.
       if (this.inFlight.has(row.key) || this.deferred.size < MAX_OUTSTANDING_OUTCOMES) {
@@ -221,12 +210,14 @@ export class ProviderQuotaJournal {
             'INSERT INTO measurements (key, actual_amount) VALUES (?, ?) ON CONFLICT (key) DO NOTHING',
             [row.key, row.actual_amount]
           );
-        } else {
+        } else if (row.kind === 'rejected') {
           db.run(
             `INSERT INTO rejections (key, guild, user, status, request_id) VALUES (?, ?, ?, ?, ?)
              ON CONFLICT (key) DO NOTHING`,
             [row.key, row.guild, row.user, row.status, row.request_id]
           );
+        } else {
+          db.run('INSERT INTO starts (key) VALUES (?) ON CONFLICT (key) DO NOTHING', [row.key]);
         }
         db.run('DELETE FROM authorized_starts WHERE key = ?', [row.key]);
         db.run('DELETE FROM unresolved_authorized_starts WHERE key = ?', [row.key]);
@@ -236,7 +227,7 @@ export class ProviderQuotaJournal {
     }
   }
 
-  acknowledge(key: string, outcome: ImageOutcome, waitForWriter = true): void {
+  acknowledge(key: string, outcome: TerminalQuotaOutcome['kind'], waitForWriter = true): void {
     if (this.deferred.get(key)?.kind === outcome) this.deferred.delete(key);
     if (!this.path || !existsSync(this.path)) return;
     const db = openLocalQuotaJournal(this.path, waitForWriter && !this.closing);
@@ -334,7 +325,7 @@ export class ProviderQuotaJournal {
       const db = this.open(path, !closingSignal);
       try {
         const pending = db
-          .query<PendingQuotaOutcome, [number, string, number]>(
+          .query<TerminalQuotaOutcome, [number, string, number]>(
             `SELECT 'rejected' AS kind, key, guild, user, status, request_id,
                     NULL AS actual_amount, retry_at, rowid AS entry_order
                FROM rejections WHERE retry_at <= ?1
@@ -476,7 +467,7 @@ export class ProviderQuotaJournal {
     } while (drain && progress && this.deferred.size && !stopped());
   }
 
-  private async settle(row: PendingQuotaOutcome): Promise<void> {
+  private async settle(row: TerminalQuotaOutcome): Promise<void> {
     if (row.kind === 'unstarted') {
       if (!(await this.store.recoverUnstartedProviderQuota(row.key))) {
         throw new Error('Unconfirmed recovery of an unstarted provider reservation');

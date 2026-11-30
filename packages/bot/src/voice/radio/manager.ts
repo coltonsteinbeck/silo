@@ -24,7 +24,7 @@ import {
   type GuildVoiceCoordinator,
   type GuildVoiceLeaseToken
 } from '../guild-voice-coordinator';
-import { joinSiloVoiceChannel } from '../join-voice-channel';
+import { isVoiceReadyInChannel, joinSiloVoiceChannel } from '../join-voice-channel';
 import { withLangfuseSpan } from '../../telemetry/langfuse-client';
 import {
   MAX_RADIO_QUEUE_TRACKS,
@@ -515,7 +515,7 @@ export class RadioManager {
     if (pending.controller.signal.aborted || this.pendingStartups.get(guildId) !== pending) {
       throw new RadioError('PLAYBACK_CANCELLED', 'Radio startup was superseded.');
     }
-    if (queue && queue.connection.joinConfig.channelId !== queue.voiceChannel.id) {
+    if (queue && !isVoiceReadyInChannel(queue.connection, queue.voiceChannel.id)) {
       throw new RadioError('VOICE_CONNECTION_FAILED', 'The voice channel changed during startup.');
     }
   }

@@ -449,7 +449,7 @@ export class VoiceQuotaJournal {
         const claim = db.run(
           `UPDATE voice_starts SET recovering = 1, recover_at = ?
            WHERE reservation_key = ? AND fallback_minutes = ? AND recover_at <= ?`,
-          [now + RETRY_INTERVAL_MS, key, minutes, now]
+          [Date.now() + RETRY_INTERVAL_MS, key, minutes, now]
         );
         if (claim.changes !== 1) continue;
         try {
@@ -551,6 +551,13 @@ export function settleVoiceQuotaOnLeaseLoss(
               );
               if (result.rows[0]?.status !== 'released')
                 throw new Error('Image rejection settlement did not confirm release');
+            } else if (outcome.kind === 'unstarted') {
+              const result = await query(
+                'SELECT public.recover_unstarted_provider_quota($1) AS recovered',
+                [outcome.key]
+              );
+              if (result.rows[0]?.recovered !== true)
+                throw new Error('Unstarted provider quota did not confirm release');
             } else {
               const amount = outcome.actual_amount;
               if (outcome.kind === 'actual') {

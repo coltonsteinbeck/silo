@@ -8,9 +8,8 @@ export function createTimedAbortSignal(
 ): AbortSignal {
   const deadline = performance.now() + timeoutMs;
   const timeout = AbortSignal.timeout(Math.ceil(timeoutMs));
-  const signal = shutdownSignal ? AbortSignal.any([timeout, shutdownSignal]) : timeout;
-  deadlines.set(signal, deadline);
-  return signal;
+  deadlines.set(timeout, deadline);
+  return combineAbortSignals(shutdownSignal, timeout);
 }
 
 export function throwIfDispatchExpired(signal?: AbortSignal): void {
@@ -25,5 +24,12 @@ export function combineAbortSignals(
   optionalSignal: AbortSignal | undefined,
   requiredSignal: AbortSignal
 ): AbortSignal {
-  return AbortSignal.any(optionalSignal ? [optionalSignal, requiredSignal] : [requiredSignal]);
+  if (!optionalSignal) return requiredSignal;
+  const signal = AbortSignal.any([optionalSignal, requiredSignal]);
+  const deadline = Math.min(
+    deadlines.get(optionalSignal) ?? Infinity,
+    deadlines.get(requiredSignal) ?? Infinity
+  );
+  if (Number.isFinite(deadline)) deadlines.set(signal, deadline);
+  return signal;
 }

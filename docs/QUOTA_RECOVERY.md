@@ -1,6 +1,6 @@
 # Quota recovery before application rollback
 
-1. Stop incoming provider and voice work and shut down the current Silo binary cleanly. It attempts to drain confirmed rejections and measured usage before closing PostgreSQL.
+1. Stop incoming provider and voice work and shut down the current Silo binary cleanly. It attempts to persist or settle known pre-dispatch cancellations, confirmed rejections, and measured usage before closing PostgreSQL.
 2. With Silo stopped, use read-only SQLite to check the journal files for the same application and singleton UUID. Check every queue in the provider journal (`image-rejections-*.sqlite`).
 
    ```sql
@@ -47,11 +47,19 @@ The receipt helper migration `20261129235900_confirm_quota_recovery.sql` can add
 
 Provider-quota ACL receipts contain the original role OID and routine signature. Both Silo runners capture the role name for new provider receipts, and the forward image-rejection migration records it directly. After a logical restore, resolve the name and routine on the restored cluster and compare them with the receipt's OID and the direct ACL entry. On a rename or any identity mismatch, use the documented role history to approve the exact grantee before revoking a grant. Legacy receipts without a name require a pre-restore role inventory or equivalent deployment evidence. Preserve the receipts and stop the downgrade if the exact grantee or provenance cannot be confirmed.
 
+When reversing `20261130123000_grant_backend_provider_quota_recovery.sql`, also clear the dependent `20261130160200_record_quota_acl_provenance.sql` entries in every active migration ledger. Preserve `app_private.quota_schema_usage_acl_receipts`. It tracks grants from a different migration. After reapplying both migrations, verify the routine grants and their recorded grantees.
+
+Before dropping `public.recover_unstarted_image_quota(text)` during a downgrade of `20261129035103_recover_unstarted_image_quota.sql`, capture its direct `EXECUTE` grants and grant options by grantee, including grants provisioned outside the migration. Restore the prior provider wrapper before dropping the helper. On reapply, restore the verified direct grants and grant options on the recreated helper, and resolve any provider ACL receipts that still reference its old OID. Verify recovery through the wrapper as each configured backend role before admitting traffic. When reversing and reapplying the provider ACL migration as part of this procedure, follow the dependent-ledger steps above and restore separately provisioned grants explicitly.
+
 Voice identity and recovery receipts in `app_private.voice_quota_acl_receipts` record the role name, original OID, and the exact privilege added. For schema rollback, verify the role and the direct identity `SELECT` or recovery `EXECUTE` grant before revoking it. Use a pre-restore role inventory for legacy receipts without names. Stop for operator review if the name, OID or direct privilege disagrees with the deployment records. Retain the singleton UUID and independently provisioned grants.
+
+Keep `20261130145900_scope_quota_receipt_visibility.sql` during application rollback. Both Silo migration runners record the direct column `SELECT` grants it adds in `app_private.image_receipt_acl_receipts`, including role name, original OID and column. With another runner, capture the direct column ACLs immediately before and after the migration in the same transaction. In a coordinated schema downgrade, use those records to revoke only the added grants after verifying the role and current direct ACL. Preserve grants made independently. For installations that applied the visibility repair before grant capture was available, use a pre-migration ACL snapshot or leave the grants in place pending operator review.
 
 For a release compatibility-only downgrade, edit the installed definition of `public.release_quota_usage(text, text)` to remove only the exception for receipts that match `legacy_provider_model_not_found`. Keep the guild/day lock before the user/day insert. Replacing that routine wholesale from `027_atomic_quota_reservations.sql` requires a coordinated downgrade of the settlement lock-order migration, with its routine definitions and matching ledger entries. Verify the retained ordering from `pg_get_functiondef` before admitting work.
 
-The new expiry sweep uses an in-memory cursor to move past a bounded window of locked or processed reservations. It restarts at the oldest expiry after reaching the end. A guild-only runtime passes its validated guild ID to both the sweep and the backlog query. The original one-argument sweep remains available during an application rollback.
+When downgrading `20261130130000_lock_quota_guild_before_user.sql`, preserve guild/day-first ordering in both `commit_quota_usage` and `release_quota_usage` while any installed attempt, expiry, or recovery routine uses that order. Restore user/day-first definitions only in a coordinated schema downgrade that replaces every guild/day-first consumer and updates all affected ledger entries before work resumes.
+
+The expiry sweep uses an in-memory cursor to move past a bounded window of locked or processed reservations. While advancing a cursor, the runtime reserves 10 of its 100 settlements per tick for a fresh scan from the oldest expiry. It restarts the main scan at the oldest expiry after reaching the end. A guild-only runtime passes its validated guild ID to both scans and the backlog query. The original one-argument sweep remains available during an application rollback.
 
 ## Backend provisioning
 

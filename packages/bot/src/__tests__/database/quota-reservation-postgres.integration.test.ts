@@ -1951,6 +1951,50 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
   );
 
   test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
+    'records only the direct column grants added by the receipt visibility repair',
+    async () => {
+      const pool = await openPool();
+      const client = await pool.connect();
+      const migration = (filename: string) =>
+        readFileSync(
+          new URL(`../../../../../supabase/migrations/${filename}`, import.meta.url),
+          'utf8'
+        );
+      const capture = migration('20261130174500_record_image_receipt_acl_roles.sql');
+      try {
+        await client.query('BEGIN');
+        await client.query(`
+          CREATE ROLE silo_receipt_existing_fixture NOLOGIN;
+          CREATE ROLE silo_receipt_new_fixture NOLOGIN;
+          GRANT EXECUTE ON FUNCTION app_private.has_legacy_image_release_receipt(text,timestamptz)
+          TO silo_receipt_existing_fixture, silo_receipt_new_fixture;
+          GRANT SELECT (idempotency_key) ON app_private.image_rejection_reason_rewrite_receipts
+          TO silo_receipt_existing_fixture;
+        `);
+        await client.query("SET LOCAL silo.quota_acl_capture = 'receipt-before'");
+        await client.query(capture);
+        await client.query(migration('20261130145900_scope_quota_receipt_visibility.sql'));
+        await client.query("SET LOCAL silo.quota_acl_capture = 'receipt-after'");
+        await client.query(capture);
+        const grants = await client.query(`
+          SELECT role_name::text, column_name::text FROM app_private.image_receipt_acl_receipts
+          WHERE role_name IN ('silo_receipt_existing_fixture', 'silo_receipt_new_fixture')
+          ORDER BY role_name, column_name
+        `);
+        expect(grants.rows).toEqual([
+          { role_name: 'silo_receipt_existing_fixture', column_name: 'reservation_created_at' },
+          { role_name: 'silo_receipt_new_fixture', column_name: 'idempotency_key' },
+          { role_name: 'silo_receipt_new_fixture', column_name: 'reservation_created_at' }
+        ]);
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+        await pool.end();
+      }
+    }
+  );
+
+  test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
     'both migration runners reject historical quota replay with a tracked successor',
     async () => {
       const pool = await openPool();

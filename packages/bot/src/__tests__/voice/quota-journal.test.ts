@@ -545,6 +545,29 @@ test('failed abandoned starts back off so later reservations are recovered', asy
   expect(recover.mock.calls.map(([key]) => key)).toEqual(blocked);
 });
 
+test('late replay claims keep the full recovery cooldown', async () => {
+  const recover = mock(async () => false);
+  const store = {
+    commitQuotaUsage: mock(),
+    recoverVoiceQuotaStart: recover,
+    getVoiceQuotaReservation
+  };
+  const original = new VoiceQuotaJournal(store, 'app', database, directory);
+  original.begin('delayed-start');
+  const restarted = new VoiceQuotaJournal(store, 'app', database, directory);
+  const cutoff = Date.now();
+  const clock = spyOn(Date, 'now').mockReturnValue(cutoff + 65_000);
+  try {
+    await restarted.flush(cutoff);
+    await restarted.flush(cutoff + 65_000);
+    expect(recover).toHaveBeenCalledTimes(1);
+    await restarted.flush(cutoff + 125_000);
+    expect(recover).toHaveBeenCalledTimes(2);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test('rejects a journal directory that is open to other accounts', async () => {
   chmodSync(directory, 0o755);
   const journal = new VoiceQuotaJournal(

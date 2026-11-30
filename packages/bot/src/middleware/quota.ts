@@ -390,23 +390,23 @@ export class QuotaMiddleware {
       }
     }
     let attempted = false;
-    let authorized = false;
+    let authorizing = false;
     try {
       await this.markQuotaAttempted(reservation, Boolean(journal) && params.usageType !== 'images');
       attempted = true;
       throwIfDispatchExpired(params.signal);
       if (journal) {
+        authorizing = true;
         journal.authorizeStart(reservation.idempotencyKey);
-        authorized = true;
       }
       // SQLite may have blocked the event loop past the timer's deadline.
       throwIfDispatchExpired(params.signal);
     } catch (error) {
-      if (journal && !authorized) {
+      if (journal && !authorizing) {
         journal.cancelStart(reservation.idempotencyKey);
         throw error;
       }
-      if (authorized) {
+      if (authorizing) {
         try {
           journal?.cancelStart(reservation.idempotencyKey, true);
         } catch {
@@ -416,7 +416,7 @@ export class QuotaMiddleware {
       try {
         if (attempted) {
           await this.retryQuotaTransition('cancel_undispatched', async () => {
-            if (authorized) {
+            if (authorizing) {
               if (!(await this.adminDb.recoverUnstartedProviderQuota(reservation.idempotencyKey))) {
                 throw new Error('Could not recover undispatched provider quota');
               }
@@ -434,6 +434,14 @@ export class QuotaMiddleware {
           type: params.usageType,
           errorType: releaseError instanceof Error ? releaseError.name : 'unknown'
         });
+        throw error;
+      }
+      if (authorizing) {
+        try {
+          journal?.acknowledge(reservation.idempotencyKey, 'unstarted', false);
+        } catch {
+          logger.warn('Released provider quota journal record remains queued');
+        }
       }
       throw error;
     }

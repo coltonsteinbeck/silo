@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { combineAbortSignals } from '../../runtime/abort-signals';
+import {
+  combineAbortSignals,
+  createTimedAbortSignal,
+  throwIfDispatchExpired
+} from '../../runtime/abort-signals';
 
 describe('combineAbortSignals', () => {
   test('uses the required signal when no optional signal is provided', () => {
@@ -18,5 +22,14 @@ describe('combineAbortSignals', () => {
 
     optional.abort();
     expect(combined.aborted).toBe(true);
+  });
+
+  test('enforces the earlier nested deadline before the timeout event can fire', () => {
+    const caller = createTimedAbortSignal(5);
+    const route = createTimedAbortSignal(60_000, caller);
+    const combined = combineAbortSignals(route, new AbortController().signal);
+    Bun.sleepSync(15);
+    expect(combined.aborted).toBe(false);
+    expect(() => throwIfDispatchExpired(combined)).toThrow('Provider request deadline exceeded');
   });
 });

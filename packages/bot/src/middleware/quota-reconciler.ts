@@ -25,9 +25,9 @@ export class QuotaReservationReconciler {
     const onAbort = () => this.stop();
     signal.addEventListener('abort', onAbort, { once: true });
     this.removeAbortListener = () => signal.removeEventListener('abort', onAbort);
-    this.interval = setInterval(() => void this.runOnce(), 15 * 60 * 1000);
+    this.interval = setInterval(() => void this.runOnce(signal), 15 * 60 * 1000);
     if (this.running) this.pendingStart = signal;
-    else void this.runOnce();
+    else void this.runOnce(signal);
   }
 
   stop(): void {
@@ -38,15 +38,30 @@ export class QuotaReservationReconciler {
     this.removeAbortListener = undefined;
   }
 
-  async runOnce(): Promise<void> {
-    if (this.running) return;
+  async runOnce(signal?: AbortSignal): Promise<void> {
+    if (this.running || signal?.aborted) return;
     this.running = true;
     try {
-      const { cursor, ...settled } = await this.store.reconcileQuotaUsageReservations(100, {
-        guildId: this.guildId,
-        after: this.cursor
-      });
+      const after = this.cursor;
+      const { cursor, ...settled } = await this.store.reconcileQuotaUsageReservations(
+        after ? 90 : 100,
+        {
+          guildId: this.guildId,
+          after
+        }
+      );
       this.cursor = cursor;
+      if (signal?.aborted) return;
+      if (after) {
+        // Give rows skipped behind the cursor a bounded share of each batch.
+        const retry = await this.store.reconcileQuotaUsageReservations(10, {
+          guildId: this.guildId
+        });
+        settled.processed += retry.processed;
+        settled.committed += retry.committed;
+        settled.released += retry.released;
+        settled.failed += retry.failed;
+      }
       const backlog = await this.store.getQuotaReservationBacklog(this.guildId);
       const summary = {
         event: 'quota_reservation_reconciliation',
@@ -67,7 +82,7 @@ export class QuotaReservationReconciler {
       this.running = false;
       const pending = this.pendingStart;
       this.pendingStart = undefined;
-      if (pending && !pending.aborted) void this.runOnce();
+      if (pending) void this.runOnce(pending);
     }
   }
 }

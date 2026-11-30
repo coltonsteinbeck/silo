@@ -259,6 +259,28 @@ describe('RadioManager', () => {
     }
   );
 
+  test('releases startup if the current channel differs from the ready transport', async () => {
+    const harness = createHarness();
+    harness.runtime.waitForState.mockImplementation(async (_target, status) => {
+      if (status === AudioPlayerStatus.Playing) {
+        Object.assign(harness.connection.state, {
+          networking: { state: { connectionOptions: { channelId: 'other-room' } } }
+        });
+      }
+    });
+
+    await harness.manager.play(
+      harness.makeInteraction() as never,
+      'first',
+      harness.channel as never
+    );
+
+    expect(harness.connection.joinConfig.channelId).toBe('voice');
+    expect(harness.manager.getQueue('guild')).toBeNull();
+    expect(harness.coordinator.getActiveActivity('guild')).toBeNull();
+    expect(harness.connection.destroy).toHaveBeenCalledTimes(1);
+  });
+
   test('skip advances even when repeat-one is selected', async () => {
     const harness = createHarness({
       sourceResults: new Map([['playlist', resolution(track('first'), track('second'))]])

@@ -39,10 +39,23 @@ const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
   ]
 };
 
-const QUOTA_ACL_CAPTURE_PHASE: Readonly<Record<string, string>> = {
-  '20261129192000_allow_backend_quota_identity_read.sql': 'voice',
-  '20261129235900_confirm_quota_recovery.sql': 'schema',
-  '20261130123000_grant_backend_provider_quota_recovery.sql': 'provider'
+const QUOTA_ACL_CAPTURES: Readonly<Record<string, { phase: string; script: string }>> = {
+  '20261129192000_allow_backend_quota_identity_read.sql': {
+    phase: 'voice',
+    script: '20261130170600_record_voice_quota_acl_roles.sql'
+  },
+  '20261129235900_confirm_quota_recovery.sql': {
+    phase: 'schema',
+    script: '20261130160200_record_quota_acl_provenance.sql'
+  },
+  '20261130123000_grant_backend_provider_quota_recovery.sql': {
+    phase: 'provider',
+    script: '20261130160200_record_quota_acl_provenance.sql'
+  },
+  '20261130145900_scope_quota_receipt_visibility.sql': {
+    phase: 'receipt',
+    script: '20261130174500_record_image_receipt_acl_roles.sql'
+  }
 };
 
 function isHostedPostgres(host: string): boolean {
@@ -568,7 +581,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       let skippedCount = 0;
       let baselineMarkedCount = 0;
 
-      if (appliedKeys.size === 0 && (await this.hasLegacySchema(client))) {
+      if (appliedMigrations.size === 0 && (await this.hasLegacySchema(client))) {
         const baselineVersion = this.getBaselineVersion();
         const filesToBaseline = migrationFiles.filter(file => {
           const version = this.parseMigrationVersion(file);
@@ -609,31 +622,21 @@ export class PostgresAdapter implements DatabaseAdapter {
         }
         const filePath = join(migrationsDir, file);
         const sql = readFileSync(filePath, 'utf-8');
-        const capturePhase = QUOTA_ACL_CAPTURE_PHASE[file];
-        const captureSql = capturePhase
-          ? readFileSync(
-              join(
-                migrationsDir,
-                capturePhase === 'voice'
-                  ? '20261130170600_record_voice_quota_acl_roles.sql'
-                  : '20261130160200_record_quota_acl_provenance.sql'
-              ),
-              'utf-8'
-            )
-          : undefined;
+        const capture = QUOTA_ACL_CAPTURES[file];
+        const captureSql = capture && readFileSync(join(migrationsDir, capture.script), 'utf-8');
 
         await client.query('BEGIN');
         try {
-          if (captureSql) {
+          if (capture && captureSql) {
             await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
-              `${capturePhase}-before`
+              `${capture.phase}-before`
             ]);
             await client.query(captureSql);
           }
           await client.query(sql);
-          if (captureSql) {
+          if (capture && captureSql) {
             await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
-              `${capturePhase}-after`
+              `${capture.phase}-after`
             ]);
             await client.query(captureSql);
           }
