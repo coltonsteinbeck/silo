@@ -249,6 +249,19 @@ function isReleaseProductCategory(subject: string): boolean {
   return PRODUCT_SUPPORT_SUBJECT.test(subject) || RELEASE_SUBJECT_CATEGORY.test(subject);
 }
 
+function isCodeLifecycleSubject(subject: string): boolean {
+  if (CODE_LIFECYCLE_SUBJECT.test(subject)) return true;
+  const identifier = subject.replace(/^`(\w+)`$/, '$1');
+  if (!/^[A-Za-z_]\w*$/.test(identifier)) return false;
+
+  const words = identifier
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .split(/[ _]+/);
+  const lastWord = words.at(-1);
+  return lastWord !== undefined && CODE_LIFECYCLE_SUBJECT.test(lastWord);
+}
+
 function isQualifiedProductTitle(subject: string): boolean {
   const [, title, category] = QUALIFIED_PRODUCT_TITLE.exec(subject) ?? [];
   return Boolean(
@@ -306,7 +319,7 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
     if (isReleaseProductCategory(subjectHead) || isQualifiedProductTitle(releaseSubject)) {
       return true;
     }
-    if (CODE_LIFECYCLE_SUBJECT.test(subjectHead)) return false;
+    if (isCodeLifecycleSubject(subjectHead)) return false;
   }
   return (
     (CURRENT_STATUS_CUE.test(normalized) && CURRENT_STATUS_SUBJECT.test(normalized)) ||

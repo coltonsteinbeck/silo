@@ -73,6 +73,11 @@ describe('conversation-context', () => {
     ).toBe(false);
     expect(isCurrentStatusQuestion('Is the mutex released?')).toBe(false);
     expect(isCurrentStatusQuestion('Is the write lock released yet?')).toBe(false);
+    expect(isCurrentStatusQuestion('Is myRWLock released?')).toBe(false);
+    expect(isCurrentStatusQuestion('Is the writerMutex released yet?')).toBe(false);
+    expect(isCurrentStatusQuestion('Is the `async_socket` available now?')).toBe(false);
+    expect(isCurrentStatusQuestion('Is workerThread released?')).toBe(false);
+    expect(isCurrentStatusQuestion('Has SmartLock 2 been released?')).toBe(true);
     expect(isCurrentStatusQuestion('Is the mutex used by the game released?')).toBe(false);
     expect(
       isCurrentStatusQuestion('Is the lock used by Threads of Time (the game) released?')
