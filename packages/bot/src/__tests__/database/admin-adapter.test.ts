@@ -275,3 +275,44 @@ test('a timed-out quota checkout releases a late pool client without issuing SQL
   await checkout.promise;
   expect(calls).toEqual(['release']);
 });
+
+test('discards an ambiguous admission connection before releasing its new reservation', async () => {
+  const actions: string[] = [];
+  const lostReply = new Error('quota commit reply lost');
+  const client = {
+    release: (discard: boolean) => {
+      actions.push('discard:' + discard);
+    },
+    query: async ({ text }: { text: string }) => {
+      if (text.includes('reserve_quota_usage')) {
+        return { rows: [{ status: 'reserved', allowed: true, idempotency_key: 'reservation' }] };
+      }
+      if (text === 'COMMIT') throw lostReply;
+      if (text === 'ROLLBACK') actions.push('rollback');
+      return { rows: [] };
+    }
+  };
+  const recovery = {
+    release: () => {},
+    query: async ({ values }: { values: string[] }) => {
+      actions.push(values.join(' '));
+      return { rows: [{ status: 'released' }] };
+    }
+  };
+  let checkouts = 0;
+  const adapter = new AdminAdapter({
+    connect: async () => (checkouts++ ? recovery : client)
+  } as never);
+  await expect(
+    adapter.reserveQuotaUsage({
+      idempotencyKey: 'reservation',
+      guildId: 'guild',
+      userId: 'user',
+      roleTier: 'member',
+      resource: 'images',
+      requestedAmount: 1,
+      minimumAmount: 1
+    })
+  ).rejects.toBe(lostReply);
+  expect(actions).toEqual(['discard:true', 'reservation admission_reply_lost']);
+});

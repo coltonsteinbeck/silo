@@ -25,6 +25,7 @@ export class VoiceQuotaJournal {
   private readonly ownedMeasurements = new Set<string>();
   private readonly settlements = new Map<string, { minutes: number; done: Promise<void> }>();
   private replaying?: Promise<void>;
+  private replayRequested = false;
   private closing = false;
 
   constructor(
@@ -222,9 +223,19 @@ export class VoiceQuotaJournal {
   }
 
   flush(now = Date.now()): Promise<void> {
-    if (this.replaying) return this.replaying;
     if (this.closing) return Promise.resolve();
-    return (this.replaying = this.replay(now).finally(() => {
+    if (this.replaying) {
+      this.replayRequested = true;
+      return this.replaying;
+    }
+    const replay = async () => {
+      do {
+        this.replayRequested = false;
+        await this.replay(now);
+        now = Date.now();
+      } while (this.replayRequested && !this.closing);
+    };
+    return (this.replaying = replay().finally(() => {
       this.replaying = undefined;
     }));
   }
@@ -409,7 +420,7 @@ export class VoiceQuotaJournal {
 export function settleVoiceQuotaOnLeaseLoss(
   config: Pick<
     ClientConfig,
-    'connectionString' | 'host' | 'port' | 'user' | 'password' | 'database' | 'ssl'
+    'connectionString' | 'host' | 'port' | 'user' | 'password' | 'database' | 'ssl' | 'options'
   >,
   measurements: [string, number][]
 ): void {
@@ -418,15 +429,38 @@ export function settleVoiceQuotaOnLeaseLoss(
   const worker = `
     import pg from ${JSON.stringify(driver)};
     const { config, measurements } = await Bun.stdin.json();
-    const pool = new pg.Pool({ ...config, max: 4, connectionTimeoutMillis: 3000, query_timeout: 3000 });
+    const concurrency = ${SHUTDOWN_SETTLEMENT_CONCURRENCY};
+    const attemptMs = ${SHUTDOWN_SETTLEMENT_ATTEMPT_MS};
+    const pool = new pg.Pool({ ...config, max: concurrency, connectionTimeoutMillis: attemptMs });
     pool.on('error', () => {});
+    let next = 0;
+    const worker = async () => {
+      while (next < measurements.length) {
+        const [key, minutes] = measurements[next++];
+        const deadline = performance.now() + attemptMs;
+        let client;
+        let failed = true;
+        try {
+          client = await pool.connect();
+          const remaining = Math.floor(deadline - performance.now());
+          if (remaining <= 0) throw new Error('Quota connection timed out');
+          const result = await client.query({
+            text: 'SELECT * FROM public.commit_quota_usage($1, $2)',
+            values: [key, minutes],
+            query_timeout: remaining
+          });
+          if (result.rows[0]?.status !== 'committed' || result.rows[0]?.actual_amount !== minutes)
+            throw new Error('Voice quota settlement did not match the measurement');
+          failed = false;
+        } catch {
+          process.exitCode = 1;
+        } finally {
+          client?.release(failed);
+        }
+      }
+    };
     try {
-      const results = await Promise.allSettled(measurements.map(async ([key, minutes]) => {
-        const result = await pool.query('SELECT * FROM public.commit_quota_usage($1, $2)', [key, minutes]);
-        if (result.rows[0]?.status !== 'committed' || result.rows[0]?.actual_amount !== minutes)
-          throw new Error('Voice quota settlement did not match the measurement');
-      }));
-      if (results.some(result => result.status === 'rejected')) process.exitCode = 1;
+      await Promise.all(Array.from({ length: Math.min(concurrency, measurements.length) }, worker));
     } finally { await pool.end(); }
   `;
   const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', worker], {

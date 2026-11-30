@@ -37,5 +37,5 @@ $preserve_checks$;
 DROP TABLE pg_temp.expected_quota_checks;
 
 -- To revert the guard, drop this constraint and delete this migration's
--- tracking row in the same transaction after removing the later validation
--- ledger entry. Keep the truthful legacy reason.
+-- tracking entry in the same transaction after reversing the later validation
+-- migration using its recorded reason rewrite receipts.

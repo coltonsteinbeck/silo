@@ -134,8 +134,11 @@ export class HealthServer {
       logger.info('Health server stopped');
     }
 
-    // Notify Discord channels of shutdown
-    await this.notifyDiscordChannels('shutdown');
+    // Keep shutdown alerts best effort. Quota settlement must run even when
+    // Discord or the alert-channel lookup is slow.
+    void this.notifyDiscordChannels('shutdown').catch(error =>
+      logger.warn('Shutdown health notification failed', error)
+    );
   }
 
   private recordRuntimeResources(): void {

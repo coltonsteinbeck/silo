@@ -56,6 +56,13 @@ test('rejects certificate settings when the environment explicitly disables TLS'
   ).toThrow('certificate settings conflict');
 });
 
+test('preserves an explicit PostgreSQL startup role in the settlement target', () => {
+  const options = '-c role=fixture_backend';
+  const uri = 'postgresql://db.example.test/silo?options=' + encodeURIComponent(options);
+  const client = new Client(resolvePostgresTransport(uri));
+  expect(getPostgresClientTarget(client).options).toBe(options);
+});
+
 test('retains client authentication when serializing the settlement target', () => {
   const client = new Client({
     host: 'db.example.test',

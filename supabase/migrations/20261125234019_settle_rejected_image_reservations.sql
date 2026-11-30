@@ -21,7 +21,8 @@
 --    constraint, and the five columns added below.
 --    Keep the current expiry routines while any attempted image reservation
 --    lacks a measurement or a reviewed disposition.
--- 4. Delete this filename from public.schema_migrations and commit.
+-- 4. Remove this migration from each applicable ledger as described in
+--    docs/QUOTA_RECOVERY.md and commit.
 ALTER TABLE public.quota_usage_reservations
   ADD COLUMN IF NOT EXISTS rejection_provider TEXT,
   ADD COLUMN IF NOT EXISTS rejection_status INTEGER,

@@ -31,6 +31,12 @@
 
 Keep the schema and migration history in place during an application-only rollback. Preserve unknown image attempts for evidence-based review. Keep the image expiry guard during a schema rollback until every unmeasured attempt has an explicit disposition. SQL expiry only settles a journaled attempt when a measurement exists. Separately, a durable authorization record permits replay to charge the reserved quota for text, video, or vision after expiry when measured usage is unavailable. Authorization can survive a crash immediately before dispatch.
 
+## Migration ledgers during a schema downgrade
+
+Inspect each migration ledger used by the deployment runner: `public.schema_migrations`, `supabase_migrations.schema_migrations`, and `supabase_migrations.migrations` where present. In the same transaction as the downgrade, remove only the matching rows for the migrations being reversed. Match the full filename in a `filename` column and the numeric filename prefix in a `version` column. Check every available ledger since the runner treats a match in any ledger as applied. After committing, confirm that the runner lists the reversed migrations as pending. Application-only rollback keeps every ledger entry.
+
+## Backend provisioning
+
 The quota journal namespace depends on the database's singleton identity. Use the same namespace after restoring the database when the existing journal must be replayed.
 
 When provisioning a login after the identity migration, grant the following privileges to the login or an inherited backend role. Replace `quota_backend` with the configured database role.

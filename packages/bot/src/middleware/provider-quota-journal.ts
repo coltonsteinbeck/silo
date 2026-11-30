@@ -251,11 +251,32 @@ export class ProviderQuotaJournal {
 
   async drainOnShutdown(signal: AbortSignal): Promise<void> {
     this.closing = true;
-    // A periodic settlement can outlive shutdown. Save its outcome locally
-    // if the journal has recovered, while leaving its PostgreSQL work in flight.
-    for (const [key, row] of this.deferred) {
-      if (signal.aborted) return;
-      if (!this.settlingDeferred.has(key)) continue;
+    if (signal.aborted) return;
+    const retryDisk = () => this.persistSettlingOutcomes();
+    retryDisk();
+    const timer = setInterval(retryDisk, 100);
+    timer.unref();
+    const stopRetry = () => {
+      clearInterval(timer);
+      retryDisk();
+    };
+    signal.addEventListener('abort', stopRetry, { once: true });
+    try {
+      await this.flushDeferred(() => signal.aborted, true);
+      await this.replaying;
+      if (!signal.aborted) await this.replay(Date.now(), signal);
+    } finally {
+      signal.removeEventListener('abort', stopRetry);
+      clearInterval(timer);
+    }
+  }
+
+  private persistSettlingOutcomes(): void {
+    // Keep one PostgreSQL owner. A restored disk can still preserve the
+    // outcome while that owner is waiting for PostgreSQL.
+    for (const key of this.settlingDeferred) {
+      const row = this.deferred.get(key);
+      if (!row) continue;
       try {
         this.persist(row);
         this.deferred.delete(key);
@@ -263,9 +284,6 @@ export class ProviderQuotaJournal {
         // The existing settlement still owns this outcome.
       }
     }
-    await this.flushDeferred(() => signal.aborted, true);
-    await this.replaying;
-    if (!signal.aborted) await this.replay(Date.now(), signal);
   }
 
   private async replay(now: number, closingSignal?: AbortSignal): Promise<void> {

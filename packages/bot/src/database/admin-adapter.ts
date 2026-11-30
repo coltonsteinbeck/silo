@@ -1396,18 +1396,22 @@ export class AdminAdapter {
     const controlTimeout = { query_timeout: QUOTA_QUERY_TIMEOUT_MS };
     let transactionStarted = false;
     let discardClient = false;
+    let committing: QuotaReservationRow | undefined;
+    let released = false;
     try {
       await client.query({ text: 'BEGIN', ...controlTimeout });
       transactionStarted = true;
       await client.query({
-        text: "SELECT set_config('statement_timeout', $1, true)",
-        values: [String(QUOTA_QUERY_TIMEOUT_MS)],
+        text: `SELECT set_config('statement_timeout', $1, true),
+                      set_config('idle_in_transaction_session_timeout', $2, true)`,
+        values: [String(QUOTA_QUERY_TIMEOUT_MS), String(QUOTA_QUERY_TIMEOUT_MS + 1_000)],
         ...controlTimeout
       });
-      // Wait for the server's result so a client timer cannot abandon a live reservation.
-      const result = await client.query(
-        'SELECT * FROM public.reserve_quota_usage($1, $2, $3, $4, $5, $6, $7)',
-        [
+      // The SELECT remains inside a transaction. A missing reply cannot commit it.
+      const reserve = {
+        text: 'SELECT * FROM public.reserve_quota_usage($1, $2, $3, $4, $5, $6, $7)',
+        query_timeout: QUOTA_QUERY_TIMEOUT_MS + 1_000,
+        values: [
           params.idempotencyKey,
           params.guildId,
           params.userId,
@@ -1416,13 +1420,16 @@ export class AdminAdapter {
           params.requestedAmount,
           params.minimumAmount
         ]
-      );
+      };
+      const result = await client.query(reserve);
       if (!result.rows[0]) throw new Error('Quota reservation returned no result');
-      const reservation = mapQuotaReservationRow(result.rows[0]);
-      await client.query('COMMIT');
-      return reservation;
+      committing = mapQuotaReservationRow(result.rows[0]);
+      await client.query({ text: 'COMMIT', ...controlTimeout });
+      return committing;
     } catch (error) {
-      if (transactionStarted) {
+      if (committing) {
+        discardClient = true;
+      } else if (transactionStarted) {
         try {
           await client.query({ text: 'ROLLBACK', ...controlTimeout });
         } catch {
@@ -1431,9 +1438,19 @@ export class AdminAdapter {
       } else {
         discardClient = true;
       }
+      if (committing?.allowed && committing.status === 'reserved') {
+        // The server may have committed even though its reply was lost.
+        client.release(true);
+        released = true;
+        await this.releaseQuotaUsage(
+          params.idempotencyKey,
+          'admission_reply_lost',
+          QUOTA_QUERY_TIMEOUT_MS
+        ).catch(() => logger.warn('Unconfirmed quota admission requires expiry reconciliation'));
+      }
       throw error;
     } finally {
-      client.release(discardClient);
+      if (!released) client.release(discardClient);
     }
   }
 
@@ -1468,14 +1485,14 @@ export class AdminAdapter {
     const result =
       totalTimeoutMs === undefined
         ? await this.pool.query(query)
-        : await this.queryQuotaCommitBeforeDeadline(query, totalTimeoutMs);
+        : await this.queryQuotaBeforeDeadline(query, totalTimeoutMs);
     if (!result.rows[0]) {
       throw new Error('Quota commit returned no result');
     }
     return mapQuotaLifecycleRow(result.rows[0]);
   }
 
-  private async queryQuotaCommitBeforeDeadline(
+  private async queryQuotaBeforeDeadline(
     query: { text: string; values: (string | number)[]; query_timeout: number },
     timeoutMs: number
   ) {
@@ -1611,14 +1628,18 @@ export class AdminAdapter {
 
   async releaseQuotaUsage(
     idempotencyKey: string,
-    reason: string
+    reason: string,
+    totalTimeoutMs?: number
   ): Promise<QuotaReservationLifecycleRow> {
     const query = {
       text: 'SELECT * FROM release_quota_usage($1, $2)',
       values: [idempotencyKey, reason],
       query_timeout: QUOTA_QUERY_TIMEOUT_MS
     };
-    const result = await this.pool.query(query);
+    const result =
+      totalTimeoutMs === undefined
+        ? await this.pool.query(query)
+        : await this.queryQuotaBeforeDeadline(query, totalTimeoutMs);
     if (!result.rows[0]) {
       throw new Error('Quota release returned no result');
     }

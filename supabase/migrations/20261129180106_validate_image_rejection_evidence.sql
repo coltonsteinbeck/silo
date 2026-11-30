@@ -16,7 +16,7 @@ WITH rewritten AS (
 )
 INSERT INTO app_private.image_rejection_reason_rewrite_receipts
 SELECT idempotency_key, created_at FROM rewritten
-ON CONFLICT DO NOTHING;
+ON CONFLICT (idempotency_key, reservation_created_at) DO NOTHING;
 
 ALTER TABLE public.quota_usage_reservations
   VALIDATE CONSTRAINT quota_usage_reservations_settlement_version,
@@ -34,5 +34,9 @@ ALTER TABLE public.quota_usage_reservations
 --   AND r.created_at = receipt.reservation_created_at
 --   AND r.rejection_request_id IS NULL
 --   AND r.reason = 'legacy_provider_model_not_found';
--- Drop the receipt table and remove this migration's tracking row. Restore
--- the older constraint definitions in the same schema rollback.
+-- To roll back only this migration, recreate the preceding guard with
+-- CHECK (reason IS DISTINCT FROM 'provider_model_not_found' OR
+-- rejection_request_id IS NOT NULL) NOT VALID before committing. Drop the
+-- receipt table and remove this migration's tracking entry. If also reversing
+-- the guard migration, leave the guard absent and remove both tracking entries.
+-- Use the schema ledger procedure in docs/QUOTA_RECOVERY.md.

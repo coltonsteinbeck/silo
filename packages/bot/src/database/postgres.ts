@@ -31,7 +31,12 @@ export function getPostgresClientTarget(client: Client) {
   // node-postgres hides the TLS key from object enumeration.
   const workerSsl =
     transport && typeof transport === 'object' ? { ...transport, key: transport.key } : transport;
-  return { host, port, user, password, database, ssl: workerSsl };
+  const options = (
+    client as Client & {
+      connectionParameters?: Pick<ClientConfig, 'options'>;
+    }
+  ).connectionParameters?.options;
+  return { host, port, user, password, database, ssl: workerSsl, options };
 }
 
 export function resolvePostgresTransport(

@@ -97,6 +97,42 @@ test('retries ambiguous acknowledgements for the same amount, then removes the j
   ]);
 });
 
+test('a measurement arriving during voice replay is picked up by a follow-up pass', async () => {
+  const entered = Promise.withResolvers<void>();
+  const finishReplay = Promise.withResolvers<void>();
+  const commit = mock(async (key: string, minutes: number) => {
+    if (key === 'first') {
+      entered.resolve();
+      await finishReplay.promise;
+    }
+    return {
+      idempotencyKey: key,
+      status: 'committed' as const,
+      reservedAmount: 10,
+      actualAmount: minutes,
+      usageDate: '2026-01-01',
+      idempotent: false
+    };
+  });
+  const journal = new VoiceQuotaJournal(
+    { commitQuotaUsage: commit, recoverVoiceQuotaStart, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+  journal.record('first', 1);
+  const replay = journal.flush();
+  await entered.promise;
+  journal.record('second', 2);
+  const followUp = journal.flush();
+  finishReplay.resolve();
+  await Promise.all([replay, followUp]);
+  expect(commit.mock.calls.map(([key, minutes]) => [key, minutes])).toEqual([
+    ['first', 1],
+    ['second', 2]
+  ]);
+});
+
 test('shutdown settles a new memory-only measurement before unrelated replay finishes', async () => {
   const entered = Promise.withResolvers<void>();
   const finishReplay = Promise.withResolvers<void>();

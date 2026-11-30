@@ -312,6 +312,50 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   }, 15_000);
 
+  test('lease-loss settlement reaches an unlocked guild after four blocked queries', async () => {
+    const pool = await openPool();
+    const locking = await pool.connect();
+    const guilds = Array.from({ length: 5 }, () => randomUUID());
+    const measurements: [string, number][] = guilds.map(guildId => [guildId + '-voice', 2]);
+    try {
+      for (const [index, guildId] of guilds.entries()) {
+        await installFixture(pool, guildId, generousLimits);
+        const key = measurements[index]![0];
+        await reserve(pool, {
+          key,
+          guildId,
+          userId: 'voice-user',
+          resource: 'voice_minutes',
+          requested: 10,
+          minimum: 1
+        });
+        await lifecycle(pool, 'mark_quota_usage_attempted', key);
+      }
+      await locking.query('BEGIN');
+      await locking.query(
+        'SELECT 1 FROM public.guild_daily_usage WHERE guild_id = ANY($1) FOR UPDATE',
+        [guilds.slice(0, 4)]
+      );
+      settleVoiceQuotaOnLeaseLoss(
+        { connectionString: localConnectionString(), ssl: false },
+        measurements
+      );
+      expect(
+        (
+          await pool.query(
+            'SELECT status, actual_amount FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+            [measurements[4]![0]]
+          )
+        ).rows
+      ).toEqual([{ status: 'committed', actual_amount: 2 }]);
+    } finally {
+      await locking.query('ROLLBACK');
+      locking.release();
+      await cleanupFixtures(pool, guilds);
+      await pool.end();
+    }
+  }, 15_000);
+
   test('recovers abandoned voice starts and preserves a lease-loss measurement', async () => {
     const pool = await openPool();
     const directory = mkdtempSync(join(tmpdir(), 'silo-voice-start-'));
@@ -916,18 +960,36 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         });
         await lifecycle(connection, 'release_quota_usage', key, reason);
       }
-      for (const file of [
-        '20261129173812_require_image_rejection_evidence.sql',
-        '20261129180106_validate_image_rejection_evidence.sql',
-        '20261129180106_validate_image_rejection_evidence.sql'
-      ]) {
-        await client.query(
+      const guard = '20261129173812_require_image_rejection_evidence.sql';
+      const validation = '20261129180106_validate_image_rejection_evidence.sql';
+      const runMigration = (file: string) =>
+        client.query(
           readFileSync(
             new URL('../../../../../supabase/migrations/' + file, import.meta.url),
             'utf8'
           )
         );
-      }
+      await client.query('SAVEPOINT drifted_receipts');
+      const another = randomUUID();
+      await reserve(connection, {
+        key: another,
+        guildId,
+        userId: another,
+        resource: 'images',
+        requested: 1,
+        minimum: 1
+      });
+      await lifecycle(connection, 'release_quota_usage', another, prior);
+      await client.query(`
+        ALTER TABLE app_private.image_rejection_reason_rewrite_receipts
+        ADD UNIQUE (reservation_created_at)
+      `);
+      await runMigration(guard);
+      await expect(runMigration(validation)).rejects.toMatchObject({ code: '23505' });
+      await client.query('ROLLBACK TO SAVEPOINT drifted_receipts');
+      await runMigration(guard);
+      await runMigration(validation);
+      await runMigration(validation);
       const receipts = await client.query(
         'SELECT idempotency_key FROM app_private.image_rejection_reason_rewrite_receipts WHERE idempotency_key IN ($1, $2)',
         [changedKey, unchangedKey]

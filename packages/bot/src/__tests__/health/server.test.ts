@@ -161,11 +161,15 @@ describe('HealthServer Discord health notifications', () => {
     expect(notifyDiscordChannels).toHaveBeenNthCalledWith(2, 'healthy');
   });
 
-  test('still sends shutdown notification', async () => {
+  test('starts the shutdown notification without waiting for Discord', async () => {
     const { server, notifyDiscordChannels } = createHealthServer(['healthy']);
-
-    await server.stop();
-
-    expect(notifyDiscordChannels).toHaveBeenCalledWith('shutdown');
+    const notification = Promise.withResolvers<void>();
+    notifyDiscordChannels.mockReturnValue(notification.promise);
+    try {
+      await server.stop();
+      expect(notifyDiscordChannels).toHaveBeenCalledWith('shutdown');
+    } finally {
+      notification.resolve();
+    }
   });
 });
