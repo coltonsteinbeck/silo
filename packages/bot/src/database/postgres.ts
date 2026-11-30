@@ -541,6 +541,14 @@ export class PostgresAdapter implements DatabaseAdapter {
         await client.query('BEGIN');
         try {
           await client.query(sql);
+          if (file === '20261129192000_allow_backend_quota_identity_read.sql') {
+            // Retire the historical table-wide policies before this ACL replay commits.
+            const scopeRepair = join(
+              migrationsDir,
+              '20261130125800_keep_quota_reservations_guild_scoped.sql'
+            );
+            await client.query(readFileSync(scopeRepair, 'utf-8'));
+          }
           await client.query('INSERT INTO public.schema_migrations (filename) VALUES ($1)', [file]);
           await client.query('COMMIT');
           appliedMigrations.add(file);

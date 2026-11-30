@@ -257,12 +257,17 @@ apply_migration_with_tracking() {
     local db_url="$1"
     local migration_file="$2"
     local filename
+    local -a sources=(-f "$migration_file")
 
     filename=$(basename "$migration_file")
+    if [ "$filename" = '20261129192000_allow_backend_quota_identity_read.sql' ]; then
+        # Retire the historical table-wide policies before this ACL replay commits.
+        sources+=(-f "$SCRIPT_DIR/../supabase/migrations/20261130125800_keep_quota_reservations_guild_scoped.sql")
+    fi
 
     psql "$db_url" -v ON_ERROR_STOP=1 --single-transaction \
         -v mig_filename="$filename" \
-        -f "$migration_file" \
+        "${sources[@]}" \
         -f - <<'SQL'
 INSERT INTO public.schema_migrations (filename)
 VALUES (:'mig_filename')

@@ -35,7 +35,9 @@ Keep the schema and migration history in place during an application-only rollba
 
 Inspect the migration ledgers used by the deployment runner, including `public.schema_migrations`, `supabase_migrations.schema_migrations`, and `supabase_migrations.migrations` where present. In the same transaction as the downgrade, remove only the matching rows for the migrations being reversed. Match the full filename in a `filename` column, the numeric filename prefix in a `version` column, and the exact filename stem without `.sql` in a `name` column. Check for any of those exact key forms in each ledger's tracking columns. Check every available ledger since the runner treats a match in any ledger as applied. After committing, confirm that the runner lists the reversed migrations as pending. Application-only rollback keeps every ledger entry.
 
-The migration that retires the two table-wide reservation policies stays applied during identity ACL and reconciler downgrades. Reapplying the identity ACL restores the recorded grants and the identity policy. The reservation policies continue to come from backend provisioning.
+Keep `20261130125800_keep_quota_reservations_guild_scoped.sql` and its ledger entry through identity ACL and reconciler downgrades. For a reconciler downgrade, restore only the previous routine definition referenced by `20261130120000_preserve_quota_reservation_scope.sql`.
+
+Both Silo migration runners execute the quota scope repair in the same transaction as any reapplication of `20261129192000_allow_backend_quota_identity_read.sql`. With another migration client, run the identity ACL SQL and then the quota scope repair SQL before committing the identity ACL ledger row in that same transaction. Verify that the backend can read the singleton identity and settle its own guild's reservations and that its access remains confined to its configured guilds.
 
 ## Backend provisioning
 

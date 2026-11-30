@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import { describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PostgresAdapter } from '../../database/postgres';
 import { AdminAdapter } from '../../database/admin-adapter';
 import { ProviderQuotaJournal } from '../../middleware/provider-quota-journal';
@@ -1125,23 +1127,16 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         CREATE POLICY fixture_usage ON public.guild_daily_usage TO silo_quota_backend_fixture USING (TRUE);
         CREATE POLICY fixture_usage ON public.usage_tracking TO silo_quota_backend_fixture USING (TRUE);
       `);
-        await client.query(migration);
-        await client.query(`
-          CREATE POLICY quota_backend_read ON public.quota_usage_reservations
-            FOR SELECT USING (TRUE);
-          CREATE POLICY quota_backend_update ON public.quota_usage_reservations
-            FOR UPDATE USING (TRUE);
-        `);
-        await client.query(
-          readFileSync(
-            new URL(
-              '../../../../../supabase/migrations/20261130125800_keep_quota_reservations_guild_scoped.sql',
-              import.meta.url
-            ),
-            'utf8'
-          )
+        const scopeRepair = readFileSync(
+          new URL(
+            '../../../../../supabase/migrations/20261130125800_keep_quota_reservations_guild_scoped.sql',
+            import.meta.url
+          ),
+          'utf8'
         );
-        // Roll back and reapply only the identity ACL, with the scope repair still applied.
+        await client.query(migration);
+        await client.query(scopeRepair);
+        // Roll back the identity ACL and reapply it in the same transaction as the scope repair.
         await client.query(`
           REVOKE SELECT ON public.voice_quota_database_identity FROM silo_quota_backend_fixture;
           REVOKE EXECUTE ON FUNCTION public.recover_voice_quota_start(text, integer)
@@ -1150,6 +1145,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           DROP TABLE app_private.voice_quota_acl_receipts;
         `);
         await client.query(migration);
+        await client.query(scopeRepair);
         const providerRecoveryMigration = readFileSync(
           new URL(
             '../../../../../supabase/migrations/20261130123000_grant_backend_provider_quota_recovery.sql',
@@ -1719,6 +1715,88 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       await pool.end();
     }
   });
+
+  test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
+    'both migration runners keep quota policies scoped when replaying only the identity ACL',
+    async () => {
+      const pool = await openPool();
+      const identity = '20261129192000_allow_backend_quota_identity_read.sql';
+      const repair = '20261130125800_keep_quota_reservations_guild_scoped.sql';
+      const migrationScript = fileURLToPath(
+        new URL('../../../../../scripts/migrate.sh', import.meta.url)
+      );
+      const scopeSql = readFileSync(
+        new URL(`../../../../../supabase/migrations/${repair}`, import.meta.url),
+        'utf8'
+      );
+      const tracked = async () =>
+        (
+          await pool.query(
+            'SELECT to_jsonb(m) AS row FROM public.schema_migrations m WHERE filename = $1',
+            [identity]
+          )
+        ).rows;
+      const original = await tracked();
+      const originalRepair = (
+        await pool.query(
+          'SELECT to_jsonb(m) AS row FROM public.schema_migrations m WHERE filename = $1',
+          [repair]
+        )
+      ).rows;
+      const adapter = new PostgresAdapter(localConnectionString(), {
+        maxConnections: 2,
+        ssl: false
+      });
+      try {
+        expect(original).toHaveLength(1);
+        expect(originalRepair).toHaveLength(1);
+        for (const runner of ['shell', 'application']) {
+          await pool.query('DELETE FROM public.schema_migrations WHERE filename = $1', [identity]);
+          if (runner === 'shell') {
+            execFileSync('/bin/bash', [migrationScript, '--target', 'local'], {
+              env: {
+                PATH: process.env.PATH,
+                MIGRATE_ENV_FILE: '/dev/null',
+                LOCAL_DB_URL: localConnectionString()
+              },
+              stdio: 'ignore',
+              timeout: 20_000
+            });
+          } else {
+            await adapter.connect();
+            expect(adapter.getLastMigrationSummary()).toMatchObject({
+              applied: 1,
+              succeeded: true
+            });
+          }
+          expect(await tracked()).toHaveLength(1);
+          const policies = await pool.query(
+            `SELECT policyname FROM pg_catalog.pg_policies
+             WHERE schemaname = 'public' AND tablename = 'quota_usage_reservations'
+               AND policyname IN ('quota_backend_read', 'quota_backend_update')`
+          );
+          expect(policies.rows).toEqual([]);
+          expect(
+            (
+              await pool.query(
+                'SELECT to_jsonb(m) AS row FROM public.schema_migrations m WHERE filename = $1',
+                [repair]
+              )
+            ).rows
+          ).toEqual(originalRepair);
+        }
+      } finally {
+        await adapter.disconnect();
+        await pool.query(scopeSql);
+        await pool.query('DELETE FROM public.schema_migrations WHERE filename = $1', [identity]);
+        await pool.query(
+          'INSERT INTO public.schema_migrations SELECT * FROM jsonb_populate_recordset(NULL::public.schema_migrations, $1::jsonb)',
+          [JSON.stringify(original.map(row => row.row))]
+        );
+        await pool.end();
+      }
+    }
+  );
 
   test('replays pre-existing quota and managed-policy schema without losing data', async () => {
     const pool = await openPool();

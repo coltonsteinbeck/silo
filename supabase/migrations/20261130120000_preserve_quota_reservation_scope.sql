@@ -1,3 +1,9 @@
+-- Remove the two table-wide policies added by 20261129192000. PostgreSQL
+-- combines permissive policies with OR, so those policies bypassed custom
+-- guild scopes. Custom row policies and the service_role policy remain in place.
+DROP POLICY IF EXISTS quota_backend_read ON public.quota_usage_reservations;
+DROP POLICY IF EXISTS quota_backend_update ON public.quota_usage_reservations;
+
 -- For rollback, restore only the previous reconciler definition from
 -- 20261129235900_confirm_quota_recovery.sql. Keep the scoped reservation
 -- policies and update every applicable migration ledger in the same transaction.

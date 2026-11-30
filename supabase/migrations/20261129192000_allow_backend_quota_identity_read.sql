@@ -1,8 +1,7 @@
 -- Extend identity and recovery access to roles already authorized to settle quota.
 -- For rollback, revoke the recorded SELECT/EXECUTE grants from the surviving
--- role OIDs, drop the identity policy and receipt table, and delete the ledger
--- entry in one transaction. Keep the scoped reservation policies, service_role
--- grant and singleton UUID. See docs/QUOTA_RECOVERY.md.
+-- role OIDs, drop the added policies and receipt table, and delete the ledger
+-- entry in one transaction. Keep the service_role grant and singleton UUID.
 CREATE TABLE IF NOT EXISTS app_private.voice_quota_acl_receipts (
   role_id OID NOT NULL,
   privilege_name TEXT NOT NULL CHECK (privilege_name IN ('identity_select', 'recovery_execute')),
@@ -11,9 +10,24 @@ CREATE TABLE IF NOT EXISTS app_private.voice_quota_acl_receipts (
 ALTER TABLE app_private.voice_quota_acl_receipts ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE app_private.voice_quota_acl_receipts FROM PUBLIC;
 
--- Identity lookup does not grant access to quota reservations.
+-- The same explicit backend privileges qualify the role for reservation RLS.
+-- Table ACLs still govern each operation. Public API roles never qualify.
 DROP POLICY IF EXISTS quota_backend_read ON public.quota_usage_reservations;
+CREATE POLICY quota_backend_read ON public.quota_usage_reservations
+  FOR SELECT USING (
+    current_user NOT IN ('anon', 'authenticated', 'authenticator')
+    AND has_table_privilege(current_user, 'public.quota_usage_reservations', 'SELECT')
+    AND has_table_privilege(current_user, 'public.quota_usage_reservations', 'UPDATE')
+    AND has_function_privilege(current_user, 'public.commit_quota_usage(text,integer)', 'EXECUTE')
+  );
 DROP POLICY IF EXISTS quota_backend_update ON public.quota_usage_reservations;
+CREATE POLICY quota_backend_update ON public.quota_usage_reservations
+  FOR UPDATE USING (
+    current_user NOT IN ('anon', 'authenticated', 'authenticator')
+    AND has_table_privilege(current_user, 'public.quota_usage_reservations', 'SELECT')
+    AND has_table_privilege(current_user, 'public.quota_usage_reservations', 'UPDATE')
+    AND has_function_privilege(current_user, 'public.commit_quota_usage(text,integer)', 'EXECUTE')
+  );
 DROP POLICY IF EXISTS voice_quota_existing_backend_read ON public.voice_quota_database_identity;
 CREATE POLICY voice_quota_existing_backend_read ON public.voice_quota_database_identity
   FOR SELECT USING (
