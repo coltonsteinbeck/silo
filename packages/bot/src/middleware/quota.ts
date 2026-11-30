@@ -389,44 +389,30 @@ export class QuotaMiddleware {
         throw error;
       }
     }
-    let attempted = false;
-    let authorizing = false;
     try {
       await this.markQuotaAttempted(reservation, Boolean(journal) && params.usageType !== 'images');
-      attempted = true;
       throwIfDispatchExpired(params.signal);
-      if (journal) {
-        authorizing = true;
-        journal.authorizeStart(reservation.idempotencyKey);
-      }
+      journal?.authorizeStart(reservation.idempotencyKey);
       // SQLite may have blocked the event loop past the timer's deadline.
       throwIfDispatchExpired(params.signal);
     } catch (error) {
-      if (journal && !authorizing) {
-        journal.cancelStart(reservation.idempotencyKey);
-        throw error;
-      }
-      if (authorizing) {
+      if (journal) {
         try {
-          journal?.cancelStart(reservation.idempotencyKey, true);
+          journal.cancelStart(reservation.idempotencyKey);
         } catch {
           logger.warn('Could not restore the undispatched provider journal entry');
         }
       }
       try {
-        if (attempted) {
-          await this.retryQuotaTransition('cancel_undispatched', async () => {
-            if (authorizing) {
-              if (!(await this.adminDb.recoverUnstartedProviderQuota(reservation.idempotencyKey))) {
-                throw new Error('Could not recover undispatched provider quota');
-              }
-            } else {
-              await this.adminDb.cancelUndispatchedQuotaUsage(reservation.idempotencyKey);
-            }
-          });
-        } else {
-          await this.releaseUnattemptedQuota(reservation, 'attempt_transition_failed');
-        }
+        await this.retryQuotaTransition('cancel_undispatched', async () => {
+          if (!journal) {
+            await this.adminDb.cancelUndispatchedQuotaUsage(reservation.idempotencyKey);
+          } else if (
+            !(await this.adminDb.recoverUnstartedProviderQuota(reservation.idempotencyKey))
+          ) {
+            throw new Error('Could not recover undispatched provider quota');
+          }
+        });
       } catch (releaseError) {
         logger.error('Failed to release quota after attempt transition error', {
           guildId: params.guildId,
@@ -436,9 +422,9 @@ export class QuotaMiddleware {
         });
         throw error;
       }
-      if (authorizing) {
+      if (journal) {
         try {
-          journal?.acknowledge(reservation.idempotencyKey, 'unstarted', false);
+          journal.acknowledge(reservation.idempotencyKey, 'unstarted', false);
         } catch {
           logger.warn('Released provider quota journal record remains queued');
         }

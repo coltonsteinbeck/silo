@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test';
 import { GuildMember } from 'discord.js';
+import { RateLimiter } from '@silo/core';
 import { SearchCommand, formatSearchAnswer } from '../../commands/search';
 import { createCommands } from '../../commands';
 import * as moderation from '../../security/command-prompt-moderation';
@@ -444,6 +445,33 @@ test('search registration is independent of graph mode and requires quota plus p
       f.quota as any
     ).has('search')
   ).toBe(false);
+});
+
+test('the registered search command shares an exhausted search allowance', async () => {
+  const f = setup();
+  const shared = new RateLimiter(1);
+  f.permissions.getRateLimits.mockResolvedValue({ search: 1 });
+  expect(shared.check('guild:user', 1).allowed).toBe(true);
+  const search = createCommands(
+    {} as never,
+    f.registry as never,
+    {} as never,
+    {} as never,
+    f.permissions as never,
+    f.quota as never,
+    f.shutdown.signal,
+    undefined,
+    undefined,
+    shared
+  ).get('search');
+  expect(search).toBeDefined();
+  await search!.execute(f.interaction as never);
+  expect(f.interaction.editReply).toHaveBeenCalledWith(
+    expect.stringContaining('Search limit reached')
+  );
+  expect(f.primary.searchWeb).not.toHaveBeenCalled();
+  expect(f.fallback.searchWeb).not.toHaveBeenCalled();
+  expect(f.quota.executeReserved).not.toHaveBeenCalled();
 });
 
 test.each([20_000, 25_000, 30_000])(

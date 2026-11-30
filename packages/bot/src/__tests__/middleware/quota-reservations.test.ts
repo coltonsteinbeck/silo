@@ -124,6 +124,46 @@ describe('QuotaMiddleware', () => {
     expect(mockAdminDb.cancelUndispatchedQuotaUsage).toHaveBeenCalledWith('pre-dispatch-cancel');
   });
 
+  test.each(['images', 'text_tokens', 'vision_tokens', 'video_tokens'] as const)(
+    'settles a marked %s attempt cancelled before journal authorization',
+    async usageType => {
+      const controller = new AbortController();
+      const mark = mockAdminDb.markQuotaUsageAttempted;
+      mockAdminDb.markQuotaUsageAttempted = async (key: string) => {
+        controller.abort();
+        return mark(key);
+      };
+      const journal = {
+        prepare: mock(async () => {}),
+        beginStart: mock(),
+        authorizeStart: mock(),
+        cancelStart: mock(),
+        acknowledge: mock(),
+        finish: mock()
+      };
+      const execute = mock(async () => 'unused');
+      const quota = new QuotaMiddleware(mockAdminDb, mockPermissions, journal as never);
+      await expect(
+        quota.executeReserved({
+          operationKey: 'marked-cancel',
+          guildId: 'guild',
+          userId: 'member',
+          member: { id: 'member' } as never,
+          usageType,
+          requestedAmount: 1,
+          signal: controller.signal,
+          execute,
+          getActualAmount: () => 1
+        })
+      ).rejects.toThrow();
+      expect(journal.beginStart).toHaveBeenCalledWith('marked-cancel');
+      expect(journal.authorizeStart).not.toHaveBeenCalled();
+      expect(journal.cancelStart).toHaveBeenCalledWith('marked-cancel');
+      expect(mockAdminDb.recoverUnstartedProviderQuota).toHaveBeenCalledWith('marked-cancel');
+      expect(execute).not.toHaveBeenCalled();
+    }
+  );
+
   describe('construction', () => {
     test('instantiates with admin database and permission manager', () => {
       const mockAdminDb = {} as any;
@@ -652,17 +692,13 @@ describe('QuotaMiddleware', () => {
         const key = 'draw:synthetic:unstarted-image';
         const marking = Promise.withResolvers<void>();
         const transition = Promise.withResolvers<{ status: 'attempted' }>();
-        const firstRecovery = Promise.withResolvers<void>();
         const controller = new AbortController();
         const execute = mock(async () => ({ usage: 1 }));
         mockAdminDb.markQuotaUsageAttempted.mockImplementation(() => {
           marking.resolve();
           return transition.promise;
         });
-        mockAdminDb.recoverUnstartedProviderQuota.mockImplementationOnce(async () => {
-          firstRecovery.resolve();
-          return false;
-        });
+        mockAdminDb.recoverUnstartedProviderQuota.mockResolvedValue(false);
         try {
           const journal = new ProviderQuotaJournal(mockAdminDb, 'app', identity, directory);
           const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
@@ -691,11 +727,15 @@ describe('QuotaMiddleware', () => {
             transition.resolve({ status: 'attempted' });
           }
           await expect(result).rejects.toBe(failure);
-          await firstRecovery.promise;
+          const failedAttempts = mockAdminDb.recoverUnstartedProviderQuota.mock.calls.length;
+          expect(failedAttempts).toBeGreaterThan(0);
+          mockAdminDb.recoverUnstartedProviderQuota.mockResolvedValue(true);
           const restarted = new ProviderQuotaJournal(mockAdminDb, 'app', identity, directory);
           await restarted.flush(Date.now() + 61_000);
           await restarted.flush(Date.now() + 61_000);
-          expect(mockAdminDb.recoverUnstartedProviderQuota.mock.calls).toEqual([[key], [key]]);
+          expect(mockAdminDb.recoverUnstartedProviderQuota.mock.calls).toEqual(
+            Array.from({ length: failedAttempts + 1 }, () => [key])
+          );
           expect(mockAdminDb.releaseQuotaUsage).not.toHaveBeenCalled();
           expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
           expect(execute).not.toHaveBeenCalled();
@@ -945,7 +985,7 @@ describe('QuotaMiddleware', () => {
       }
     );
 
-    test('releases only when the provider attempt transition never completes', async () => {
+    test('cancels an undispatched reservation when the attempt reply fails', async () => {
       mockAdminDb.markQuotaUsageAttempted = mock(async () => {
         throw new Error('database unavailable');
       });
@@ -966,27 +1006,17 @@ describe('QuotaMiddleware', () => {
       ).rejects.toThrow('database unavailable');
 
       expect(provider).not.toHaveBeenCalled();
-      expect(mockAdminDb.releaseQuotaUsage).toHaveBeenCalledWith(
-        'message:4:primary',
-        'attempt_transition_failed'
-      );
-      expect(mockAdminDb.releaseQuotaUsage).toHaveBeenCalledTimes(1);
+      expect(mockAdminDb.cancelUndispatchedQuotaUsage).toHaveBeenCalledWith('message:4:primary');
+      expect(mockAdminDb.cancelUndispatchedQuotaUsage).toHaveBeenCalledTimes(1);
     });
 
     test('retries release when a pre-provider transition fails transiently', async () => {
       mockAdminDb.markQuotaUsageAttempted = mock(async () => {
         throw new Error('database unavailable');
       });
-      mockAdminDb.releaseQuotaUsage = mock()
+      mockAdminDb.cancelUndispatchedQuotaUsage = mock()
         .mockRejectedValueOnce(new Error('temporary release failure'))
-        .mockResolvedValueOnce({
-          idempotencyKey: 'message:4:release-retry',
-          status: 'released',
-          reservedAmount: 500,
-          actualAmount: null,
-          usageDate: '2026-08-14',
-          idempotent: false
-        });
+        .mockResolvedValueOnce(undefined);
       const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
 
       await expect(
@@ -1002,7 +1032,7 @@ describe('QuotaMiddleware', () => {
         })
       ).rejects.toThrow('database unavailable');
 
-      expect(mockAdminDb.releaseQuotaUsage).toHaveBeenCalledTimes(2);
+      expect(mockAdminDb.cancelUndispatchedQuotaUsage).toHaveBeenCalledTimes(2);
     });
   });
 

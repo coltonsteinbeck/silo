@@ -387,7 +387,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   }, 15_000);
 
-  test('recovers abandoned voice starts and preserves a lease-loss measurement', async () => {
+  test('recovers undispatched voice starts and gives late measurements precedence', async () => {
     const pool = await openPool();
     const directory = mkdtempSync(join(tmpdir(), 'silo-voice-start-'));
     const guildId = `quota-voice-${randomUUID()}`;
@@ -440,10 +440,17 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       await restarted.flush(expired);
       await restarted.flush(expired);
       expect(await read()).toEqual([
-        { idempotency_key: key('abandoned'), status: 'committed', actual_amount: 10 },
+        { idempotency_key: key('abandoned'), status: 'attempted', actual_amount: null },
         { idempotency_key: key('cancelled'), status: 'released', actual_amount: null },
         { idempotency_key: key('measured'), status: 'committed', actual_amount: 2 }
       ]);
+      journal.record(key('abandoned'), 3);
+      await restarted.flush(expired + 1);
+      expect((await read())[0]).toMatchObject({
+        idempotency_key: key('abandoned'),
+        status: 'committed',
+        actual_amount: 3
+      });
     } finally {
       rmSync(directory, { recursive: true, force: true });
       await cleanupFixtures(pool, [guildId]);
@@ -1919,16 +1926,25 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           new URL(`../../../../../supabase/migrations/${filename}`, import.meta.url),
           'utf8'
         );
-      const capture = migration('20261130160200_record_quota_acl_provenance.sql');
+      const capture = migration('20261130190000_record_quota_acl_grantors.sql');
+      const {
+        rows: [{ grantor }]
+      } = await client.query('SELECT current_user::text AS grantor');
       try {
         await client.query('BEGIN');
         await client.query(`
           CREATE ROLE silo_acl_existing_fixture NOLOGIN;
           CREATE ROLE silo_acl_inherited_fixture NOLOGIN;
+          CREATE ROLE silo_acl_delegate_fixture NOLOGIN;
+          CREATE ROLE silo_acl_delegated_fixture NOLOGIN;
           GRANT USAGE ON SCHEMA app_private TO silo_acl_existing_fixture;
           GRANT silo_acl_existing_fixture TO silo_acl_inherited_fixture;
+          GRANT USAGE ON SCHEMA app_private TO silo_acl_delegate_fixture WITH GRANT OPTION;
           GRANT EXECUTE ON FUNCTION public.release_quota_usage(text,text)
-          TO silo_acl_existing_fixture, silo_acl_inherited_fixture;
+          TO silo_acl_existing_fixture, silo_acl_inherited_fixture, silo_acl_delegated_fixture;
+          SET LOCAL ROLE silo_acl_delegate_fixture;
+          GRANT USAGE ON SCHEMA app_private TO silo_acl_delegated_fixture;
+          RESET ROLE;
         `);
         await client.query("SET LOCAL silo.quota_acl_capture = 'schema-before'");
         await client.query(capture);
@@ -1938,10 +1954,15 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         expect(
           (
             await client.query(
-              "SELECT role_name::text FROM app_private.quota_schema_usage_acl_receipts WHERE role_name IN ('silo_acl_existing_fixture', 'silo_acl_inherited_fixture')"
+              `SELECT role_name::text, grantor_name::text FROM app_private.quota_schema_usage_acl_receipts
+                WHERE role_name IN ('silo_acl_existing_fixture', 'silo_acl_inherited_fixture', 'silo_acl_delegated_fixture')
+                ORDER BY role_name`
             )
           ).rows
-        ).toEqual([{ role_name: 'silo_acl_inherited_fixture' }]);
+        ).toEqual([
+          { role_name: 'silo_acl_delegated_fixture', grantor_name: grantor },
+          { role_name: 'silo_acl_inherited_fixture', grantor_name: grantor }
+        ]);
       } finally {
         await client.query('ROLLBACK');
         client.release();
@@ -1960,16 +1981,27 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           new URL(`../../../../../supabase/migrations/${filename}`, import.meta.url),
           'utf8'
         );
-      const capture = migration('20261130174500_record_image_receipt_acl_roles.sql');
+      const capture = migration('20261130190000_record_quota_acl_grantors.sql');
+      const {
+        rows: [{ grantor }]
+      } = await client.query('SELECT current_user::text AS grantor');
       try {
         await client.query('BEGIN');
         await client.query(`
           CREATE ROLE silo_receipt_existing_fixture NOLOGIN;
           CREATE ROLE silo_receipt_new_fixture NOLOGIN;
+          CREATE ROLE silo_receipt_delegate_fixture NOLOGIN;
           GRANT EXECUTE ON FUNCTION app_private.has_legacy_image_release_receipt(text,timestamptz)
           TO silo_receipt_existing_fixture, silo_receipt_new_fixture;
           GRANT SELECT (idempotency_key) ON app_private.image_rejection_reason_rewrite_receipts
           TO silo_receipt_existing_fixture;
+          GRANT USAGE ON SCHEMA app_private TO silo_receipt_delegate_fixture;
+          GRANT SELECT (idempotency_key) ON app_private.image_rejection_reason_rewrite_receipts
+          TO silo_receipt_delegate_fixture WITH GRANT OPTION;
+          SET LOCAL ROLE silo_receipt_delegate_fixture;
+          GRANT SELECT (idempotency_key) ON app_private.image_rejection_reason_rewrite_receipts
+          TO silo_receipt_new_fixture;
+          RESET ROLE;
         `);
         await client.query("SET LOCAL silo.quota_acl_capture = 'receipt-before'");
         await client.query(capture);
@@ -1977,15 +2009,79 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         await client.query("SET LOCAL silo.quota_acl_capture = 'receipt-after'");
         await client.query(capture);
         const grants = await client.query(`
-          SELECT role_name::text, column_name::text FROM app_private.image_receipt_acl_receipts
+          SELECT role_name::text, column_name::text, grantor_name::text
+          FROM app_private.image_receipt_acl_receipts
           WHERE role_name IN ('silo_receipt_existing_fixture', 'silo_receipt_new_fixture')
           ORDER BY role_name, column_name
         `);
         expect(grants.rows).toEqual([
-          { role_name: 'silo_receipt_existing_fixture', column_name: 'reservation_created_at' },
-          { role_name: 'silo_receipt_new_fixture', column_name: 'idempotency_key' },
-          { role_name: 'silo_receipt_new_fixture', column_name: 'reservation_created_at' }
+          {
+            role_name: 'silo_receipt_existing_fixture',
+            column_name: 'reservation_created_at',
+            grantor_name: grantor
+          },
+          {
+            role_name: 'silo_receipt_new_fixture',
+            column_name: 'idempotency_key',
+            grantor_name: grantor
+          },
+          {
+            role_name: 'silo_receipt_new_fixture',
+            column_name: 'reservation_created_at',
+            grantor_name: grantor
+          }
         ]);
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+        await pool.end();
+      }
+    }
+  );
+
+  test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
+    'keeps legacy receipt rows when upgrading to grantor-aware keys',
+    async () => {
+      const pool = await openPool();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(`
+          TRUNCATE app_private.quota_schema_usage_acl_receipts,
+            app_private.image_receipt_acl_receipts;
+          ALTER TABLE app_private.quota_schema_usage_acl_receipts
+            DROP COLUMN grantor_id, DROP COLUMN grantor_name,
+            ADD PRIMARY KEY (role_id, role_name);
+          ALTER TABLE app_private.image_receipt_acl_receipts
+            DROP COLUMN grantor_id, DROP COLUMN grantor_name,
+            ADD PRIMARY KEY (role_id, role_name, column_name);
+          INSERT INTO app_private.quota_schema_usage_acl_receipts VALUES (123, 'legacy_fixture');
+          INSERT INTO app_private.image_receipt_acl_receipts
+            VALUES (123, 'legacy_fixture', 'idempotency_key');
+        `);
+        await client.query(
+          readFileSync(
+            new URL(
+              '../../../../../supabase/migrations/20261130190000_record_quota_acl_grantors.sql',
+              import.meta.url
+            ),
+            'utf8'
+          )
+        );
+        const rows = await client.query(`
+          SELECT role_name::text, grantor_id, grantor_name::text
+          FROM app_private.quota_schema_usage_acl_receipts
+          UNION ALL
+          SELECT role_name::text, grantor_id, grantor_name::text
+          FROM app_private.image_receipt_acl_receipts
+        `);
+        expect(rows.rows).toEqual(
+          Array.from({ length: 2 }, () => ({
+            role_name: 'legacy_fixture',
+            grantor_id: 0,
+            grantor_name: null
+          }))
+        );
       } finally {
         await client.query('ROLLBACK');
         client.release();
@@ -2158,6 +2254,8 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           minimum: 1
         });
         if (kind !== 'attempt') await lifecycle(pool, 'mark_quota_usage_attempted', key);
+        if (kind === 'voice')
+          await pool.query('SELECT public.record_quota_usage_actual($1, 1)', [key]);
         await pool.query('DELETE FROM public.usage_tracking WHERE guild_id = $1', [guildId]);
         if (kind === 'voice') {
           await pool.query('DELETE FROM public.guild_daily_usage WHERE guild_id = $1', [guildId]);

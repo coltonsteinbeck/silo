@@ -20,7 +20,8 @@ const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
     '20261130160100_lock_quota_guild_before_attempt.sql'
   ],
   '20261127082110_recover_voice_quota_starts.sql': [
-    '20261130145800_preserve_quota_recovery_lock_order.sql'
+    '20261130145800_preserve_quota_recovery_lock_order.sql',
+    '20261130185500_reconcile_only_measured_voice_quota.sql'
   ],
   '20261125234019_settle_rejected_image_reservations.sql': [
     '20261130145800_preserve_quota_recovery_lock_order.sql'
@@ -28,7 +29,8 @@ const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
   '20261129164803_guard_journaled_provider_quota_attempts.sql': [
     '20261129235900_confirm_quota_recovery.sql',
     '20261130120000_preserve_quota_reservation_scope.sql',
-    '20261130125900_confirm_journaled_provider_release.sql'
+    '20261130125900_confirm_journaled_provider_release.sql',
+    '20261130170500_page_quota_expiry_reconciliation.sql'
   ],
   '20261129235900_confirm_quota_recovery.sql': [
     '20261130120000_preserve_quota_reservation_scope.sql',
@@ -46,7 +48,7 @@ const QUOTA_ACL_CAPTURES: Readonly<Record<string, { phase: string; script: strin
   },
   '20261129235900_confirm_quota_recovery.sql': {
     phase: 'schema',
-    script: '20261130160200_record_quota_acl_provenance.sql'
+    script: '20261130190000_record_quota_acl_grantors.sql'
   },
   '20261130123000_grant_backend_provider_quota_recovery.sql': {
     phase: 'provider',
@@ -54,8 +56,16 @@ const QUOTA_ACL_CAPTURES: Readonly<Record<string, { phase: string; script: strin
   },
   '20261130145900_scope_quota_receipt_visibility.sql': {
     phase: 'receipt',
-    script: '20261130174500_record_image_receipt_acl_roles.sql'
+    script: '20261130190000_record_quota_acl_grantors.sql'
   }
+};
+
+const LEGACY_IMAGE_REWRITE = '20261129180106_validate_image_rejection_evidence.sql';
+const LEGACY_IMAGE_RETRY = '20261129235900_confirm_quota_recovery.sql';
+const IMAGE_RECEIPT_SCOPE = '20261130145900_scope_quota_receipt_visibility.sql';
+const QUOTA_MIGRATION_COMPANIONS: Readonly<Record<string, readonly string[]>> = {
+  [LEGACY_IMAGE_REWRITE]: [LEGACY_IMAGE_RETRY, IMAGE_RECEIPT_SCOPE],
+  [LEGACY_IMAGE_RETRY]: [IMAGE_RECEIPT_SCOPE]
 };
 
 function isHostedPostgres(host: string): boolean {
@@ -383,7 +393,11 @@ export class PostgresAdapter implements DatabaseAdapter {
     // Handle unexpected pool errors (e.g. idle client disconnections)
     // Without this handler, pool errors become uncaught exceptions that crash the process
     this.pool.on('error', err => {
-      logger.error('Unexpected database pool error:', err);
+      // pg-pool attaches the client and its connection details to idle errors.
+      const code = 'code' in err ? err.code : undefined;
+      logger.error('Unexpected database pool error', {
+        sqlState: typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : undefined
+      });
     });
   }
 
@@ -534,6 +548,37 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   // New migrations must be replay-safe: schema can exist before its ledger row.
   // Any other SQL failure rolls back and must never be recorded as applied.
+  private async applyMigrationSql(
+    client: PoolClient,
+    migrationsDir: string,
+    file: string
+  ): Promise<void> {
+    const capture = QUOTA_ACL_CAPTURES[file];
+    const captureSql = capture && readFileSync(join(migrationsDir, capture.script), 'utf-8');
+    if (capture && captureSql) {
+      await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
+        `${capture.phase}-before`
+      ]);
+      await client.query(captureSql);
+    }
+    await client.query(readFileSync(join(migrationsDir, file), 'utf-8'));
+    if (capture && captureSql) {
+      await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
+        `${capture.phase}-after`
+      ]);
+      await client.query(captureSql);
+    }
+    if (file === '20261129192000_allow_backend_quota_identity_read.sql') {
+      // Retire the historical table-wide policies before this ACL replay commits.
+      const scopeRepair = join(
+        migrationsDir,
+        '20261130125800_keep_quota_reservations_guild_scoped.sql'
+      );
+      await client.query(readFileSync(scopeRepair, 'utf-8'));
+    }
+    await client.query('INSERT INTO public.schema_migrations (filename) VALUES ($1)', [file]);
+  }
+
   private async runMigrations(): Promise<void> {
     let client: PoolClient | undefined;
 
@@ -605,54 +650,41 @@ export class PostgresAdapter implements DatabaseAdapter {
         }
       }
 
+      const appliedInRun = new Set<string>();
       for (const file of migrationFiles) {
+        if (appliedInRun.has(file)) continue;
         if (appliedMigrations.has(file)) {
           skippedCount += 1;
           logger.info(`↷ Migration already tracked, skipping: ${file}`);
           continue;
         }
 
-        const trackedSuccessor = QUOTA_REPLAY_SUCCESSORS[file]?.find(successor =>
-          appliedMigrations.has(successor)
+        // Backfilled rejection reasons and their scoped retry exception must
+        // become visible together, including their migration tracker rows.
+        const batch = [file, ...(QUOTA_MIGRATION_COMPANIONS[file] ?? [])].filter(
+          pending => !appliedMigrations.has(pending)
         );
-        if (trackedSuccessor) {
-          throw new Error(
-            `Cannot replay quota migration ${file} while ${trackedSuccessor} is still tracked`
+        for (const pending of batch) {
+          const trackedSuccessor = QUOTA_REPLAY_SUCCESSORS[pending]?.find(successor =>
+            appliedMigrations.has(successor)
           );
+          if (trackedSuccessor) {
+            throw new Error(
+              `Cannot replay quota migration ${pending} while ${trackedSuccessor} is still tracked`
+            );
+          }
         }
-        const filePath = join(migrationsDir, file);
-        const sql = readFileSync(filePath, 'utf-8');
-        const capture = QUOTA_ACL_CAPTURES[file];
-        const captureSql = capture && readFileSync(join(migrationsDir, capture.script), 'utf-8');
 
         await client.query('BEGIN');
         try {
-          if (capture && captureSql) {
-            await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
-              `${capture.phase}-before`
-            ]);
-            await client.query(captureSql);
-          }
-          await client.query(sql);
-          if (capture && captureSql) {
-            await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
-              `${capture.phase}-after`
-            ]);
-            await client.query(captureSql);
-          }
-          if (file === '20261129192000_allow_backend_quota_identity_read.sql') {
-            // Retire the historical table-wide policies before this ACL replay commits.
-            const scopeRepair = join(
-              migrationsDir,
-              '20261130125800_keep_quota_reservations_guild_scoped.sql'
-            );
-            await client.query(readFileSync(scopeRepair, 'utf-8'));
-          }
-          await client.query('INSERT INTO public.schema_migrations (filename) VALUES ($1)', [file]);
+          for (const pending of batch) await this.applyMigrationSql(client, migrationsDir, pending);
           await client.query('COMMIT');
-          appliedMigrations.add(file);
-          appliedCount += 1;
-          logger.info(`✓ Migration applied and tracked: ${file}`);
+          for (const pending of batch) {
+            appliedMigrations.add(pending);
+            appliedInRun.add(pending);
+            appliedCount += 1;
+            logger.info(`✓ Migration applied and tracked: ${pending}`);
+          }
         } catch (error) {
           try {
             await client.query('ROLLBACK');

@@ -23,7 +23,9 @@ interface SessionInfo {
   activeSpeakers: Map<string, ActiveSpeaker>;
   guildId: string;
   channelId: string;
+  reportedChannelId: string | null;
   leaseToken: GuildVoiceLeaseToken;
+  checkConnectionState: () => void;
   detachConnectionListeners: () => void;
 }
 
@@ -47,6 +49,13 @@ const defaultRuntime: VoiceSessionRuntimeDependencies = {
 };
 
 const monitoredConnections = new WeakSet<VoiceConnection>();
+
+function isSessionReady(session: SessionInfo): boolean {
+  return (
+    session.reportedChannelId === session.channelId &&
+    isVoiceReadyInChannel(session.connection, session.channelId)
+  );
+}
 
 export class VoiceSessionConflictError extends Error {}
 
@@ -81,9 +90,7 @@ export class VoiceSessionManager {
   isReadyForSpeaker(guildId: string, userId: string, expected: RealtimeSession): boolean {
     const state = this.sessions.get(guildId);
     return Boolean(
-      state &&
-      state.activeSpeakers.get(userId)?.session === expected &&
-      isVoiceReadyInChannel(state.connection, state.channelId)
+      state && state.activeSpeakers.get(userId)?.session === expected && isSessionReady(state)
     );
   }
 
@@ -207,16 +214,13 @@ export class VoiceSessionManager {
     };
     const onConnectionStateChange = () => {
       if (this.sessions.get(guildId) !== sessionInfo) return;
-      if (isVoiceReadyInChannel(connection, channel.id)) {
+      if (isSessionReady(sessionInfo)) {
         clearReconnectTimer();
         return;
       }
       reconnectTimer ??= setTimeout(() => {
         reconnectTimer = undefined;
-        if (
-          this.sessions.get(guildId) !== sessionInfo ||
-          isVoiceReadyInChannel(connection, channel.id)
-        ) {
+        if (this.sessions.get(guildId) !== sessionInfo || isSessionReady(sessionInfo)) {
           return;
         }
         this.cleanup(guildId, sessionInfo);
@@ -235,7 +239,9 @@ export class VoiceSessionManager {
       activeSpeakers: new Map(),
       guildId,
       channelId: channel.id,
+      reportedChannelId: channel.id,
       leaseToken: reservation.token,
+      checkConnectionState: onConnectionStateChange,
       detachConnectionListeners: () => {
         connection.off('stateChange', onConnectionStateChange);
         connection.off(VoiceConnectionStatus.Destroyed, onDestroyed);
@@ -289,7 +295,7 @@ export class VoiceSessionManager {
         'Voice chat already has an active speaker. Wait for that session to end.'
       );
     }
-    if (!isVoiceReadyInChannel(sessionInfo.connection, sessionInfo.channelId)) {
+    if (!isSessionReady(sessionInfo)) {
       throw new Error('Voice connection changed before speech started.');
     }
 
@@ -352,11 +358,7 @@ export class VoiceSessionManager {
     sessionInfo.activeSpeakers.set(userId, speaker);
     try {
       await options?.beforeConnect?.();
-      if (
-        stopping ||
-        this.sessions.get(guildId) !== sessionInfo ||
-        !isVoiceReadyInChannel(sessionInfo.connection, sessionInfo.channelId)
-      ) {
+      if (stopping || this.sessions.get(guildId) !== sessionInfo || !isSessionReady(sessionInfo)) {
         throw new Error('Voice connection changed before speech started.');
       }
       options?.authorizeConnection?.();
@@ -370,7 +372,7 @@ export class VoiceSessionManager {
         stopping ||
         this.sessions.get(guildId) !== sessionInfo ||
         sessionInfo.activeSpeakers.get(userId) !== speaker ||
-        !isVoiceReadyInChannel(sessionInfo.connection, sessionInfo.channelId)
+        !isSessionReady(sessionInfo)
       ) {
         throw new Error('Voice connection stopped before speech started.');
       }
@@ -386,7 +388,12 @@ export class VoiceSessionManager {
 
   handleBotVoiceState(guildId: string, channelId: string | null): void {
     const sessionInfo = this.sessions.get(guildId);
-    if (!sessionInfo || sessionInfo.channelId === channelId) return;
+    if (!sessionInfo) return;
+    sessionInfo.reportedChannelId = channelId;
+    if (channelId === null || sessionInfo.channelId === channelId) {
+      sessionInfo.checkConnectionState();
+      return;
+    }
     const { connection } = sessionInfo;
     this.cleanup(guildId, sessionInfo);
     if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();

@@ -58,10 +58,11 @@ describe('runtime feedback modal routing', () => {
   });
 });
 
-test.each(['permission revoked', 'member left'])(
+test.each(['permission revoked', 'member left', 'runtime stopped'])(
   'prompt save is denied when %s during the last check',
   async change => {
     const member = { permissions: { has: () => true } };
+    const controller = new AbortController();
     const cache = new Map([['user-a', member]]);
     let roleReads = 0;
     const deferReply = mock(async () => {});
@@ -85,19 +86,24 @@ test.each(['permission revoked', 'member left'])(
         getUserRole: async () => {
           if (++roleReads === 2) {
             if (change === 'member left') cache.delete('user-a');
-            else cache.set('user-a', { permissions: { has: () => false } });
+            if (change === 'permission revoked')
+              cache.set('user-a', { permissions: { has: () => false } });
+            if (change === 'runtime stopped') controller.abort();
           }
           return { roleTier: 'admin' };
         },
         setSystemPrompt
-      } as unknown as AdminAdapter
+      } as unknown as AdminAdapter,
+      controller.signal
     );
     expect(fetchMember).toHaveBeenCalledWith({ user: 'user-a', force: true });
     expect(readPrompt).toHaveBeenCalledTimes(1);
     expect(fetchMember).toHaveBeenCalledTimes(2);
     expect(setSystemPrompt).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith(
-      expect.objectContaining({ content: expect.stringContaining('current server admin') })
-    );
+    if (change === 'runtime stopped') expect(reply).not.toHaveBeenCalled();
+    else
+      expect(reply).toHaveBeenCalledWith(
+        expect.objectContaining({ content: expect.stringContaining('current server admin') })
+      );
   }
 );

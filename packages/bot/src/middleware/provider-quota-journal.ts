@@ -154,13 +154,9 @@ export class ProviderQuotaJournal {
     }
   }
 
-  cancelStart(key: string, authorized = false): void {
+  cancelStart(key: string): void {
     this.starting.delete(key);
-    try {
-      if (authorized) this.record({ kind: 'unstarted', key }, false);
-    } finally {
-      void this.flush();
-    }
+    this.record({ kind: 'unstarted', key }, false);
   }
 
   finish(key: string): void {
@@ -294,22 +290,32 @@ export class ProviderQuotaJournal {
   }
 
   retryDeferredPersistenceOnLeaseLoss(deadline: number): void {
-    this.persistDeferredToDisk(deadline);
+    while (this.persistDeferredToDisk(deadline)) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return;
+      Bun.sleepSync(Math.min(5, remaining));
+    }
   }
 
-  private persistDeferredToDisk(deadline = performance.now() + 20): void {
+  private persistDeferredToDisk(deadline = performance.now() + 20): boolean {
     // Disk recovery is independent of PostgreSQL ownership. Rotate failures
     // across sweeps so later outcomes also get a chance to reach the journal.
+    let busy = false;
     for (const [key, row] of [...this.deferred]) {
       if (performance.now() >= deadline) break;
       try {
         this.persist(row, false);
         this.deferred.delete(key);
-      } catch {
+      } catch (error) {
+        const code = (error as { code?: string } | null)?.code;
+        busy ||=
+          typeof code === 'string' &&
+          (code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED'));
         this.deferred.delete(key);
         this.deferred.set(key, row);
       }
     }
+    return busy;
   }
 
   private async replay(now: number, closingSignal?: AbortSignal): Promise<void> {

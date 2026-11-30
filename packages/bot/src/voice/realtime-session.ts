@@ -417,14 +417,15 @@ export class RealtimeSession {
       });
     } catch (error) {
       if (version === this.turnVersion && !(isGreeting && this.sentUserAudio))
-        this.handleVoiceSafetyError('Voice text guardrail evaluation failed', error);
+        this.handleVoiceSafetyError('Voice text guardrail evaluation failed', error, !isGreeting);
       return;
     }
 
     if (version !== this.turnVersion || !this.isConnected() || (isGreeting && this.sentUserAudio))
       return;
     if (!safetyResult.allowed) {
-      this.emitVoiceSafetyFallback(safetyResult.reasons, safetyResult.moderationCategories);
+      if (!isGreeting)
+        this.emitVoiceSafetyFallback(safetyResult.reasons, safetyResult.moderationCategories);
       return;
     }
 
@@ -505,12 +506,12 @@ export class RealtimeSession {
     this.send({ ...update });
   }
 
-  private handleVoiceSafetyError(context: string, error: unknown): void {
+  private handleVoiceSafetyError(context: string, error: unknown, speakFallback = true): void {
     logger.error(`[RealtimeSession] ${context}`, {
       userId: this.userId,
       error
     });
-    this.emitVoiceSafetyFallback([], []);
+    if (speakFallback) this.emitVoiceSafetyFallback([], []);
   }
 
   private emitVoiceSafetyFallback(reasons: string[], moderationCategories: string[]): void {

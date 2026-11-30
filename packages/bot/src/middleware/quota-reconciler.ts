@@ -62,6 +62,7 @@ export class QuotaReservationReconciler {
         settled.released += retry.released;
         settled.failed += retry.failed;
       }
+      if (signal?.aborted) return;
       const backlog = await this.store.getQuotaReservationBacklog(this.guildId);
       const summary = {
         event: 'quota_reservation_reconciliation',

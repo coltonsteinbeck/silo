@@ -71,6 +71,38 @@ describe('Realtime GA session', () => {
     }
   });
 
+  test.each(['rejected', 'evaluation failed'])(
+    'a startup greeting stays silent when safety is %s',
+    async outcome => {
+      const { session, internal, sent } = setup();
+      const safety = spyOn(promptSafety, 'evaluatePromptSafety');
+      if (outcome === 'rejected') {
+        safety.mockResolvedValue({
+          allowed: false,
+          reasons: [],
+          moderationCategories: []
+        } as never);
+      } else {
+        safety.mockRejectedValue(new Error('temporary safety service error'));
+      }
+      try {
+        const before = sent.length;
+        await internal.sendTextGuarded('Hello', true);
+        expect(sent.slice(before).some(message => message.type === 'response.create')).toBe(false);
+        expect(
+          sent.slice(before).some(message => message.type === 'conversation.item.create')
+        ).toBe(false);
+        await internal.sendTextGuarded('User request', false);
+        expect(
+          sent.slice(before).some(message => message.type === 'conversation.item.create')
+        ).toBe(true);
+      } finally {
+        safety.mockRestore();
+        await session.disconnect();
+      }
+    }
+  );
+
   test('requester audio cancels a greeting awaiting output approval', async () => {
     const decision = Promise.withResolvers<boolean>();
     const approve = mock(() => decision.promise);

@@ -117,6 +117,10 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Has eBay 2 been released?')).toBe(true);
     expect(isCurrentStatusQuestion('Is the mutex for iOS 18 released?')).toBe(false);
     expect(isCurrentStatusQuestion('Is Product X available now?')).toBe(true);
+    expect(
+      isCurrentStatusQuestion('Is Read the Docs available now? https://readthedocs.org/')
+    ).toBe(true);
+    expect(isCurrentStatusQuestion('Read https://readthedocs.org/')).toBe(false);
     expect(isCurrentStatusQuestion('Is Adobe After Effects available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 still supported?')).toBe(true);

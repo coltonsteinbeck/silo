@@ -262,6 +262,26 @@ describe('VoiceSessionManager guild voice coordination', () => {
     await manager.leaveGuild('guild');
   });
 
+  test.each([true, false])(
+    'a null bot channel waits for original-channel readiness during reconnect (%s)',
+    async recovered => {
+      const created = connection();
+      const manager = new VoiceSessionManager(
+        { joinVoice: mock(() => created) as never, waitForState: async value => value },
+        15
+      );
+      await manager.joinChannel(channel as never);
+      manager.handleBotVoiceState('guild', null);
+      expect(manager.hasSession('guild')).toBe(true);
+      expect(created.destroy).not.toHaveBeenCalled();
+      if (recovered) manager.handleBotVoiceState('guild', channel.id);
+      await Bun.sleep(30);
+      expect(manager.hasSession('guild')).toBe(recovered);
+      if (recovered) await manager.leaveGuild('guild');
+      expect(created.destroy).toHaveBeenCalledTimes(1);
+    }
+  );
+
   test('a join waits past old-channel readiness for the requested channel', async () => {
     const reused = connection();
     const manager = new VoiceSessionManager({

@@ -143,4 +143,31 @@ describe('QuotaReservationReconciler', () => {
     finish();
     await first;
   });
+
+  test('skips the backlog query when shutdown arrives during the retry page', async () => {
+    const signal = new AbortController();
+    const cursor = { expiry: '2000-01-01 00:00:00.000123+00', key: 'fixture-key' };
+    const empty = { processed: 0, committed: 0, released: 0, failed: 0 };
+    const reconcile = mock(async (): Promise<typeof empty & { cursor?: typeof cursor }> => empty)
+      .mockResolvedValueOnce({ ...empty, cursor })
+      .mockResolvedValueOnce(empty)
+      .mockImplementationOnce(async () => {
+        signal.abort();
+        return empty;
+      });
+    const backlog = mock(async () => ({
+      reserved: 0,
+      attempted: 0,
+      staleAttempted: 0,
+      oldestAttemptedSeconds: 0
+    }));
+    const reconciler = new QuotaReservationReconciler({
+      reconcileQuotaUsageReservations: reconcile,
+      getQuotaReservationBacklog: backlog
+    });
+    await reconciler.runOnce(signal.signal);
+    await reconciler.runOnce(signal.signal);
+    expect(reconcile).toHaveBeenCalledTimes(3);
+    expect(backlog).toHaveBeenCalledTimes(1);
+  });
 });

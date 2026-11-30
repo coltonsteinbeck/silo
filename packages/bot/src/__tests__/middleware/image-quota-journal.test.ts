@@ -1,5 +1,6 @@
-import { expect, mock, test } from 'bun:test';
+import { expect, mock, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -75,6 +76,48 @@ test('replays measured and rejected outcomes after both stores recover', async (
       code: 'model_not_found',
       requestId: 'req_fixture'
     });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('the final lease-loss sweep retries a busy write within its remaining time', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-quota-lease-busy-'));
+  const journal = new ProviderQuotaJournal(
+    {
+      recoverUnstartedProviderQuota: mock(async () => true),
+      settleAuthorizedProviderQuota: mock(async () => 'settled' as const),
+      releaseRejectedImageQuotaUsage: mock(),
+      recordQuotaUsageActual: mock(),
+      commitQuotaUsage: mock()
+    },
+    'app',
+    async () => 'fixture',
+    directory
+  );
+  try {
+    await journal.prepare();
+    journal.beginStart('busy-write');
+    journal.authorizeStart('busy-write');
+    chmodSync(directory, 0o755);
+    expect(() => journal.recordActual('busy-write', 2)).toThrow();
+    expect(journal.finishOnLeaseLoss()).toEqual([
+      { kind: 'actual', key: 'busy-write', actual_amount: 2 }
+    ]);
+    chmodSync(directory, 0o700);
+    const persist = spyOn(
+      journal as unknown as { persist: (...args: unknown[]) => void },
+      'persist'
+    ).mockImplementationOnce(() => {
+      throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+    });
+    try {
+      journal.retryDeferredPersistenceOnLeaseLoss(performance.now() + 250);
+      expect(persist).toHaveBeenCalledTimes(2);
+      expect(journal.finishOnLeaseLoss()).toEqual([]);
+    } finally {
+      persist.mockRestore();
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

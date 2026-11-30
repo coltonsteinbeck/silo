@@ -399,7 +399,8 @@ function shouldEmitPromptFallbackStartupAudit(guildId: string): boolean {
  */
 export async function handleModalSubmit(
   interaction: ModalSubmitInteraction,
-  adminDb: AdminAdapter
+  adminDb: AdminAdapter,
+  signal?: AbortSignal
 ) {
   try {
     if (/^feedback_modal_(bug|feature|general|praise)$/.test(interaction.customId)) {
@@ -497,6 +498,7 @@ export async function handleModalSubmit(
         await denyEdit();
         return;
       }
+      if (signal?.aborted) return;
       await adminDb.setSystemPrompt(guild.id, sanitizedPrompt || null, {
         forVoice,
         enabled: true,
@@ -974,7 +976,7 @@ export async function startBot(): Promise<void> {
             }
           }
 
-          await handleModalSubmit(interaction, adminDb);
+          await handleModalSubmit(interaction, adminDb, commandShutdown.signal);
         }
       );
       return;

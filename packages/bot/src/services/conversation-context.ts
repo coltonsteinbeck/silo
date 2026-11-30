@@ -236,13 +236,12 @@ const TEXT_TASK_REQUEST =
 
 const CURRENT_STATUS_EXPLANATION =
   /^(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:explain|describe)\s+(?:the\s+)?(?:current|latest)\s+(?:(?:release|launch|version)\s+)?(?:status|availability|news)\b/i;
+const PAGE_READING_REQUEST =
+  /^(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:summari[sz]e|read|explain|review)\b/i;
 
 export function isLinkedPageContextRequest(text: string): boolean {
   const urlPattern = /\bhttps?:\/\/\S+/gi;
-  return (
-    urlPattern.test(text) &&
-    /\b(summari[sz]e|read|explain|review)\b/i.test(text.replace(urlPattern, ' '))
-  );
+  return urlPattern.test(text) && PAGE_READING_REQUEST.test(text.replace(urlPattern, ' ').trim());
 }
 
 export function isCurrentDateQuestion(text: string): boolean {

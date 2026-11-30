@@ -76,6 +76,50 @@ describe('PostgresAdapter migrations', () => {
     }
   });
 
+  test.each([false, true])(
+    'the legacy image rewrite and retry scope share one transaction (%s failure)',
+    async failScope => {
+      const directory = mkdtempSync(join(tmpdir(), 'silo-migration-companions-'));
+      const adapter = new PostgresAdapter('postgresql://fixture:fixture@example.invalid/test_db');
+      const rewrite = '20261129180106_validate_image_rejection_evidence.sql';
+      const compatibility = '20261129235900_confirm_quota_recovery.sql';
+      const scope = '20261130145900_scope_quota_receipt_visibility.sql';
+      const provenance = '20261130190000_record_quota_acl_grantors.sql';
+      const unrelated = '20261129190000_unrelated_upgrade.sql';
+      const commits: string[][] = [];
+      let pending: string[] = [];
+      const query = mock(async (sql: string, values: string[] = []) => {
+        if (sql === 'BEGIN' || sql === 'ROLLBACK') pending = [];
+        if (sql === scope && failScope) throw new Error('scope could not be installed');
+        if (sql.startsWith('INSERT INTO public.schema_migrations')) pending.push(values[0]!);
+        if (sql === 'COMMIT') commits.push(pending);
+        return { rows: [] };
+      });
+      try {
+        for (const file of [rewrite, compatibility, scope, provenance, unrelated]) {
+          writeFileSync(join(directory, file), file);
+        }
+        const fixture = adapter as any;
+        fixture.resolveMigrationsDir = () => directory;
+        fixture.prepareMigrationTracker = async () => true;
+        fixture.assertControlTableSecurity = async () => {};
+        fixture.pool.connect = async () => ({ query, release: () => {} });
+        if (failScope) {
+          await expect(fixture.runMigrations()).rejects.toThrow('scope could not be installed');
+          expect(commits).toEqual([]);
+          expect(query).toHaveBeenCalledWith('ROLLBACK');
+        } else {
+          await fixture.runMigrations();
+          expect(commits).toEqual([[rewrite, compatibility, scope], [unrelated], [provenance]]);
+          expect(adapter.getLastMigrationSummary()).toMatchObject({ applied: 5, skipped: 0 });
+        }
+      } finally {
+        await adapter.disconnect();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  );
+
   test('protects internal migration and ingress tables from Data API roles', () => {
     const adapterSource = readFileSync(
       resolve(import.meta.dir, '../../database/postgres.ts'),

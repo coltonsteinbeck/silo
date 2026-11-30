@@ -1,10 +1,30 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
+import { logger } from '@silo/core';
 import { Client } from 'pg';
 import {
   assertSessionLeaseTarget,
   getPostgresClientTarget,
+  PostgresAdapter,
   resolvePostgresTransport
 } from '../../database/postgres';
+
+test('idle pool errors log SQLSTATE without serializing client connection details', async () => {
+  const adapter = new PostgresAdapter('postgresql://fixture:fixture@example.invalid/test_db');
+  const log = spyOn(logger, 'error').mockImplementation(() => {});
+  try {
+    adapter.pool.emit(
+      'error',
+      Object.assign(new Error('connection ended'), {
+        code: '57P01',
+        client: { password: 'synthetic-diagnostics-fixture' }
+      })
+    );
+    expect(log.mock.calls).toEqual([['Unexpected database pool error', { sqlState: '57P01' }]]);
+  } finally {
+    log.mockRestore();
+    await adapter.disconnect();
+  }
+});
 
 test('rejects malformed connection URLs without logging their credentials', () => {
   try {
