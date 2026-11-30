@@ -2598,6 +2598,9 @@ export async function startBot(): Promise<void> {
                   }
                 });
 
+                if (imageRejectionSettlementPending) {
+                  throw new Error(IMAGE_QUOTA_SETTLEMENT_PENDING);
+                }
                 const recovery = await recoverUnsafeAgentResponse({
                   primaryResult: primaryGraphResult,
                   inputSafetyAction: inputSafetyDecision?.action || 'block',

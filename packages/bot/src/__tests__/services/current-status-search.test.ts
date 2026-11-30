@@ -114,6 +114,11 @@ describe('bounded current-status search', () => {
       `Prior topic: ${topic}\nFollow-up: Is it available yet?`
     );
     expect(currentStatusSearchQuery('Is it available yet?', [])).toBeNull();
+    const namedVersion = 'Is this current version of Firefox still supported?';
+    expect(currentStatusSearchQuery(namedVersion, [])).toBe(namedVersion);
+    expect(currentStatusSearchQuery(namedVersion, ['Explain JavaScript closures.'])).toBe(
+      namedVersion
+    );
     const versions = 'What is the latest version of Product X?';
     expect(currentStatusSearchQuery('Is that the latest version?', [versions])).toBe(
       `Prior topic: ${versions}\nFollow-up: Is that the latest version?`
