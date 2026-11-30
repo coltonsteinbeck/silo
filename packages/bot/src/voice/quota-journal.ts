@@ -452,68 +452,77 @@ export function settleVoiceQuotaOnLeaseLoss(
   const worker = `
     import pg from ${JSON.stringify(driver)};
     const { config, measurements, providerOutcomes } = await Bun.stdin.json();
-    const outcomes = [
-      ...measurements.map(([key, minutes]) => ({ kind: 'voice', key, actual_amount: minutes })),
-      ...providerOutcomes
-    ];
+    const voiceOutcomes = measurements.map(([key, minutes]) => ({
+      kind: 'voice', key, actual_amount: minutes
+    }));
     const concurrency = ${SHUTDOWN_SETTLEMENT_CONCURRENCY};
-    // Reserve startup and cleanup time and give each wave a chance within the parent budget.
-    const waves = Math.ceil(outcomes.length / concurrency);
-    const attemptMs = Math.min(
-      ${SHUTDOWN_SETTLEMENT_ATTEMPT_MS},
-      Math.max(1, Math.floor((${COMMIT_TIMEOUT_MS} - 1_000) / waves) - 1)
-    );
-    const pool = new pg.Pool({ ...config, max: concurrency, connectionTimeoutMillis: attemptMs });
-    pool.on('error', () => {});
-    let next = 0;
-    const worker = async () => {
-      while (next < outcomes.length) {
-        const outcome = outcomes[next++];
-        const deadline = performance.now() + attemptMs;
-        let client;
-        let failed = true;
-        try {
-          client = await pool.connect();
-          const query = async (text, values) => {
-            const remaining = Math.floor(deadline - performance.now());
-            if (remaining <= 0) throw new Error('Quota settlement timed out');
-            return client.query({ text, values, query_timeout: remaining });
-          };
-          if (outcome.kind === 'rejected') {
-            const result = await query(
-              'SELECT status FROM public.release_rejected_image_quota_usage($1, $2, $3, $4, $5, $6)',
-              [outcome.key, outcome.guild, outcome.user, outcome.status, 'model_not_found', outcome.request_id]
-            );
-            if (result.rows[0]?.status !== 'released')
-              throw new Error('Image rejection settlement did not confirm release');
-          } else {
-            const amount = outcome.actual_amount;
-            if (outcome.kind === 'actual') {
-              const recorded = await query(
-                'SELECT public.record_quota_usage_actual($1, $2) AS actual_amount',
+    const shared = voiceOutcomes.length > 0 && providerOutcomes.length > 0;
+    const voiceSlots = shared ? Math.floor(concurrency / 2) : concurrency;
+    const providerSlots = shared ? concurrency - voiceSlots : concurrency;
+    const runLane = async (outcomes, slots) => {
+      if (!outcomes.length) return;
+      // Connection setup and query execution share one budget per key.
+      const waves = Math.ceil(outcomes.length / slots);
+      const attemptMs = Math.min(
+        ${SHUTDOWN_SETTLEMENT_ATTEMPT_MS},
+        Math.max(1, Math.floor((${COMMIT_TIMEOUT_MS} - 1_000) / waves) - 1)
+      );
+      const pool = new pg.Pool({ ...config, max: slots, connectionTimeoutMillis: attemptMs });
+      pool.on('error', () => {});
+      let next = 0;
+      const worker = async () => {
+        while (next < outcomes.length) {
+          const outcome = outcomes[next++];
+          const deadline = performance.now() + attemptMs;
+          let client;
+          let failed = true;
+          try {
+            client = await pool.connect();
+            const query = async (text, values) => {
+              const remaining = Math.floor(deadline - performance.now());
+              if (remaining <= 0) throw new Error('Quota settlement timed out');
+              return client.query({ text, values, query_timeout: remaining });
+            };
+            if (outcome.kind === 'rejected') {
+              const result = await query(
+                'SELECT status FROM public.release_rejected_image_quota_usage($1, $2, $3, $4, $5, $6)',
+                [outcome.key, outcome.guild, outcome.user, outcome.status, 'model_not_found', outcome.request_id]
+              );
+              if (result.rows[0]?.status !== 'released')
+                throw new Error('Image rejection settlement did not confirm release');
+            } else {
+              const amount = outcome.actual_amount;
+              if (outcome.kind === 'actual') {
+                const recorded = await query(
+                  'SELECT public.record_quota_usage_actual($1, $2) AS actual_amount',
+                  [outcome.key, amount]
+                );
+                if (recorded.rows[0]?.actual_amount !== amount)
+                  throw new Error('Provider quota did not record the measurement');
+              }
+              const result = await query(
+                'SELECT status, actual_amount FROM public.commit_quota_usage($1, $2)',
                 [outcome.key, amount]
               );
-              if (recorded.rows[0]?.actual_amount !== amount)
-                throw new Error('Provider quota did not record the measurement');
+              if (result.rows[0]?.status !== 'committed' || result.rows[0]?.actual_amount !== amount)
+                throw new Error('Quota settlement did not match the measurement');
             }
-            const result = await query(
-              'SELECT status, actual_amount FROM public.commit_quota_usage($1, $2)',
-              [outcome.key, amount]
-            );
-            if (result.rows[0]?.status !== 'committed' || result.rows[0]?.actual_amount !== amount)
-              throw new Error('Quota settlement did not match the measurement');
+            failed = false;
+          } catch {
+            process.exitCode = 1;
+          } finally {
+            client?.release(failed);
           }
-          failed = false;
-        } catch {
-          process.exitCode = 1;
-        } finally {
-          client?.release(failed);
         }
-      }
+      };
+      try {
+        await Promise.all(Array.from({ length: Math.min(slots, outcomes.length) }, worker));
+      } finally { await pool.end(); }
     };
-    try {
-      await Promise.all(Array.from({ length: Math.min(concurrency, outcomes.length) }, worker));
-    } finally { await pool.end(); }
+    await Promise.all([
+      runLane(voiceOutcomes, voiceSlots),
+      runLane(providerOutcomes, providerSlots)
+    ]);
   `;
   const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', worker], {
     stdin: Buffer.from(JSON.stringify({ config, measurements, providerOutcomes })),
