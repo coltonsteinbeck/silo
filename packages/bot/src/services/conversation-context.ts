@@ -289,12 +289,13 @@ export function hasHistoricalStatusReference(text: string): boolean {
   // Ignore title words only within the subject before any release predicate.
   const support = PRODUCT_SUPPORT_QUESTION.exec(text);
   const subject = IMPLICIT_RELEASE_STATUS.exec(text)?.[1] ?? support?.[1] ?? support?.[2];
+  const qualifiedTitle = subject && isQualifiedProductTitle(subject);
+  const subjectPrefix = qualifiedTitle ? subject : subject?.split(EARLIER_RELEASE_PREDICATE, 1)[0];
   let comparisonText = text;
-  if (subject) {
-    if (isQualifiedProductTitle(subject)) {
-      comparisonText = text.replace(subject, '');
+  if (subjectPrefix) {
+    if (qualifiedTitle) {
+      comparisonText = text.replace(subjectPrefix, '');
     } else {
-      const subjectPrefix = subject.split(EARLIER_RELEASE_PREDICATE, 1)[0]!;
       comparisonText = text.replace(
         subjectPrefix,
         subjectPrefix.replace(/\b[A-Z][\w.-]*\s+(?:Before|After)\s+[A-Z][\w.-]*\b/g, '')
@@ -303,8 +304,8 @@ export function hasHistoricalStatusReference(text: string): boolean {
   }
   // A date before the requested status can describe its subject. A date can
   // still qualify the requested event when followed by a platform or region.
-  const subjectStart = subject ? text.indexOf(subject) : -1;
-  const subjectEnd = subjectStart + (subject?.length ?? 0);
+  const subjectStart = subjectPrefix ? text.indexOf(subjectPrefix) : -1;
+  const subjectEnd = subjectStart + (subjectPrefix?.length ?? 0);
   const isOutsideSubject = (date: RegExpMatchArray) => {
     const start = date.index ?? 0;
     return subjectStart === -1 || start < subjectStart || start + date[0].length > subjectEnd;
