@@ -299,21 +299,22 @@ export function hasHistoricalStatusReference(text: string): boolean {
       );
     }
   }
-  const years = [...text.matchAll(HISTORICAL_YEAR)];
-  const dates = [...years, ...text.matchAll(HISTORICAL_RELATIVE_PERIOD)];
   // A date before the requested status can describe its subject. A date can
   // still qualify the requested event when followed by a platform or region.
   const isEventDate = (date: RegExpMatchArray) => {
     const afterDate = text.slice((date.index ?? 0) + date[0].length);
     return !STATUS_PREDICATE_AFTER_DATE.test(afterDate) && !CURRENT_TIME_CUE.test(afterDate);
   };
-  const hasHistoricalCutoff = dates.some(
-    date => /^as of\b/i.test(date[0]) || /\bas of\s*$/i.test(text.slice(0, date.index))
+  const eventYears = [...text.matchAll(HISTORICAL_YEAR)].filter(isEventDate);
+  const relativeEventDates = [...text.matchAll(HISTORICAL_RELATIVE_PERIOD)].filter(isEventDate);
+  const eventDates = [...eventYears, ...relativeEventDates];
+  const hasHistoricalCutoff = eventDates.some(
+    date => /^as of\b/i.test(date[0]) || /\bas of\s*$/i.test(text.slice(0, date.index ?? 0))
   );
   return (
     hasHistoricalCutoff ||
-    (PAST_TENSE_QUESTION.test(text) && dates.some(isEventDate)) ||
-    (!CURRENT_STATUS_CUE.test(text) && years.some(isEventDate)) ||
+    (eventDates.length > 0 && PAST_TENSE_QUESTION.test(text)) ||
+    (eventYears.length > 0 && !CURRENT_STATUS_CUE.test(text)) ||
     (/\b(?:before|after|prior to|earlier than|later than)\b/i.test(comparisonText) &&
       !CURRENT_STATUS_CUE.test(text))
   );
