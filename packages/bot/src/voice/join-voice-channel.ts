@@ -52,7 +52,7 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
   let connection: VoiceConnection | undefined;
   let lastState: StatePacket | undefined;
   let stateAwaitingServer = false;
-  let serverAwaitingState: ServerPacket | undefined;
+  let serverAwaitingState: { packet: ServerPacket; establishedChannelId?: string } | undefined;
   let transitionServer: ServerPacket | undefined;
   let outboundChannel: string | null | undefined;
   let transitionStateReceived = false;
@@ -73,7 +73,7 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
             if (packet.endpoint) return;
           }
           if (transition.channelId && packet.endpoint) transition.channelId = null;
-          serverAwaitingState = packet.endpoint && !stateAwaitingServer ? packet : undefined;
+          serverAwaitingState = packet.endpoint && !stateAwaitingServer ? { packet } : undefined;
           if (packet.endpoint) stateAwaitingServer = false;
           methods.onVoiceServerUpdate(packet);
         },
@@ -111,14 +111,19 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
             packet.channel_id === previous?.channel_id &&
             packet.session_id === previous.session_id
           ) {
-            serverAwaitingState = undefined;
+            if (serverAwaitingState) serverAwaitingState.establishedChannelId = packet.channel_id;
             return;
           }
 
-          // Discord can also change the voice server without a requested move.
-          if (serverAwaitingState) connection?.configureNetworking();
-          stateAwaitingServer = !serverAwaitingState;
+          // A server-only failover may become ready before a same-channel session refresh.
+          // Once established, its packet must not be reused for a different channel.
+          const serverMatches =
+            serverAwaitingState &&
+            (!serverAwaitingState.establishedChannelId ||
+              serverAwaitingState.establishedChannelId === packet.channel_id);
+          stateAwaitingServer = !serverMatches;
           serverAwaitingState = undefined;
+          if (serverMatches) connection?.configureNetworking();
         }
       });
       return {
@@ -159,13 +164,21 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
   if (createdAdapter) {
     transitions.set(connection, transition);
     connection.on('stateChange', (_previous, current) => {
-      if (!serverAwaitingState || current.status !== VoiceConnectionStatus.Ready) return;
+      if (
+        !serverAwaitingState ||
+        !lastState?.channel_id ||
+        current.status !== VoiceConnectionStatus.Ready
+      )
+        return;
       const networking = current.networking.state;
       if (
         'connectionOptions' in networking &&
-        networking.connectionOptions.token === serverAwaitingState.token
+        networking.connectionOptions.token === serverAwaitingState.packet.token &&
+        networking.connectionOptions.endpoint === serverAwaitingState.packet.endpoint &&
+        networking.connectionOptions.channelId === lastState.channel_id &&
+        networking.connectionOptions.sessionId === lastState.session_id
       ) {
-        serverAwaitingState = undefined;
+        serverAwaitingState.establishedChannelId = lastState.channel_id;
       }
     });
   }

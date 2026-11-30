@@ -241,7 +241,7 @@ const PAGE_READING_REQUEST =
 const SERVICE_STATUS_QUESTION =
   /^(?:is|are)\s+.{1,180}?\b(?:down|offline|operational|having an outage)\s*(?:right now|now|today|currently)?\s*[?.!]*$/i;
 const NON_OUTAGE_DOWN_PREDICATE =
-  /\b(?:round(?:ing|ed)?|count(?:ing|ed)?|scroll(?:ing|ed)?|moving|falling|truncating|scaling|trending)\s+down\s*(?:right now|now|today|currently)?\s*[?.!]*$/i;
+  /\b(?:upside|round(?:ing|ed)?|count(?:ing|ed)?|scroll(?:ing|ed)?|moving|falling|truncating|scaling|trending)\s+down\s*(?:right now|now|today|currently)?\s*[?.!]*$/i;
 
 export function isLinkedPageContextRequest(text: string): boolean {
   const urlPattern = /\bhttps?:\/\/\S+/gi;

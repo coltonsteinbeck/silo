@@ -153,6 +153,7 @@ describe('SpeakCommand', () => {
       'permission revoked',
       'left channel',
       'left during reservation',
+      'self-muted during reservation',
       'other request joined during reservation',
       'left during join',
       'left during connection',
@@ -180,6 +181,7 @@ describe('SpeakCommand', () => {
           }
           if (access === 'left during reservation')
             interaction.member.voice.channelId = 'another-channel';
+          if (access === 'self-muted during reservation') interaction.member.voice.selfMute = true;
           return {
             allowed: true,
             reservation: { idempotencyKey: 'voice-key', reservedAmount: 10 }
@@ -347,13 +349,17 @@ describe('SpeakCommand', () => {
           });
           return;
         }
-        if (access === 'left during reservation') {
+        if (access === 'left during reservation' || access === 'self-muted during reservation') {
           expect(activity).toEqual(['journal', 'reserve']);
+          expect(voiceSessionManager.startSpeaking).not.toHaveBeenCalled();
+          expect(manager.hasSession(interaction.guildId)).toBe(false);
           expect(releaseUnattemptedQuota).toHaveBeenCalledTimes(1);
           expect(record).not.toHaveBeenCalled();
           expect(interaction._getReplies()).toContainEqual({
             content:
-              'Join the selected voice channel with View Channel, Connect, and Speak permissions first.'
+              access === 'self-muted during reservation'
+                ? 'Unmute and undeafen yourself in Discord before using /speak.'
+                : 'Join the selected voice channel with View Channel, Connect, and Speak permissions first.'
           });
           return;
         }

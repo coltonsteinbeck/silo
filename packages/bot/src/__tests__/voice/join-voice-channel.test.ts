@@ -229,6 +229,25 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       serverUpdate('channel-ten.example.invalid');
       expect(openSocket).toHaveBeenCalledTimes(handshakes + 1);
 
+      serverUpdate('same-channel-refresh.example.invalid');
+      const refreshed = getVoiceConnection(guildId)?.state;
+      if (refreshed?.status !== VoiceConnectionStatus.Connecting)
+        throw new Error('Expected a server refresh handshake');
+      connection.state = { ...refreshed, status: VoiceConnectionStatus.Ready };
+      stateUpdate('refreshed-session', '10');
+      expect(connection.state).toMatchObject({
+        status: VoiceConnectionStatus.Connecting,
+        networking: {
+          state: {
+            connectionOptions: {
+              endpoint: 'same-channel-refresh.example.invalid',
+              channelId: '10',
+              sessionId: 'refreshed-session'
+            }
+          }
+        }
+      });
+
       requestChannel('11');
       const sentForSuccessor = sendPayload.mock.calls.length;
       (connection as unknown as { onNetworkingClose: (code: number) => void }).onNetworkingClose(

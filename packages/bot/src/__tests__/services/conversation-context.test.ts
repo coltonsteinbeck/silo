@@ -123,6 +123,7 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Read https://readthedocs.org/')).toBe(false);
     expect(isCurrentStatusQuestion('Is Discord down right now?')).toBe(true);
     expect(isCurrentStatusQuestion('Is Discord down?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is the text upside down?')).toBe(false);
     expect(isCurrentStatusQuestion('Is Math.floor always rounding down?')).toBe(false);
     expect(isCurrentStatusQuestion('Is the job counter counting down?')).toBe(false);
     expect(isCurrentStatusQuestion('Was Discord down in 2020?')).toBe(false);
