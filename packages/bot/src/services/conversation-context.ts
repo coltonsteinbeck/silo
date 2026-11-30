@@ -210,11 +210,13 @@ const CODE_LIFECYCLE_SUBJECT =
   /^(?:(?:read|write|shared|exclusive|async|database)\s+)*(?:mutex|locks?|semaphores?|latches|threads?|process(?:es)?|transactions?|sockets?|memory|resources?)(?:\s|$)/i;
 const RELEASE_SUBJECT_CATEGORY =
   /\b(?:games?|expansions?|films?|movies?|albums?|updates?|patches?|trailers?)\b/i;
+const LIFECYCLE_SUBJECT_MODIFIER =
+  /\s+(?:used|held|owned|managed|required|for|from|in|by|within|during|of|that|which|with|while|when|using)\b/i;
 const EARLIER_RELEASE_PREDICATE = /\s+(?:releas(?:e|ed)|launch(?:ed)?|available|out|supported)\b/i;
 const NAMED_RELEASE_SUBJECT = /\b[A-Z][\w.+-]+\b/;
 const RELEASE_SUBJECT_DETERMINER = /^(?:(?:the|a|an|this|that|these|those|our|my|your)\s+)+/i;
 const PRODUCT_SUPPORT_QUESTION =
-  /^(?:(?:is|are)\b.{1,180}\bsupported\b|(?:does|do)\b.{1,180}\b(?:still|currently|now)\s+support\s).{0,100}$/i;
+  /^(?:(?:is|are)\s+(.{1,180}?)\s+supported\b|(?:does|do)\s+(.{1,180}?)\s+(?:still|currently|now)\s+support\s).{0,100}$/i;
 const PRODUCT_SUPPORT_SUBJECT =
   /\b(?:products?|software|hardware|apps?|applications?|operating systems?|browsers?|libraries?|packages?|drivers?|devices?|frameworks?|plugins?|versions?|releases?|apis?|sdks?)\b/i;
 const VERSIONED_PRODUCT_NAME = /\b[A-Z][\w.+-]*\s+[vV]?\d+(?:\.\d+)*\b/;
@@ -237,7 +239,11 @@ export function isCurrentDateQuestion(text: string): boolean {
 
 export function hasHistoricalStatusReference(text: string): boolean {
   // Ignore title words only within the subject before any release predicate.
-  const subject = IMPLICIT_RELEASE_STATUS.exec(text)?.[1]?.split(EARLIER_RELEASE_PREDICATE, 1)[0];
+  const support = PRODUCT_SUPPORT_QUESTION.exec(text);
+  const subject = (IMPLICIT_RELEASE_STATUS.exec(text)?.[1] ?? support?.[1] ?? support?.[2])?.split(
+    EARLIER_RELEASE_PREDICATE,
+    1
+  )[0];
   const comparisonText = subject
     ? text.replace(
         subject,
@@ -265,12 +271,10 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
     ''
   );
   if (releaseSubject) {
-    if (
-      PRODUCT_SUPPORT_SUBJECT.test(releaseSubject) ||
-      RELEASE_SUBJECT_CATEGORY.test(releaseSubject)
-    )
+    const subjectHead = releaseSubject.split(LIFECYCLE_SUBJECT_MODIFIER, 1)[0] ?? releaseSubject;
+    if (PRODUCT_SUPPORT_SUBJECT.test(subjectHead) || RELEASE_SUBJECT_CATEGORY.test(subjectHead))
       return true;
-    if (CODE_LIFECYCLE_SUBJECT.test(releaseSubject)) return false;
+    if (CODE_LIFECYCLE_SUBJECT.test(subjectHead)) return false;
   }
   return (
     (CURRENT_STATUS_CUE.test(normalized) && CURRENT_STATUS_SUBJECT.test(normalized)) ||
