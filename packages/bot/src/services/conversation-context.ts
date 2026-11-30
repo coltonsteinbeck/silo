@@ -301,20 +301,26 @@ export function hasHistoricalStatusReference(text: string): boolean {
   }
   // A date before the requested status can describe its subject. A date can
   // still qualify the requested event when followed by a platform or region.
+  const years = [...text.matchAll(HISTORICAL_YEAR)];
+  const dates = [...years, ...text.matchAll(HISTORICAL_RELATIVE_PERIOD)];
+  const afterDate = (date: RegExpMatchArray) => text.slice((date.index ?? 0) + date[0].length);
   const isEventDate = (date: RegExpMatchArray) => {
-    const afterDate = text.slice((date.index ?? 0) + date[0].length);
-    return !STATUS_PREDICATE_AFTER_DATE.test(afterDate) && !CURRENT_TIME_CUE.test(afterDate);
+    const suffix = afterDate(date);
+    return !STATUS_PREDICATE_AFTER_DATE.test(suffix) && !CURRENT_TIME_CUE.test(suffix);
   };
-  const eventYears = [...text.matchAll(HISTORICAL_YEAR)].filter(isEventDate);
-  const relativeEventDates = [...text.matchAll(HISTORICAL_RELATIVE_PERIOD)].filter(isEventDate);
-  const eventDates = [...eventYears, ...relativeEventDates];
-  const hasHistoricalCutoff = eventDates.some(
-    date => /^as of\b/i.test(date[0]) || /\bas of\s*$/i.test(text.slice(0, date.index ?? 0))
-  );
+  const hasHistoricalCutoff = dates.some(date => {
+    const prefix = text.slice(0, date.index ?? 0);
+    if (!/^as of\b/i.test(date[0]) && !/\bas of\s*$/i.test(prefix)) return false;
+    // A comma can introduce a separate qualifier after a question's cutoff.
+    return (
+      isEventDate(date) ||
+      (/^(?:what|which|when|where|how)\b/i.test(prefix) && /^\s*,/.test(afterDate(date)))
+    );
+  });
   return (
     hasHistoricalCutoff ||
-    (eventDates.length > 0 && PAST_TENSE_QUESTION.test(text)) ||
-    (eventYears.length > 0 && !CURRENT_STATUS_CUE.test(text)) ||
+    (PAST_TENSE_QUESTION.test(text) && dates.some(isEventDate)) ||
+    (!CURRENT_STATUS_CUE.test(text) && years.some(isEventDate)) ||
     (/\b(?:before|after|prior to|earlier than|later than)\b/i.test(comparisonText) &&
       !CURRENT_STATUS_CUE.test(text))
   );
