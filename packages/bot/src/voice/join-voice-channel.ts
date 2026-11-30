@@ -25,6 +25,8 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
   let stateAwaitingServer = false;
   let serverAwaitingState = false;
   let transitionServer: ServerPacket | undefined;
+  let outboundChannel: string | null | undefined;
+  let transitionStateReceived = false;
   const transition = { channelId: null as string | null };
   let createdAdapter = false;
   connection = joinVoiceChannel({
@@ -34,7 +36,7 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
       const adapter = options.adapterCreator({
         ...methods,
         onVoiceServerUpdate(packet) {
-          if (transition.channelId && lastState?.channel_id !== transition.channelId) {
+          if (transition.channelId && !transitionStateReceived) {
             transitionServer = packet.endpoint ? packet : undefined;
             if (packet.endpoint) return;
           }
@@ -55,12 +57,14 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
           lastState = packet;
           methods.onVoiceStateUpdate(packet);
           if (!packet.channel_id) {
+            transitionStateReceived = false;
             transitionServer = undefined;
             stateAwaitingServer = false;
             serverAwaitingState = false;
             return;
           }
           if (transition.channelId) {
+            transitionStateReceived = true;
             stateAwaitingServer = true;
             if (transitionServer) {
               transition.channelId = null;
@@ -73,8 +77,10 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
           if (
             packet.channel_id === previous?.channel_id &&
             packet.session_id === previous.session_id
-          )
+          ) {
+            serverAwaitingState = false;
             return;
+          }
 
           // Discord can also change the voice server without a requested move.
           if (serverAwaitingState) connection?.configureNetworking();
@@ -87,9 +93,12 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
         sendPayload(payload) {
           if (
             payload.op === GatewayOpcodes.VoiceStateUpdate &&
-            payload.d.channel_id !== lastState?.channel_id
+            (payload.d.channel_id !== outboundChannel ||
+              (!transition.channelId && payload.d.channel_id !== lastState?.channel_id))
           ) {
-            transition.channelId = payload.d.channel_id;
+            outboundChannel = payload.d.channel_id;
+            transition.channelId = outboundChannel ?? null;
+            transitionStateReceived = false;
             transitionServer = undefined;
             stateAwaitingServer = false;
             serverAwaitingState = false;

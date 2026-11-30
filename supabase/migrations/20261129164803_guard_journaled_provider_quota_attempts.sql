@@ -6,8 +6,9 @@
 -- To revert, stop provider admission and drain the journal. Resolve any
 -- journaled attempts before restoring the two expiry routines from
 -- 20261126202219_preserve_measured_voice_quota.sql. In the same transaction,
--- drop the two new functions, drop journaled_provider_start, and delete
--- 20261129164803_guard_journaled_provider_quota_attempts.sql from schema_migrations.
+-- drop the two new functions and journaled_provider_start. Remove this
+-- migration from every applicable ledger using docs/QUOTA_RECOVERY.md.
+-- Keep the schema and all ledger entries for an application-only rollback.
 
 ALTER TABLE public.quota_usage_reservations
   ADD COLUMN IF NOT EXISTS journaled_provider_start BOOLEAN NOT NULL DEFAULT FALSE;
@@ -244,7 +245,20 @@ BEGIN
       PERFORM 1 FROM public.guild_daily_usage
       WHERE guild_id = v_candidate.guild_id AND usage_date = v_candidate.usage_date
       FOR UPDATE SKIP LOCKED;
-      IF NOT FOUND THEN CONTINUE; END IF;
+      IF NOT FOUND THEN
+        -- An existing row was locked. A missing aggregate can be recreated.
+        IF EXISTS (
+          SELECT 1 FROM public.guild_daily_usage
+          WHERE guild_id = v_candidate.guild_id AND usage_date = v_candidate.usage_date
+        ) THEN CONTINUE; END IF;
+        INSERT INTO public.guild_daily_usage (guild_id, usage_date)
+        VALUES (v_candidate.guild_id, v_candidate.usage_date)
+        ON CONFLICT ON CONSTRAINT guild_daily_usage_pkey DO NOTHING;
+        PERFORM 1 FROM public.guild_daily_usage
+        WHERE guild_id = v_candidate.guild_id AND usage_date = v_candidate.usage_date
+        FOR UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN CONTINUE; END IF;
+      END IF;
 
       SELECT r.* INTO v_current FROM public.quota_usage_reservations r
       WHERE r.idempotency_key = v_candidate.idempotency_key;

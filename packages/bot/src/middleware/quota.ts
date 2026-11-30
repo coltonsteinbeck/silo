@@ -382,20 +382,26 @@ export class QuotaMiddleware {
         throw error;
       }
     }
+    let attempted = false;
     try {
       await this.markQuotaAttempted(reservation, Boolean(journal) && params.usageType !== 'images');
-      if (journal) {
-        // Check cancellation, authorize and invoke the provider in the same turn.
-        params.signal?.throwIfAborted();
-        journal.authorizeStart(reservation.idempotencyKey);
-      }
+      attempted = true;
+      // Check cancellation, authorize and invoke the provider in the same turn.
+      params.signal?.throwIfAborted();
+      journal?.authorizeStart(reservation.idempotencyKey);
     } catch (error) {
       if (journal) {
         journal.cancelStart(reservation.idempotencyKey);
         throw error;
       }
       try {
-        await this.releaseUnattemptedQuota(reservation, 'attempt_transition_failed');
+        if (attempted && params.signal?.aborted) {
+          await this.retryQuotaTransition('cancel_undispatched', () =>
+            this.adminDb.cancelUndispatchedQuotaUsage(reservation.idempotencyKey)
+          );
+        } else {
+          await this.releaseUnattemptedQuota(reservation, 'attempt_transition_failed');
+        }
       } catch (releaseError) {
         logger.error('Failed to release quota after attempt transition error', {
           guildId: params.guildId,

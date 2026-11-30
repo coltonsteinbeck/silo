@@ -56,6 +56,7 @@ describe('QuotaMiddleware', () => {
         usageDate: '2026-08-14',
         idempotent: false
       })),
+      cancelUndispatchedQuotaUsage: mock(async (_key: string) => {}),
       recoverUnstartedProviderQuota: mock(async (_key: string) => true),
       settleAuthorizedProviderQuota: mock(async () => 'settled' as const),
       recordQuotaUsageActual: mock(async (_idempotencyKey: string, _actualAmount: number) => {}),
@@ -93,6 +94,32 @@ describe('QuotaMiddleware', () => {
     mockPermissions = {
       getUserRoleTier: mock(async () => 'member')
     };
+  });
+
+  test('recovers an unjournaled attempt when cancellation arrives before dispatch', async () => {
+    const controller = new AbortController();
+    const mark = mockAdminDb.markQuotaUsageAttempted;
+    mockAdminDb.markQuotaUsageAttempted = async (key: string) => {
+      controller.abort();
+      return mark(key);
+    };
+    const execute = mock(async () => 'unused');
+    const quota = new QuotaMiddleware(mockAdminDb, mockPermissions);
+    await expect(
+      quota.executeReserved({
+        operationKey: 'pre-dispatch-cancel',
+        guildId: 'guild',
+        userId: 'member',
+        member: { id: 'member' } as never,
+        usageType: 'images',
+        requestedAmount: 1,
+        signal: controller.signal,
+        execute,
+        getActualAmount: () => 1
+      })
+    ).rejects.toThrow();
+    expect(execute).not.toHaveBeenCalled();
+    expect(mockAdminDb.cancelUndispatchedQuotaUsage).toHaveBeenCalledWith('pre-dispatch-cancel');
   });
 
   describe('construction', () => {

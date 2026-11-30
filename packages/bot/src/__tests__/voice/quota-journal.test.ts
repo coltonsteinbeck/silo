@@ -175,6 +175,45 @@ test('shutdown settles a new memory-only measurement before unrelated replay fin
   chmodSync(directory, 0o700);
 });
 
+test('removes a fallback start when SQLite recovers after direct exact settlement', async () => {
+  const commitQuotaUsage = mock(async (key: string, minutes: number) => {
+    chmodSync(directory, 0o700);
+    return {
+      idempotencyKey: key,
+      status: 'committed' as const,
+      reservedAmount: 10,
+      actualAmount: minutes,
+      usageDate: '2026-01-01',
+      idempotent: false
+    };
+  });
+  const recover = mock(recoverVoiceQuotaStart);
+  const journal = new VoiceQuotaJournal(
+    { commitQuotaUsage, recoverVoiceQuotaStart: recover, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+  journal.begin('direct');
+  journal.authorize('direct', 10);
+  chmodSync(directory, 0o755);
+  try {
+    journal.record('direct', 2);
+    await journal.flush(Date.now() + 11 * 60_000);
+    expect(commitQuotaUsage).toHaveBeenCalledTimes(1);
+    expect(recover).not.toHaveBeenCalled();
+    const path = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+    const db = openLocalQuotaJournal(join(directory, path));
+    try {
+      expect(db.query('SELECT * FROM voice_starts').all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    chmodSync(directory, 0o700);
+  }
+});
+
 test('a locked voice settlement does not block another shutdown measurement', async () => {
   const unlock = Promise.withResolvers<void>();
   const secondFinished = Promise.withResolvers<void>();

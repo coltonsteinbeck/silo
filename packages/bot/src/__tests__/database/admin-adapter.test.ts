@@ -324,7 +324,7 @@ test('discards an ambiguous admission connection before releasing its new reserv
     release: () => {},
     query: async ({ values }: { values: string[] }) => {
       actions.push(values.join(' '));
-      return { rows: [{ status: 'released' }] };
+      return { rows: [{ released: true }] };
     }
   };
   let checkouts = 0;
@@ -342,5 +342,5 @@ test('discards an ambiguous admission connection before releasing its new reserv
       minimumAmount: 1
     })
   ).rejects.toBe(lostReply);
-  expect(actions).toEqual(['discard:true', 'reservation admission_reply_lost']);
+  expect(actions).toEqual(['discard:true', 'reservation']);
 });

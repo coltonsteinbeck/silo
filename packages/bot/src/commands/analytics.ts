@@ -157,17 +157,23 @@ export class AnalyticsCommand implements Command {
         totalCommands > 0 ? ((successfulCommands / totalCommands) * 100).toFixed(1) : '0';
 
       // Estimated cost (rough approximation)
+      const unknownCostEvents = costAggregate?.unknownCostEvents ?? 0;
       const aggCost = costAggregate?.totalCost ?? 0;
       const aggTokens = (costAggregate?.inputTokens ?? 0) + (costAggregate?.outputTokens ?? 0);
 
       const estimatedCost =
-        aggCost > 0
+        aggCost > 0 || unknownCostEvents > 0
           ? aggCost.toFixed(4)
           : totalCost > 0
             ? totalCost.toFixed(4)
             : totalTokens > 0
               ? ((totalTokens / 1000) * 0.002).toFixed(4) // fallback rough estimate
               : null;
+
+      const costCoverage =
+        unknownCostEvents > 0
+          ? ` (partial)\nEvents without pricing (30d): **${unknownCostEvents.toLocaleString()}**`
+          : '';
 
       const displayTokens = aggTokens > 0 ? aggTokens : totalTokens;
 
@@ -204,7 +210,7 @@ export class AnalyticsCommand implements Command {
           },
           {
             name: '💰 Usage & Cost',
-            value: `Total Tokens: **${displayTokens.toLocaleString()}**\nEst. Cost (30d window data): **${estimatedCost === null ? 'Unavailable' : `$${estimatedCost}`}**`,
+            value: `Total Tokens: **${displayTokens.toLocaleString()}**\nEst. Cost (30d window data): **${estimatedCost === null ? 'Unavailable' : `$${estimatedCost}`}**${costCoverage}`,
             inline: false
           },
           {

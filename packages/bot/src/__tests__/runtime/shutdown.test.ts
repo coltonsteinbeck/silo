@@ -92,14 +92,15 @@ describe('shutdownApplication', () => {
     closed.resolve();
   });
 
-  test('settles quota while a shutdown notification uses Discord', async () => {
-    const pending = Promise.withResolvers<void>();
-    const notifyShutdown = mock(() => pending.promise);
+  test('settles quota before the shutdown notification reads from the database', async () => {
     const destroy = mock(() => {});
-    const drainQuota = mock(async () => {
-      expect(notifyShutdown).toHaveBeenCalledTimes(1);
+    const notifyShutdown = mock(async () => {
+      expect(drainQuota).toHaveBeenCalledTimes(1);
       expect(destroy).not.toHaveBeenCalled();
-      pending.resolve();
+    });
+    const drainQuota = mock(async () => {
+      expect(notifyShutdown).not.toHaveBeenCalled();
+      expect(destroy).not.toHaveBeenCalled();
     });
     await shutdownApplication({
       signal: 'SIGTERM',

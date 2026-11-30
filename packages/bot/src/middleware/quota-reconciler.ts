@@ -20,9 +20,9 @@ export class QuotaReservationReconciler {
     const onAbort = () => this.stop();
     signal.addEventListener('abort', onAbort, { once: true });
     this.removeAbortListener = () => signal.removeEventListener('abort', onAbort);
+    this.interval = setInterval(() => void this.runOnce(), 15 * 60 * 1000);
     if (this.running) this.pendingStart = signal;
     else void this.runOnce();
-    this.interval = setInterval(() => void this.runOnce(), 15 * 60 * 1000);
   }
 
   stop(): void {

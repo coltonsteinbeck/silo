@@ -52,7 +52,8 @@ export class HealthServer {
     private port: number = 3000,
     private readonly hasLeaderLease: () => boolean = () => false,
     private readonly hasCompletedStartup: () => boolean = () => true,
-    private readonly discordNotificationsEnabled = true
+    private readonly discordNotificationsEnabled = true,
+    private readonly alertGuildId?: string
   ) {
     // Support both HEALTHCHECKS_URL and HEALTH_CHECK_SECRET for healthcheck.io URL
     this.healthchecksUrl = process.env.HEALTHCHECKS_URL || process.env.HEALTH_CHECK_SECRET || null;
@@ -396,6 +397,7 @@ export class HealthServer {
 
     for (const [guildId, guild] of guilds) {
       if (signal?.aborted) return;
+      if (this.alertGuildId && guildId !== this.alertGuildId) continue;
       try {
         const alertChannelId = await this.adminDb.getAlertsChannel(guildId);
         if (signal?.aborted) return;

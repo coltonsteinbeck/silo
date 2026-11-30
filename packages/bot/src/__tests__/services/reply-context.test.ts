@@ -85,6 +85,17 @@ describe('resolveReplyContext', () => {
     expect(result.chain.map(entry => entry.userName)).toEqual(['Alex #1', 'Alex #2']);
     expect(result.textContext).toContain('Reply level 2 | user Alex #2');
     expect(result.textContext).toContain('Thanks user “Alex #2”');
+    const scoped = await resolveReplyContext(
+      createMockMessage({
+        id: 'latest',
+        referenceMessageId: 'newer',
+        referenced: first
+      }),
+      2,
+      id => (id === firstId ? 'first' : 'second')
+    );
+    expect(scoped.chain.map(entry => entry.userName)).toEqual(['Alex #first', 'Alex #second']);
+    expect(scoped.textContext).toContain('Thanks user “Alex #second”');
   });
 
   test('returns empty context when message is not a reply', async () => {

@@ -229,6 +229,9 @@ if (regression) {
   }));
   mock.module(source('database/admin-adapter.ts'), () => ({
     AdminAdapter: class {
+      async getVoiceQuotaDatabaseId() {
+        return 'fixture-database-identity';
+      }
       async getServerRuntimeConfig() {
         return { systemPrompt: { prompt: null, enabled: false }, retainMessagesDays: 7 };
       }

@@ -37,13 +37,17 @@ Inspect the migration ledgers used by the deployment runner, including `public.s
 
 ## Backend provisioning
 
-The quota journal namespace depends on the database's singleton identity. Use the same namespace after restoring the database when the existing journal must be replayed.
+The conversation alias key and quota journal namespace depend on the database's singleton identity. Use the same namespace after restoring the database when the existing journal must be replayed.
 
 When provisioning a login after the identity migration, grant the following privileges to the login or an inherited backend role. Replace `quota_backend` with the configured database role.
 
 ```sql
 GRANT SELECT ON TABLE public.voice_quota_database_identity TO quota_backend;
 GRANT EXECUTE ON FUNCTION public.recover_voice_quota_start(text, integer) TO quota_backend;
+GRANT EXECUTE ON FUNCTION public.release_unconfirmed_quota_admission(text) TO quota_backend;
+GRANT EXECUTE ON FUNCTION public.cancel_undispatched_quota_usage(text) TO quota_backend;
+GRANT USAGE ON SCHEMA app_private TO quota_backend;
+GRANT EXECUTE ON FUNCTION app_private.has_legacy_image_release_receipt(text, timestamptz) TO quota_backend;
 ```
 
 Provision the backend login's grants and row policies for the usage tables and quota routines. Verify identity lookup, a reservation, and recovery using that login in a disposable database before using it to run Silo. If the identity migration reports public or API access, inspect the table and column grants and role memberships. Remove the unintended access through an operator-reviewed change before retrying.

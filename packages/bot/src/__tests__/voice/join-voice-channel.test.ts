@@ -117,6 +117,32 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
           channelId: '5'
         }
       });
+
+      serverUpdate('failover.example.invalid');
+      stateUpdate('requested-session', '5');
+      expect(openSocket).toHaveBeenCalledTimes(6);
+      stateUpdate('unexpected-move-session', '6');
+      expect(openSocket).toHaveBeenCalledTimes(6);
+      serverUpdate('channel-six.example.invalid');
+      expect(openSocket).toHaveBeenCalledTimes(7);
+
+      connection.rejoin({ channelId: '7', selfDeaf: true, selfMute: false });
+      connection.rejoin({ channelId: '6', selfDeaf: true, selfMute: false });
+      serverUpdate('return-to-six.example.invalid');
+      stateUpdate('superseded-session', '7');
+      expect(openSocket).toHaveBeenCalledTimes(7);
+      stateUpdate('returned-session', '6');
+      expect(openSocket).toHaveBeenCalledTimes(8);
+      const returned = connection.state;
+      if (returned.status !== VoiceConnectionStatus.Connecting)
+        throw new Error('Expected return handshake');
+      expect(returned.networking.state).toMatchObject({
+        connectionOptions: {
+          endpoint: 'return-to-six.example.invalid',
+          sessionId: 'returned-session',
+          channelId: '6'
+        }
+      });
     } finally {
       openSocket.mockRestore();
       connection.destroy();

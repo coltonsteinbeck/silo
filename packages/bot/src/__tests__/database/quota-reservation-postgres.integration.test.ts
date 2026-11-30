@@ -995,6 +995,15 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         [changedKey, unchangedKey]
       );
       expect(receipts.rows).toEqual([{ idempotency_key: changedKey }]);
+      expect(await lifecycle(connection, 'release_quota_usage', changedKey, prior)).toMatchObject({
+        status: 'released',
+        idempotent: true
+      });
+      await client.query('SAVEPOINT unrelated_legacy_reason');
+      await expect(
+        lifecycle(connection, 'release_quota_usage', unchangedKey, prior)
+      ).rejects.toMatchObject({ code: '22023' });
+      await client.query('ROLLBACK TO SAVEPOINT unrelated_legacy_reason');
       await client.query(`
         ALTER TABLE quota_usage_reservations DROP CONSTRAINT quota_rejection_reason_requires_evidence;
         UPDATE quota_usage_reservations AS reservation
@@ -1339,6 +1348,101 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       await pool.end();
     }
   }, 30_000);
+
+  test('confirms an unreported admission after its transaction becomes visible', async () => {
+    const pool = await openPool();
+    const admitting = await pool.connect();
+    const recovery = await pool.connect();
+    const guildId = randomUUID();
+    const key = randomUUID();
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      await admitting.query('BEGIN');
+      await reserve(admitting as unknown as Pool, {
+        key,
+        guildId,
+        userId: 'member',
+        resource: 'images',
+        requested: 1,
+        minimum: 1
+      });
+      const {
+        rows: [backend]
+      } = await recovery.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      if (!backend) throw new Error('Expected a PostgreSQL backend PID');
+      const started = recovery.query(
+        'SELECT public.release_unconfirmed_quota_admission($1) AS released',
+        [key]
+      );
+      const deadline = Date.now() + 2000;
+      let blocked = false;
+      do {
+        const { rows } = await admitting.query<{ blocked: boolean }>(
+          "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' AND NOT granted) AS blocked",
+          [backend.pid]
+        );
+        blocked = rows[0]?.blocked === true;
+        if (!blocked) await Bun.sleep(10);
+      } while (!blocked && Date.now() < deadline);
+      await admitting.query('COMMIT');
+      expect((await started).rows).toEqual([{ released: true }]);
+      expect(blocked).toBe(true);
+      const state = await pool.query(
+        'SELECT status, reason FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+        [key]
+      );
+      expect(state.rows).toEqual([{ status: 'released', reason: 'admission_reply_lost' }]);
+    } finally {
+      await admitting.query('ROLLBACK');
+      admitting.release();
+      recovery.release();
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
+    }
+  });
+
+  test('cancels only an unpaid attempt and reconciles a measured purged day', async () => {
+    const pool = await openPool();
+    const guildId = randomUUID();
+    const cancelled = randomUUID();
+    const measured = randomUUID();
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      for (const key of [cancelled, measured]) {
+        await reserve(pool, {
+          key,
+          guildId,
+          userId: 'member',
+          resource: 'images',
+          requested: 1,
+          minimum: 1
+        });
+        await lifecycle(pool, 'mark_quota_usage_attempted', key);
+      }
+      await new AdminAdapter(pool).cancelUndispatchedQuotaUsage(cancelled);
+      await pool.query('SELECT public.record_quota_usage_actual($1, 1)', [measured]);
+      await expect(new AdminAdapter(pool).cancelUndispatchedQuotaUsage(measured)).rejects.toThrow();
+      await pool.query(
+        "UPDATE public.quota_usage_reservations SET created_at = NOW() - INTERVAL '4 hours', expires_at = NOW() - INTERVAL '1 hour' WHERE idempotency_key = $1",
+        [measured]
+      );
+      await pool.query('DELETE FROM public.guild_daily_usage WHERE guild_id = $1', [guildId]);
+      expect(
+        (await pool.query('SELECT * FROM public.reconcile_expired_quota_reservations(1)')).rows
+      ).toEqual([{ processed: 1, committed: 1, released: 0, failed: 0 }]);
+      expect(
+        (
+          await pool.query(
+            'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+            [measured]
+          )
+        ).rows
+      ).toEqual([{ status: 'committed' }]);
+    } finally {
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
+    }
+  });
 
   test('global reconciliation skips a locked guild without using its processing budget', async () => {
     const pool = await openPool();

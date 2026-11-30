@@ -1454,16 +1454,41 @@ export class AdminAdapter {
         // The server may have committed even though its reply was lost.
         client.release(true);
         released = true;
-        await this.releaseQuotaUsage(
-          params.idempotencyKey,
-          'admission_reply_lost',
-          QUOTA_QUERY_TIMEOUT_MS
-        ).catch(() => logger.warn('Unconfirmed quota admission requires expiry reconciliation'));
+        await this.releaseUnconfirmedAdmission(params.idempotencyKey);
       }
       throw error;
     } finally {
       if (!released) client.release(discardClient);
     }
+  }
+
+  private async releaseUnconfirmedAdmission(idempotencyKey: string): Promise<void> {
+    const query = {
+      text: 'SELECT public.release_unconfirmed_quota_admission($1) AS released',
+      values: [idempotencyKey],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    try {
+      const result = await this.queryQuotaBeforeDeadline(query, QUOTA_QUERY_TIMEOUT_MS);
+      if (result.rows[0]?.released) return;
+      throw new Error('Quota release did not confirm the reservation');
+    } catch (error) {
+      logger.warn('Unconfirmed quota admission requires expiry reconciliation', {
+        reservationKeyHash: createHash('sha256').update(idempotencyKey).digest('hex'),
+        errorType: error instanceof Error ? error.name : 'unknown'
+      });
+    }
+  }
+
+  async cancelUndispatchedQuotaUsage(idempotencyKey: string): Promise<void> {
+    const query = {
+      text: 'SELECT public.cancel_undispatched_quota_usage($1) AS released',
+      values: [idempotencyKey],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query<{ released: boolean }>(query);
+    if (!result.rows[0]?.released)
+      throw new Error('Could not confirm undispatched quota cancellation');
   }
 
   async markQuotaUsageAttempted(

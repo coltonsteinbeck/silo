@@ -4,13 +4,13 @@ import type { Message } from 'discord.js';
 const USER_MENTION = /<@!?(\d{15,22})>/g;
 
 export function createConversationLabelSuffix(
-  botToken: string,
+  aliasKey: string,
   guildId: string,
   channelId: string
 ): (userId: string) => string {
   // Channel-scoped aliases let stored text and the current turn agree. Derive
   // a separate key so no token or Discord ID becomes part of a rendered label.
-  const key = createHmac('sha256', botToken).update('silo:discord-conversation-labels:v1').digest();
+  const key = createHmac('sha256', aliasKey).update('silo:discord-conversation-labels:v1').digest();
   return userId =>
     createHmac('sha256', key)
       .update(JSON.stringify([guildId, channelId, userId]))

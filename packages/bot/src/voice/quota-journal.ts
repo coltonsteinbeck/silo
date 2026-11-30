@@ -26,6 +26,7 @@ export class VoiceQuotaJournal {
   private readonly settlements = new Map<string, { minutes: number; done: Promise<void> }>();
   private replaying?: Promise<void>;
   private replayRequested = false;
+  private readonly settledStarts = new Set<string>();
   private closing = false;
 
   constructor(
@@ -48,10 +49,10 @@ export class VoiceQuotaJournal {
     return join(this.directory, `${namespace}.sqlite`);
   }
 
-  private open(): Database {
+  private open(waitForWriter = true): Database {
     const path = this.path;
     if (!path) throw new Error('Voice quota database identity is unavailable');
-    const db = openLocalQuotaJournal(path);
+    const db = openLocalQuotaJournal(path, waitForWriter);
     try {
       db.exec(`
         CREATE TABLE IF NOT EXISTS pending (
@@ -244,6 +245,7 @@ export class VoiceQuotaJournal {
     this.closing = true;
     // Memory-only measurements must start before unrelated durable lookups finish.
     await this.flushUnjournaled(signal);
+    if (!signal.aborted) this.cleanSettledStarts();
     if (this.unjournaled.size) {
       logger.warn('Voice measurements still require recovery after shutdown', {
         pending: this.unjournaled.size
@@ -292,6 +294,7 @@ export class VoiceQuotaJournal {
         }
         this.unjournaled.delete(key);
         this.ownedMeasurements.delete(key);
+        this.settledStarts.add(key);
       }
     } catch (error) {
       if (this.unjournaled.delete(key)) this.unjournaled.set(key, minutes);
@@ -301,12 +304,29 @@ export class VoiceQuotaJournal {
     }
   }
 
+  private cleanSettledStarts(): void {
+    if (!this.settledStarts.size) return;
+    let db: Database | undefined;
+    try {
+      db = this.open(false);
+      for (const key of this.settledStarts) {
+        db.run('DELETE FROM voice_starts WHERE reservation_key = ?', [key]);
+        this.settledStarts.delete(key);
+      }
+    } catch {
+      // The exact database receipt already exists. Retry journal cleanup later.
+    } finally {
+      db?.close();
+    }
+  }
+
   private async replay(now: number): Promise<void> {
     let db: Database | undefined;
     try {
       const path = await this.resolvePath();
-      if (!this.unjournaled.size && !existsSync(path)) return;
+      if (!this.unjournaled.size && !this.settledStarts.size && !existsSync(path)) return;
       await this.flushUnjournaled();
+      if (!this.closing) this.cleanSettledStarts();
       if (this.closing || !existsSync(path)) return;
       const journal = this.open();
       db = journal;

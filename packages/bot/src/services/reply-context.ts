@@ -33,7 +33,8 @@ function getImageUrls(message: Message<boolean>): string[] {
 
 export async function resolveReplyContext(
   message: Message<boolean>,
-  maxDepth = 2
+  maxDepth = 2,
+  labelSuffix?: (userId: string) => string
 ): Promise<ResolvedReplyContext> {
   const references: Message<boolean>[] = [];
   let cursor: Message<boolean> = message;
@@ -67,7 +68,7 @@ export async function resolveReplyContext(
   for (const referenced of [...references].reverse()) {
     names.set(referenced.author?.id || 'unknown', readableMessageAuthor(referenced));
   }
-  const labels = distinctReadableNames(names.keys(), id => names.get(id));
+  const labels = distinctReadableNames(names.keys(), id => names.get(id), false, labelSuffix);
   const chain: ResolvedReplyMessage[] = references.map(referenced => {
     const isBot = Boolean(referenced.author?.bot);
     const normalizedContent = sanitizeDiscordMassMentions(

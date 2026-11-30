@@ -6,7 +6,9 @@
 -- installed so image starts can still replay. Then run:
 -- BEGIN;
 -- DROP FUNCTION public.recover_unstarted_image_quota(TEXT);
--- DELETE FROM public.schema_migrations WHERE filename = '20261129035103_recover_unstarted_image_quota.sql';
+-- Remove this migration from every applicable ledger as described in
+-- docs/QUOTA_RECOVERY.md before committing. Keep the function and its
+-- ledger entries for an application-only rollback.
 -- COMMIT;
 DO $guard$
 DECLARE

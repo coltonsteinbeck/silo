@@ -24,7 +24,7 @@ ALTER TABLE public.quota_usage_reservations
   VALIDATE CONSTRAINT quota_usage_reservations_rejection_evidence,
   VALIDATE CONSTRAINT quota_rejection_reason_requires_evidence;
 
--- To roll back the rewrite, pause admission and reverse dependent migrations.
+-- To roll back the rewrite, pause admission and reverse dependent migrations,\n-- including 20261129235900_confirm_quota_recovery.sql.
 -- In a transaction, remove quota_rejection_reason_requires_evidence before
 -- restoring the exact rows recorded here:
 -- UPDATE public.quota_usage_reservations AS r

@@ -203,9 +203,9 @@ const CURRENT_DATE_QUESTION =
 const CURRENT_STATUS_CUE =
   /\b(?:today|now|current|currently|latest|recent|yet|already|still|this week|right now|up[- ]to[- ]date)\b/i;
 const CURRENT_STATUS_SUBJECT =
-  /\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|come out|out now|available|status|updates?|news|versions?)\b/i;
+  /\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|come out|out now|available|support(?:ed)?|status|updates?|news|versions?)\b/i;
 const IMPLICIT_RELEASE_STATUS =
-  /^(?:has|have|is|are|did)\b.{1,180}\b(?:releas(?:e|ed)|launch(?:ed)?|out yet|available(?: yet)?)\b[?.!]*$/i;
+  /^(?:has|have|is|are|did)\b.{1,180}\b(?:releas(?:e|ed)|launch(?:ed)?|out yet|(?:available|supported)(?: yet)?)\b[?.!]*$/i;
 const CURRENT_STATUS_RECHECK =
   /^(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:check|look|verify|search)(?:\s+(?:that|it|this))?\s+again\s*[?.!]*$/i;
 const TEXT_TASK_REQUEST =

@@ -624,20 +624,22 @@ export async function startBot(): Promise<void> {
   // Initialize admin database
   const adminDb = new AdminAdapter(db.pool);
   const permissions = new PermissionManager(adminDb);
+  let databaseIdentity: Promise<string> | undefined;
+  const getDatabaseIdentity = () =>
+    (databaseIdentity ??= adminDb.getVoiceQuotaDatabaseId().catch(error => {
+      databaseIdentity = undefined;
+      throw error;
+    }));
   const providerQuotaJournal =
     commandSyncMode === 'none'
       ? undefined
-      : new ProviderQuotaJournal(adminDb, config.discord.clientId, () =>
-          adminDb.getVoiceQuotaDatabaseId()
-        );
+      : new ProviderQuotaJournal(adminDb, config.discord.clientId, getDatabaseIdentity);
   const quotaMiddleware = new QuotaMiddleware(adminDb, permissions, providerQuotaJournal);
   const quotaReconciler = new QuotaReservationReconciler(adminDb);
   voiceQuotaJournal =
     commandSyncMode === 'none'
       ? undefined
-      : new VoiceQuotaJournal(adminDb, config.discord.clientId, () =>
-          adminDb.getVoiceQuotaDatabaseId()
-        );
+      : new VoiceQuotaJournal(adminDb, config.discord.clientId, getDatabaseIdentity);
   const costAggregator = new CostAggregator(adminDb);
 
   const providers = new ProviderRegistry(config);
@@ -715,7 +717,8 @@ export async function startBot(): Promise<void> {
     3000,
     () => runtimeLease.isHeld(),
     () => scopedReady && !commandShutdown.signal.aborted,
-    commandSyncMode !== 'none'
+    commandSyncMode !== 'none',
+    commandSyncMode === 'guild-only' ? config.discord.guildId : undefined
   );
   await healthServer.start();
 
@@ -1274,11 +1277,13 @@ export async function startBot(): Promise<void> {
           });
 
           const botMentionPattern = new RegExp(`<@!?${botUserId}>`, 'g');
-          const mentionLabelSuffix = createConversationLabelSuffix(
-            config.discord.token,
-            guildId,
-            message.channelId
-          );
+          const aliasKey = await getDatabaseIdentity().catch(() => {
+            logger.warn('Conversation alias key is unavailable');
+            return undefined;
+          });
+          const mentionLabelSuffix = aliasKey
+            ? createConversationLabelSuffix(aliasKey, guildId, message.channelId)
+            : undefined;
           const userContent = renderReadableUserMentions(
             message.content.replace(botMentionPattern, '').trim(),
             message,
@@ -1301,7 +1306,7 @@ export async function startBot(): Promise<void> {
 
           // === Phase 1: Gates (moderation + quota — can early-exit) ===
           const [replyContext, member, runtimeConfig] = await Promise.all([
-            resolveReplyContext(message, 2),
+            resolveReplyContext(message, 2, mentionLabelSuffix),
             memberPromise,
             adminDb.getServerRuntimeConfig(guildId)
           ]);
