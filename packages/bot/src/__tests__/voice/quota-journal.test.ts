@@ -3,6 +3,7 @@ import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
+import { logger } from '@silo/core';
 import { VoiceQuotaJournal } from '../../voice/quota-journal';
 import { openLocalQuotaJournal } from '../../database/local-quota-journal';
 
@@ -590,9 +591,11 @@ test('lease-loss persistence retries a busy voice journal before its deadline', 
   ).mockImplementationOnce(() => {
     throw Object.assign(new Error('transient SQLite fixture error'), { code: 'SQLITE_BUSY' });
   });
+  const warning = spyOn(logger, 'warn');
   try {
     journal.retryDeferredPersistenceOnLeaseLoss(performance.now() + 250);
     expect(write).toHaveBeenCalledTimes(2);
+    expect(warning).not.toHaveBeenCalled();
     const filename = readdirSync(directory).find(name => name.endsWith('.sqlite'))!;
     const db = openLocalQuotaJournal(join(directory, filename));
     try {
@@ -603,6 +606,7 @@ test('lease-loss persistence retries a busy voice journal before its deadline', 
       db.close();
     }
   } finally {
+    warning.mockRestore();
     write.mockRestore();
   }
 });

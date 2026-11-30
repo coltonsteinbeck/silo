@@ -448,12 +448,13 @@ export class RealtimeSession {
 
     this.refreshManagedInstructions(safetyResult.safeguardsEnabled !== false);
 
-    if (isGreeting)
-      this.greetingInputItemId = `item_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
+    const greetingItemId = isGreeting
+      ? `item_${randomUUID().replace(/-/g, '').slice(0, 24)}`
+      : null;
     this.send({
       type: 'conversation.item.create',
       item: {
-        ...(this.greetingInputItemId ? { id: this.greetingInputItemId } : {}),
+        ...(greetingItemId ? { id: greetingItemId } : {}),
         type: 'message',
         role: 'user',
         content: [
@@ -465,7 +466,17 @@ export class RealtimeSession {
       }
     });
 
-    this.requestResponse(isGreeting);
+    this.greetingInputItemId = greetingItemId;
+    try {
+      this.requestResponse(isGreeting);
+    } catch (error) {
+      if (greetingItemId) {
+        this.greetingResponseToken = null;
+        this.pendingResponseToken = null;
+        this.discardGreetingInput();
+      }
+      throw error;
+    }
   }
 
   private async handleVoiceTranscript(transcript: string, itemId: string): Promise<void> {
@@ -653,10 +664,11 @@ export class RealtimeSession {
     }
 
     // Tell the API to cancel current response
-    this.send({
-      type: 'response.cancel'
-    });
-    this.discardGreetingInput();
+    try {
+      this.send({ type: 'response.cancel' });
+    } finally {
+      this.discardGreetingInput();
+    }
   }
 
   private discardGreetingInput(): void {

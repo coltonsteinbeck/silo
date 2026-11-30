@@ -175,9 +175,11 @@ export class VoiceQuotaJournal {
         this.ownedMeasurements.delete(reservationKey);
         throw error;
       }
-      logger.warn('Voice quota measurement is waiting for journal storage', {
-        errorType: error instanceof Error ? error.name : 'unknown'
-      });
+      if (retained === undefined) {
+        logger.warn('Voice quota measurement is waiting for journal storage', {
+          errorType: error instanceof Error ? error.name : 'unknown'
+        });
+      }
       return isRetryableQuotaJournalError(error);
     }
   }

@@ -104,6 +104,39 @@ describe('Realtime GA session', () => {
     }
   );
 
+  test('a failed greeting request clears its synthetic item before the next text turn', async () => {
+    const { session, internal, sent } = setup();
+    const safety = spyOn(promptSafety, 'evaluatePromptSafety').mockResolvedValue({
+      allowed: true
+    } as never);
+    const sendFailure = new Error('WebSocket write failed');
+    const socketSend = spyOn(internal.ws as { send: (value: string) => void }, 'send');
+    socketSend.mockImplementation(value => {
+      const message = JSON.parse(value);
+      if (message.type === 'response.create') throw sendFailure;
+      sent.push(message);
+    });
+    try {
+      await expect(internal.sendTextGuarded('Hello', true)).rejects.toThrow(sendFailure.message);
+      const greeting = sent.find(message => message.type === 'conversation.item.create');
+      expect(greeting.item.id).toMatch(/^item_/);
+      expect(sent).toContainEqual({ type: 'conversation.item.delete', item_id: greeting.item.id });
+      expect(internal.pendingResponseToken).toBeNull();
+
+      socketSend.mockRestore();
+      const beforeText = sent.length;
+      await internal.sendTextGuarded('User request', false);
+      const text = sent
+        .slice(beforeText)
+        .find(message => message.type === 'conversation.item.create');
+      expect(text.item).not.toHaveProperty('id');
+    } finally {
+      socketSend.mockRestore();
+      safety.mockRestore();
+      await session.disconnect();
+    }
+  });
+
   test('requester audio cancels a greeting awaiting output approval', async () => {
     const decision = Promise.withResolvers<boolean>();
     const approve = mock(() => decision.promise);

@@ -35,6 +35,29 @@ export function detectMildProfanity(content: string): string[] {
   return [...matches];
 }
 
+function scrubOutsideUrls(content: string, scrub: (prose: string) => string): string {
+  const urls = /https?:\/\//gi;
+  const parts: string[] = [];
+  let cursor = 0;
+  let scheme: RegExpExecArray | null;
+  while ((scheme = urls.exec(content))) {
+    let end = urls.lastIndex;
+    let depth = 0;
+    for (; end < content.length; end += 1) {
+      const character = content[end]!;
+      if (/[\s<>"`]/u.test(character) || (character === ')' && depth === 0)) break;
+      if (character === '(') depth += 1;
+      if (character === ')') depth -= 1;
+    }
+    if (end === urls.lastIndex) continue;
+    parts.push(scrub(content.slice(cursor, scheme.index)), content.slice(scheme.index, end));
+    cursor = end;
+    urls.lastIndex = end;
+  }
+  parts.push(scrub(content.slice(cursor)));
+  return parts.join('');
+}
+
 export function sanitizeAssistantProfanity(
   content: string,
   options?: { preserveUrls?: boolean }
@@ -56,12 +79,7 @@ export function sanitizeAssistantProfanity(
     }
     return sanitized;
   };
-  const sanitized = options?.preserveUrls
-    ? content
-        .split(/(https?:\/\/(?:[^\s<>"'`()]|\([^\s<>"'`()]*\))+)/gi)
-        .map((part, index) => (index % 2 ? part : scrub(part)))
-        .join('')
-    : scrub(content);
+  const sanitized = options?.preserveUrls ? scrubOutsideUrls(content, scrub) : scrub(content);
 
   return {
     sanitized,
