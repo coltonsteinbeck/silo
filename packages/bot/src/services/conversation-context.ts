@@ -202,7 +202,7 @@ const CURRENT_DATE_QUESTION =
   /^(?:(?:please\s+)?(?:tell me\s+)?(?:what(?:'s| is)\s+(?:(?:today'?s|the current)\s+date|the\s+date(?:\s+(?:today|right now))?)|what\s+(?:day|date)\s+is\s+it(?:\s+(?:today|now|right now))?|what\s+day\s+of\s+the\s+week\s+is\s+it(?:\s+today)?|tell me\s+today'?s\s+date))\s*[?.!]*$/i;
 const CURRENT_STATUS_CUE =
   /\b(?:today|now|current|currently|latest|recent|yet|already|still|this week|right now|up[- ]to[- ]date)\b/i;
-const HISTORICAL_YEAR = /\b(?:in|during|back in|from)\s+(?:19|20)\d{2}\b/gi;
+const HISTORICAL_YEAR = /\b(?:in|during|back in|from|as of)\s+(?:19|20)\d{2}\b/gi;
 const PAST_TENSE_QUESTION = /^(?:(?:what|which|when)\s+)?(?:was|were|did)\b/i;
 const HISTORICAL_RELATIVE_PERIOD =
   /\b(?:yesterday|last (?:week|month|quarter|year)|(?:\d+|an?) (?:days?|weeks?|months?|quarters?|years?) ago)\b/gi;
@@ -303,15 +303,17 @@ export function hasHistoricalStatusReference(text: string): boolean {
   const dates = [...years, ...text.matchAll(HISTORICAL_RELATIVE_PERIOD)];
   // A date before the requested status can describe its subject. A date can
   // still qualify the requested event when followed by a platform or region.
-  const asksAboutDatedEvent =
-    PAST_TENSE_QUESTION.test(text) &&
-    dates.some(date => {
-      const afterDate = text.slice(date.index + date[0].length);
-      return !STATUS_PREDICATE_AFTER_DATE.test(afterDate) && !CURRENT_TIME_CUE.test(afterDate);
-    });
+  const isEventDate = (date: RegExpMatchArray) => {
+    const afterDate = text.slice((date.index ?? 0) + date[0].length);
+    return !STATUS_PREDICATE_AFTER_DATE.test(afterDate) && !CURRENT_TIME_CUE.test(afterDate);
+  };
+  const hasHistoricalCutoff = dates.some(
+    date => /^as of\b/i.test(date[0]) || /\bas of\s*$/i.test(text.slice(0, date.index))
+  );
   return (
-    asksAboutDatedEvent ||
-    (years.length > 0 && !CURRENT_STATUS_CUE.test(text)) ||
+    hasHistoricalCutoff ||
+    (PAST_TENSE_QUESTION.test(text) && dates.some(isEventDate)) ||
+    (!CURRENT_STATUS_CUE.test(text) && years.some(isEventDate)) ||
     (/\b(?:before|after|prior to|earlier than|later than)\b/i.test(comparisonText) &&
       !CURRENT_STATUS_CUE.test(text))
   );
