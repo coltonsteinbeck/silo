@@ -81,6 +81,9 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Has threads of fate (video game) released?')).toBe(true);
     expect(isCurrentStatusQuestion('Has THREADS OF FATE (Video Game) released?')).toBe(true);
     expect(isCurrentStatusQuestion('Has threads after dark (the Game) released?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is before launch (game) released?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is memory from numpy (package) released?')).toBe(false);
+    expect(isCurrentStatusQuestion('Is memory (game) released?')).toBe(true);
     expect(
       isCurrentStatusQuestion('Is the lock held by THREADS OF FATE (Video Game) released?')
     ).toBe(false);

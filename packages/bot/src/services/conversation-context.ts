@@ -213,7 +213,7 @@ const RELEASE_SUBJECT_CATEGORY =
 const QUALIFIED_PRODUCT_TITLE =
   /^([\p{L}\p{N}][\p{L}\p{N}.'+-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.'+-]*)*)\s+\((?:(?:the|an?)\s+)?([a-z]+(?:\s+[a-z]+){0,2})\)$/iu;
 const QUALIFIED_TITLE_DEPENDENCY =
-  /\b(?:(?:used|held|owned|managed|required|created|allocated|acquired|reserved|shared|running|needed)\s+(?:by|for|in|on|within|with|to|from)|(?:for|by|in|with|from)\s+(?:the|a|an|this|that|these|those|my|our|your))\b/i;
+  /\b(?:from|for|by|in|with|(?:used|held|owned|managed|required|created|allocated|acquired|reserved|shared|running|needed)\s+(?:on|within|to))\b/i;
 const LIFECYCLE_SUBJECT_MODIFIER =
   /\s+(?:used|held|owned|managed|required|for|from|in|by|within|during|of|that|which|with|while|when|using)\b/i;
 const EARLIER_RELEASE_PREDICATE = /\s+(?:releas(?:e|ed)|launch(?:ed)?|available|out|supported)\b/i;
@@ -258,18 +258,19 @@ function isQualifiedProductTitle(subject: string): boolean {
 export function hasHistoricalStatusReference(text: string): boolean {
   // Ignore title words only within the subject before any release predicate.
   const support = PRODUCT_SUPPORT_QUESTION.exec(text);
-  const subject = (IMPLICIT_RELEASE_STATUS.exec(text)?.[1] ?? support?.[1] ?? support?.[2])?.split(
-    EARLIER_RELEASE_PREDICATE,
-    1
-  )[0];
-  const comparisonText = subject
-    ? text.replace(
-        subject,
-        isQualifiedProductTitle(subject)
-          ? ''
-          : subject.replace(/\b[A-Z][\w.-]*\s+(?:Before|After)\s+[A-Z][\w.-]*\b/g, '')
-      )
-    : text;
+  const subject = IMPLICIT_RELEASE_STATUS.exec(text)?.[1] ?? support?.[1] ?? support?.[2];
+  let comparisonText = text;
+  if (subject) {
+    if (isQualifiedProductTitle(subject)) {
+      comparisonText = text.replace(subject, '');
+    } else {
+      const subjectPrefix = subject.split(EARLIER_RELEASE_PREDICATE, 1)[0]!;
+      comparisonText = text.replace(
+        subjectPrefix,
+        subjectPrefix.replace(/\b[A-Z][\w.-]*\s+(?:Before|After)\s+[A-Z][\w.-]*\b/g, '')
+      );
+    }
+  }
   return (
     (/\b(?:in|during|back in|from)\s+(?:19|20)\d{2}\b/i.test(text) &&
       (/^(?:what|which|when)\s+(?:was|were|did)\b/i.test(text) ||
