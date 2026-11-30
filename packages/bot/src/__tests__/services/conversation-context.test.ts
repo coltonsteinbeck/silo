@@ -75,7 +75,8 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Is ExampleOS 5 available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 still supported?')).toBe(true);
     expect(isCurrentStatusQuestion('Is this device supported?')).toBe(true);
-    expect(isCurrentStatusQuestion('Does the library support Node 20?')).toBe(true);
+    expect(isCurrentStatusQuestion('Does the library still support Node 20?')).toBe(true);
+    expect(isCurrentStatusQuestion('Does Node 20 support ESM?')).toBe(false);
     expect(isCurrentStatusQuestion('I need emotional support right now.')).toBe(false);
     expect(isCurrentStatusQuestion('Is my conclusion supported?')).toBe(false);
     expect(isCurrentStatusQuestion('Is my 5-year-old still supported?')).toBe(false);

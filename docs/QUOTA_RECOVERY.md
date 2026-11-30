@@ -50,6 +50,6 @@ GRANT USAGE ON SCHEMA app_private TO quota_backend;
 GRANT EXECUTE ON FUNCTION app_private.has_legacy_image_release_receipt(text, timestamptz) TO quota_backend;
 ```
 
-Provision the backend login's grants and row policies for the usage tables and quota routines. Verify identity lookup, a reservation, and recovery using that login in a disposable database before using it to run Silo. If the identity migration reports public or API access, inspect the table and column grants and role memberships. Remove the unintended access through an operator-reviewed change before retrying.
+Provision the backend login's grants and row policies for the usage tables and quota routines. The quota identity and recovery grants leave the reservation scope defined by those policies. Verify identity lookup, a reservation, and recovery using that login in a disposable database before using it to run Silo. If the identity migration reports public or API access, inspect the table and column grants and role memberships. Remove the unintended access through an operator-reviewed change before retrying.
 
 Voice quota starts at authorized provider dispatch. An attempt rejected after dispatch can still consume the one-minute minimum. Failures before authorization release the reservation without a debit.

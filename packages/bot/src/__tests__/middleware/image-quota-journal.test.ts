@@ -420,3 +420,59 @@ test('persists a fifth deferred outcome while all shutdown settlement workers ar
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('shutdown retains a late rejection until its dispatched operation finishes', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-provider-drain-late-'));
+  const release = mock<AdminAdapter['releaseRejectedImageQuotaUsage']>(async key => ({
+    idempotencyKey: key,
+    status: 'released',
+    reservedAmount: 1,
+    actualAmount: null,
+    usageDate: '2026-01-01',
+    idempotent: false
+  }));
+  const store = {
+    recoverUnstartedProviderQuota: mock<AdminAdapter['recoverUnstartedProviderQuota']>(),
+    settleAuthorizedProviderQuota: mock<AdminAdapter['settleAuthorizedProviderQuota']>(),
+    releaseRejectedImageQuotaUsage: release,
+    recordQuotaUsageActual: mock<AdminAdapter['recordQuotaUsageActual']>(),
+    commitQuotaUsage: mock<AdminAdapter['commitQuotaUsage']>()
+  };
+  const journal = new ProviderQuotaJournal(store, 'app', async () => 'database', directory);
+  const controller = new AbortController();
+  const late = 'late-image';
+  try {
+    await journal.prepare();
+    journal.beginStart(late);
+    journal.authorizeStart(late);
+    let drained = false;
+    const drain = journal.drainOnShutdown(controller.signal).then(() => {
+      drained = true;
+    });
+    await Bun.sleep(0);
+    expect(drained).toBe(false);
+    expect(() => journal.beginStart('new-image')).toThrow('closing');
+    chmodSync(directory, 0o755);
+    expect(() =>
+      journal.recordRejected(late, 'guild', 'user', {
+        provider: 'openai',
+        status: 404,
+        code: 'model_not_found',
+        requestId: 'req_late_fixture'
+      })
+    ).toThrow();
+    chmodSync(directory, 0o700);
+    journal.finish(late);
+
+    await drain;
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledWith(late, 'guild', 'user', {
+      status: 404,
+      code: 'model_not_found',
+      requestId: 'req_late_fixture'
+    });
+  } finally {
+    controller.abort();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

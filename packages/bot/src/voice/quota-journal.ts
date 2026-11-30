@@ -8,6 +8,7 @@ import { logger } from '@silo/core';
 import type { ClientConfig } from 'pg';
 import type { AdminAdapter } from '../database/admin-adapter';
 import { openLocalQuotaJournal } from '../database/local-quota-journal';
+import type { TerminalQuotaOutcome } from '../middleware/provider-quota-journal';
 
 const RETRY_INTERVAL_MS = 60_000;
 const COMMIT_TIMEOUT_MS = 5_000;
@@ -136,7 +137,7 @@ export class VoiceQuotaJournal {
     this.active.delete(key);
   }
 
-  record(reservationKey: string, minutes: number): void {
+  record(reservationKey: string, minutes: number, waitForWriter = true): void {
     const retained = this.unjournaled.get(reservationKey);
     if (retained !== undefined && retained !== minutes) {
       throw new ConflictingMeasurement('Conflicting terminal voice quota amount');
@@ -144,7 +145,7 @@ export class VoiceQuotaJournal {
     if (this.active.delete(reservationKey)) this.ownedMeasurements.add(reservationKey);
     this.unjournaled.set(reservationKey, minutes);
     try {
-      this.write(reservationKey, minutes);
+      this.write(reservationKey, minutes, waitForWriter);
       this.unjournaled.delete(reservationKey);
       this.ownedMeasurements.delete(reservationKey);
     } catch (error) {
@@ -159,8 +160,8 @@ export class VoiceQuotaJournal {
     }
   }
 
-  private write(reservationKey: string, minutes: number): void {
-    const db = this.open();
+  private write(reservationKey: string, minutes: number, waitForWriter: boolean): void {
+    const db = this.open(waitForWriter);
     try {
       db.transaction(() => {
         const stored = db
@@ -270,7 +271,7 @@ export class VoiceQuotaJournal {
   private async settleUnjournaled(key: string, minutes: number, draining: boolean): Promise<void> {
     if (this.unjournaled.get(key) !== minutes) return;
     try {
-      this.record(key, minutes);
+      this.record(key, minutes, !draining);
       // A measurement owned by this runtime can settle directly if SQLite is unavailable.
       if (this.unjournaled.has(key) && this.ownedMeasurements.has(key)) {
         if (draining) {
@@ -442,35 +443,66 @@ export function settleVoiceQuotaOnLeaseLoss(
     ClientConfig,
     'connectionString' | 'host' | 'port' | 'user' | 'password' | 'database' | 'ssl' | 'options'
   >,
-  measurements: [string, number][]
+  measurements: [string, number][],
+  providerOutcomes: TerminalQuotaOutcome[] = []
 ): void {
+  if (!measurements.length && !providerOutcomes.length) return;
   // Keep the bot event loop stopped until exit. The child can only settle quota.
   const driver = createRequire(import.meta.url).resolve('pg');
   const worker = `
     import pg from ${JSON.stringify(driver)};
-    const { config, measurements } = await Bun.stdin.json();
+    const { config, measurements, providerOutcomes } = await Bun.stdin.json();
+    const outcomes = [
+      ...measurements.map(([key, minutes]) => ({ kind: 'voice', key, actual_amount: minutes })),
+      ...providerOutcomes
+    ];
     const concurrency = ${SHUTDOWN_SETTLEMENT_CONCURRENCY};
-    const attemptMs = ${SHUTDOWN_SETTLEMENT_ATTEMPT_MS};
+    // Reserve startup and cleanup time and give each wave a chance within the parent budget.
+    const waves = Math.ceil(outcomes.length / concurrency);
+    const attemptMs = Math.min(
+      ${SHUTDOWN_SETTLEMENT_ATTEMPT_MS},
+      Math.max(1, Math.floor((${COMMIT_TIMEOUT_MS} - 1_000) / waves) - 1)
+    );
     const pool = new pg.Pool({ ...config, max: concurrency, connectionTimeoutMillis: attemptMs });
     pool.on('error', () => {});
     let next = 0;
     const worker = async () => {
-      while (next < measurements.length) {
-        const [key, minutes] = measurements[next++];
+      while (next < outcomes.length) {
+        const outcome = outcomes[next++];
         const deadline = performance.now() + attemptMs;
         let client;
         let failed = true;
         try {
           client = await pool.connect();
-          const remaining = Math.floor(deadline - performance.now());
-          if (remaining <= 0) throw new Error('Quota connection timed out');
-          const result = await client.query({
-            text: 'SELECT * FROM public.commit_quota_usage($1, $2)',
-            values: [key, minutes],
-            query_timeout: remaining
-          });
-          if (result.rows[0]?.status !== 'committed' || result.rows[0]?.actual_amount !== minutes)
-            throw new Error('Voice quota settlement did not match the measurement');
+          const query = async (text, values) => {
+            const remaining = Math.floor(deadline - performance.now());
+            if (remaining <= 0) throw new Error('Quota settlement timed out');
+            return client.query({ text, values, query_timeout: remaining });
+          };
+          if (outcome.kind === 'rejected') {
+            const result = await query(
+              'SELECT status FROM public.release_rejected_image_quota_usage($1, $2, $3, $4, $5, $6)',
+              [outcome.key, outcome.guild, outcome.user, outcome.status, 'model_not_found', outcome.request_id]
+            );
+            if (result.rows[0]?.status !== 'released')
+              throw new Error('Image rejection settlement did not confirm release');
+          } else {
+            const amount = outcome.actual_amount;
+            if (outcome.kind === 'actual') {
+              const recorded = await query(
+                'SELECT public.record_quota_usage_actual($1, $2) AS actual_amount',
+                [outcome.key, amount]
+              );
+              if (recorded.rows[0]?.actual_amount !== amount)
+                throw new Error('Provider quota did not record the measurement');
+            }
+            const result = await query(
+              'SELECT status, actual_amount FROM public.commit_quota_usage($1, $2)',
+              [outcome.key, amount]
+            );
+            if (result.rows[0]?.status !== 'committed' || result.rows[0]?.actual_amount !== amount)
+              throw new Error('Quota settlement did not match the measurement');
+          }
           failed = false;
         } catch {
           process.exitCode = 1;
@@ -480,11 +512,11 @@ export function settleVoiceQuotaOnLeaseLoss(
       }
     };
     try {
-      await Promise.all(Array.from({ length: Math.min(concurrency, measurements.length) }, worker));
+      await Promise.all(Array.from({ length: Math.min(concurrency, outcomes.length) }, worker));
     } finally { await pool.end(); }
   `;
   const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', worker], {
-    stdin: Buffer.from(JSON.stringify({ config, measurements })),
+    stdin: Buffer.from(JSON.stringify({ config, measurements, providerOutcomes })),
     stdout: 'ignore',
     stderr: 'ignore',
     timeout: COMMIT_TIMEOUT_MS,
@@ -496,5 +528,5 @@ export function settleVoiceQuotaOnLeaseLoss(
       NODE_USE_SYSTEM_CA: process.env.NODE_USE_SYSTEM_CA
     }
   });
-  if (!result.success) logger.error('Voice quota settlement on lease loss could not be confirmed');
+  if (!result.success) logger.error('Quota settlement on lease loss could not be confirmed');
 }

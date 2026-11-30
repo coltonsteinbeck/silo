@@ -261,13 +261,13 @@ export class SpeakCommand implements Command {
           providerStarted = true;
         },
         beforeAttach: requireParticipation,
-        onEnd: durationMs => {
+        onEnd: (durationMs, shuttingDown) => {
           const minutes = Math.max(
             1,
             Math.min(reserved.reservedAmount, Math.ceil(durationMs / 60_000))
           );
-          journal.record(reserved.idempotencyKey, minutes);
-          void journal.flush();
+          journal.record(reserved.idempotencyKey, minutes, !shuttingDown);
+          if (!shuttingDown) void journal.flush();
         }
       });
     } catch (error) {

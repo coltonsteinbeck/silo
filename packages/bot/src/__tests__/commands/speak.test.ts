@@ -188,7 +188,7 @@ describe('SpeakCommand', () => {
           }
         }
       } as unknown as QuotaMiddleware;
-      const record = mock((_key: string, _minutes: number) => {});
+      const record = mock((_key: string, _minutes: number, _waitForWriter: boolean) => {});
       const cancel = mock();
       const attachConnection = mock();
       const sendGreeting = mock();
@@ -294,20 +294,20 @@ describe('SpeakCommand', () => {
             content: expect.stringContaining('The voice session ended')
           });
           expect(sendGreeting).not.toHaveBeenCalled();
-          expect(record.mock.calls).toEqual([['voice-key', 1]]);
+          expect(record.mock.calls).toEqual([['voice-key', 1, true]]);
           expect(manager.hasSession(interaction.guildId)).toBe(false);
           return;
         }
         if (access === 'provider rejected the connection') {
           expect(sendGreeting).not.toHaveBeenCalled();
-          expect(record.mock.calls).toEqual([['voice-key', 1]]);
+          expect(record.mock.calls).toEqual([['voice-key', 1, true]]);
           expect(cancel).not.toHaveBeenCalled();
           return;
         }
         if (access === 'success reply failed twice') {
           expect(interaction.editReply).toHaveBeenCalledTimes(2);
           expect(sendGreeting).not.toHaveBeenCalled();
-          expect(record.mock.calls).toEqual([['voice-key', 1]]);
+          expect(record.mock.calls).toEqual([['voice-key', 1, true]]);
           expect(manager.hasSession(interaction.guildId)).toBe(false);
           return;
         }
@@ -354,7 +354,7 @@ describe('SpeakCommand', () => {
           ]);
           expect(attachConnection).not.toHaveBeenCalled();
           expect(sendGreeting).not.toHaveBeenCalled();
-          expect(record.mock.calls).toEqual([['voice-key', 1]]);
+          expect(record.mock.calls).toEqual([['voice-key', 1, true]]);
           expect(cancel).not.toHaveBeenCalled();
           expect(manager.hasSession(interaction.guildId)).toBe(false);
           return;
@@ -382,7 +382,7 @@ describe('SpeakCommand', () => {
         expect(cancel).not.toHaveBeenCalled();
         expect(record).not.toHaveBeenCalled();
         await new StopSpeakingCommand().execute(interaction as never);
-        expect(record.mock.calls).toEqual([['voice-key', 1]]);
+        expect(record.mock.calls).toEqual([['voice-key', 1, true]]);
         expect(interaction._getReplies()).toContainEqual({
           content: 'Voice session ended. Silo has left the voice channel.',
           ephemeral: false

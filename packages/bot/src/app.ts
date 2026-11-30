@@ -582,6 +582,7 @@ export async function startBot(): Promise<void> {
   });
   const commandShutdown = new AbortController();
   let voiceQuotaJournal: VoiceQuotaJournal | undefined;
+  let providerQuotaJournal: ProviderQuotaJournal | undefined;
   // Stop callbacks synchronously write terminal voice measurements.
   commandShutdown.signal.addEventListener('abort', () => voiceSessionManager.shutdown(), {
     once: true
@@ -599,8 +600,15 @@ export async function startBot(): Promise<void> {
       commandShutdown.abort();
       logger.error('Runtime leader lease lost; terminating to prevent duplicate bot activity');
       try {
-        voiceQuotaJournal?.finishOnLeaseLoss(measurements =>
-          settleVoiceQuotaOnLeaseLoss(getPostgresClientTarget(leaseClient), measurements)
+        const providerOutcomes = providerQuotaJournal?.finishOnLeaseLoss() ?? [];
+        let voiceMeasurements: [string, number][] = [];
+        voiceQuotaJournal?.finishOnLeaseLoss(measurements => {
+          voiceMeasurements = measurements;
+        });
+        settleVoiceQuotaOnLeaseLoss(
+          getPostgresClientTarget(leaseClient),
+          voiceMeasurements,
+          providerOutcomes
         );
       } finally {
         process.exit(1);
@@ -630,7 +638,7 @@ export async function startBot(): Promise<void> {
       databaseIdentity = undefined;
       throw error;
     }));
-  const providerQuotaJournal =
+  providerQuotaJournal =
     commandSyncMode === 'none'
       ? undefined
       : new ProviderQuotaJournal(adminDb, config.discord.clientId, getDatabaseIdentity);
@@ -3655,42 +3663,45 @@ export async function startBot(): Promise<void> {
 
           // Fire-and-forget: post-LLM writes don't block the user-facing response
           const assistantUserId = message.client.user?.id || message.author.id;
-          const conversationWrite = db.storeConversationTurn({
-            turnId: randomUUID(),
-            requesterUserId: message.author.id,
-            promptEligible: finalPersistenceEligible,
-            safetyState: finalSafetyState,
-            safetyCategories: finalSafetyCategories,
-            userMessage: {
-              guildId,
-              channelId: message.channelId,
-              userId: message.author.id,
-              discordMessageId: message.id,
-              promptHash,
-              role: 'user',
-              content: processedContent,
-              replyToMessageId: conversationContext.directReplyMessageId,
-              replyToUserId: conversationContext.directReplyUserId,
-              referencedContent: conversationContext.referencedContent || null,
-              imageSummary: imageSummaryBlock || null
-            },
-            assistantMessage: {
-              guildId,
-              channelId: message.channelId,
-              userId: assistantUserId,
-              discordMessageId: deliveredReply.id,
-              promptHash,
-              role: 'assistant',
-              content:
-                responseContent ||
-                (mediaResult ? `[${mediaResult.kind} delivered]` : '[empty response]'),
-              replyToMessageId: message.id,
-              replyToUserId: message.author.id,
-              referencedContent: null,
-              imageSummary: null
-            }
-          });
-          if (!finalPersistenceEligible) {
+          // Turn-local fallback aliases cannot be resolved on a later turn.
+          const conversationWrite = aliasKey
+            ? db.storeConversationTurn({
+                turnId: randomUUID(),
+                requesterUserId: message.author.id,
+                promptEligible: finalPersistenceEligible,
+                safetyState: finalSafetyState,
+                safetyCategories: finalSafetyCategories,
+                userMessage: {
+                  guildId,
+                  channelId: message.channelId,
+                  userId: message.author.id,
+                  discordMessageId: message.id,
+                  promptHash,
+                  role: 'user',
+                  content: processedContent,
+                  replyToMessageId: conversationContext.directReplyMessageId,
+                  replyToUserId: conversationContext.directReplyUserId,
+                  referencedContent: conversationContext.referencedContent || null,
+                  imageSummary: imageSummaryBlock || null
+                },
+                assistantMessage: {
+                  guildId,
+                  channelId: message.channelId,
+                  userId: assistantUserId,
+                  discordMessageId: deliveredReply.id,
+                  promptHash,
+                  role: 'assistant',
+                  content:
+                    responseContent ||
+                    (mediaResult ? `[${mediaResult.kind} delivered]` : '[empty response]'),
+                  replyToMessageId: message.id,
+                  replyToUserId: message.author.id,
+                  referencedContent: null,
+                  imageSummary: null
+                }
+              })
+            : Promise.resolve();
+          if (aliasKey && !finalPersistenceEligible) {
             logger.info('Stored conversation turn as ineligible for future prompt context', {
               guildId,
               channelId: message.channelId,

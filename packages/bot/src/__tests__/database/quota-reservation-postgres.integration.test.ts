@@ -312,11 +312,13 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   }, 15_000);
 
-  test('lease-loss settlement reaches an unlocked guild after four blocked queries', async () => {
+  test('lease-loss settlement reaches an unlocked guild behind twenty blocked keys', async () => {
     const pool = await openPool();
     const locking = await pool.connect();
-    const guilds = Array.from({ length: 5 }, () => randomUUID());
+    const guilds = Array.from({ length: 21 }, () => randomUUID());
     const measurements: [string, number][] = guilds.map(guildId => [guildId + '-voice', 2]);
+    const imageKey = randomUUID();
+    const readyGuild = guilds.at(-1)!;
     try {
       for (const [index, guildId] of guilds.entries()) {
         await installFixture(pool, guildId, generousLimits);
@@ -331,23 +333,50 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         });
         await lifecycle(pool, 'mark_quota_usage_attempted', key);
       }
+      await reserve(pool, {
+        key: imageKey,
+        guildId: readyGuild,
+        userId: 'image-user',
+        resource: 'images',
+        requested: 1,
+        minimum: 1
+      });
+      await lifecycle(pool, 'mark_quota_usage_attempted', imageKey);
       await locking.query('BEGIN');
       await locking.query(
         'SELECT 1 FROM public.guild_daily_usage WHERE guild_id = ANY($1) FOR UPDATE',
-        [guilds.slice(0, 4)]
+        [guilds.slice(0, -1)]
       );
       settleVoiceQuotaOnLeaseLoss(
         { connectionString: localConnectionString(), ssl: false },
-        measurements
+        measurements,
+        [
+          {
+            kind: 'rejected',
+            key: imageKey,
+            guild: readyGuild,
+            user: 'image-user',
+            status: 404,
+            request_id: 'req_lease_loss_fixture'
+          }
+        ]
       );
       expect(
         (
           await pool.query(
             'SELECT status, actual_amount FROM public.quota_usage_reservations WHERE idempotency_key = $1',
-            [measurements[4]![0]]
+            [measurements.at(-1)![0]]
           )
         ).rows
       ).toEqual([{ status: 'committed', actual_amount: 2 }]);
+      expect(
+        (
+          await pool.query(
+            'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+            [imageKey]
+          )
+        ).rows
+      ).toEqual([{ status: 'released' }]);
     } finally {
       await locking.query('ROLLBACK');
       locking.release();
@@ -1045,6 +1074,8 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       const connection = client as unknown as Pool;
       const guildId = `backend-quota-${randomUUID()}`;
       const key = randomUUID();
+      const otherGuild = randomUUID();
+      const otherKey = randomUUID();
       await installFixture(connection, guildId, generousLimits);
       await reserve(connection, {
         key,
@@ -1054,6 +1085,16 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         requested: 1,
         minimum: 1
       });
+      await installFixture(connection, otherGuild, generousLimits);
+      await reserve(connection, {
+        key: otherKey,
+        guildId: otherGuild,
+        userId: 'other-member',
+        resource: 'text_tokens',
+        requested: 1,
+        minimum: 1
+      });
+      await client.query("SELECT set_config('silo.fixture_guild', $1, TRUE)", [guildId]);
       const sql = 'SELECT database_id FROM public.voice_quota_database_identity WHERE singleton';
       const expected = (await client.query(sql)).rows;
       await client.query(`
@@ -1064,10 +1105,21 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         GRANT SELECT, UPDATE ON public.quota_usage_reservations TO silo_quota_backend_fixture;
         GRANT EXECUTE ON FUNCTION public.commit_quota_usage(text, integer) TO silo_quota_backend_fixture;
         GRANT SELECT, UPDATE, INSERT ON public.guild_daily_usage, public.usage_tracking TO silo_quota_backend_fixture;
+        CREATE POLICY fixture_reservation_scope ON public.quota_usage_reservations
+          TO silo_quota_backend_fixture USING (guild_id = current_setting('silo.fixture_guild'));
         CREATE POLICY fixture_usage ON public.guild_daily_usage TO silo_quota_backend_fixture USING (TRUE);
         CREATE POLICY fixture_usage ON public.usage_tracking TO silo_quota_backend_fixture USING (TRUE);
       `);
       await client.query(migration);
+      await client.query(
+        readFileSync(
+          new URL(
+            '../../../../../supabase/migrations/20261130120000_preserve_quota_reservation_scope.sql',
+            import.meta.url
+          ),
+          'utf8'
+        )
+      );
       await client.query('SET LOCAL ROLE silo_quota_backend_fixture');
       expect((await client.query(sql)).rows).toEqual(expected);
       expect(
@@ -1078,6 +1130,14 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           )
         ).rows
       ).toEqual([{ status: 'reserved' }]);
+      expect(
+        (
+          await client.query(
+            'SELECT idempotency_key FROM public.quota_usage_reservations WHERE idempotency_key = ANY($1)',
+            [[key, otherKey]]
+          )
+        ).rows
+      ).toEqual([{ idempotency_key: key }]);
       await client.query(
         "UPDATE public.quota_usage_reservations SET status = 'attempted', attempted_at = NOW() WHERE idempotency_key = $1",
         [key]
@@ -1470,53 +1530,71 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
-  test('global reconciliation skips a locked guild without using its processing budget', async () => {
-    const pool = await openPool();
-    const locker = await pool.connect();
-    const olderGuild = randomUUID();
-    const newerGuild = randomUUID();
-    const keys = [randomUUID(), randomUUID()];
-    try {
-      for (const [index, guildId] of [olderGuild, newerGuild].entries()) {
-        await installFixture(pool, guildId, generousLimits);
-        await reserve(pool, {
-          guildId,
-          key: keys[index]!,
-          userId: 'member',
-          resource: 'images',
-          requested: 1,
-          minimum: 1
-        });
-        await pool.query(
-          `
+  test.each([false, true])(
+    'global reconciliation skips a locked guild without using its processing budget (concurrent insert: %s)',
+    async concurrentInsert => {
+      const pool = await openPool();
+      const locker = await pool.connect();
+      const olderGuild = randomUUID();
+      const newerGuild = randomUUID();
+      const keys = [randomUUID(), randomUUID()];
+      try {
+        for (const [index, guildId] of [olderGuild, newerGuild].entries()) {
+          await installFixture(pool, guildId, generousLimits);
+          await reserve(pool, {
+            guildId,
+            key: keys[index]!,
+            userId: 'member',
+            resource: 'images',
+            requested: 1,
+            minimum: 1
+          });
+          await pool.query(
+            `
           UPDATE public.quota_usage_reservations
           SET created_at = NOW() - INTERVAL '4 hours',
               expires_at = NOW() - make_interval(hours => $2)
           WHERE idempotency_key = $1
         `,
-          [keys[index], 2 - index]
+            [keys[index], 2 - index]
+          );
+        }
+        if (concurrentInsert) {
+          await pool.query('DELETE FROM public.guild_daily_usage WHERE guild_id = $1', [
+            olderGuild
+          ]);
+        }
+        await locker.query('BEGIN');
+        if (concurrentInsert) {
+          await locker.query(
+            'INSERT INTO public.guild_daily_usage (guild_id, usage_date) VALUES ($1, CURRENT_DATE)',
+            [olderGuild]
+          );
+        } else {
+          await locker.query(
+            'SELECT 1 FROM public.guild_daily_usage WHERE guild_id = $1 FOR UPDATE',
+            [olderGuild]
+          );
+        }
+        const query = {
+          text: 'SELECT * FROM public.reconcile_expired_quota_reservations(1)',
+          query_timeout: 2_000
+        };
+        const outcome = await pool.query(query);
+        expect(outcome.rows[0]).toEqual({ processed: 1, committed: 0, released: 1, failed: 0 });
+        const rows = await pool.query(
+          'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+          [keys[1]]
         );
+        expect(rows.rows).toEqual([{ status: 'released' }]);
+      } finally {
+        await locker.query('ROLLBACK');
+        locker.release();
+        await cleanupFixtures(pool, [olderGuild, newerGuild]);
+        await pool.end();
       }
-      await locker.query('BEGIN');
-      await locker.query('SELECT 1 FROM public.guild_daily_usage WHERE guild_id = $1 FOR UPDATE', [
-        olderGuild
-      ]);
-      const outcome = await pool.query(
-        'SELECT * FROM public.reconcile_expired_quota_reservations(1)'
-      );
-      expect(outcome.rows[0]).toEqual({ processed: 1, committed: 0, released: 1, failed: 0 });
-      const rows = await pool.query(
-        'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
-        [keys[1]]
-      );
-      expect(rows.rows).toEqual([{ status: 'released' }]);
-    } finally {
-      await locker.query('ROLLBACK');
-      locker.release();
-      await cleanupFixtures(pool, [olderGuild, newerGuild]);
-      await pool.end();
     }
-  });
+  );
 
   test('replays pre-existing quota and managed-policy schema without losing data', async () => {
     const pool = await openPool();

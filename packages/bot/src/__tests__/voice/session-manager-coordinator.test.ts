@@ -343,7 +343,7 @@ describe('VoiceSessionManager guild voice coordination', () => {
 
   test('the runtime records every active speaker before asynchronous shutdown', async () => {
     const disconnect = mock(async () => 0);
-    const onEnd = mock((_durationMs: number) => {});
+    const onEnd = mock((_durationMs: number, _shuttingDown: boolean) => {});
     const manager = new VoiceSessionManager({
       joinVoice: mock(() => connection()) as never,
       waitForState: mock(async value => value),
@@ -360,7 +360,7 @@ describe('VoiceSessionManager guild voice coordination', () => {
 
     manager.shutdown();
 
-    expect(onEnd).toHaveBeenCalledTimes(2);
+    expect(onEnd.mock.calls.map(([, shuttingDown]) => shuttingDown)).toEqual([true, true]);
     expect(disconnect).not.toHaveBeenCalled();
     await expect(manager.startSpeaking('guild', 'third', 'synthetic', { onEnd })).rejects.toThrow(
       'Voice is shutting down'

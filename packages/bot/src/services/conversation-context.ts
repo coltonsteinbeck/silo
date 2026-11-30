@@ -207,7 +207,7 @@ const CURRENT_STATUS_SUBJECT =
 const IMPLICIT_RELEASE_STATUS =
   /^(?:has|have|is|are|did)\b.{1,180}\b(?:releas(?:e|ed)|launch(?:ed)?|out yet|available(?: yet)?)\b[?.!]*$/i;
 const PRODUCT_SUPPORT_QUESTION =
-  /^(?:(?:is|are)\b.{1,180}\bsupported\b|(?:does|do)\b.{1,180}\bsupport\s).{0,100}$/i;
+  /^(?:(?:is|are)\b.{1,180}\bsupported\b|(?:does|do)\b.{1,180}\b(?:still|currently|now)\s+support\s).{0,100}$/i;
 const PRODUCT_SUPPORT_SUBJECT =
   /\b(?:products?|software|hardware|apps?|applications?|operating systems?|browsers?|libraries?|packages?|drivers?|devices?|frameworks?|plugins?|versions?|releases?|apis?|sdks?)\b/i;
 const VERSIONED_PRODUCT_NAME = /\b[A-Z][\w.+-]*\s+[vV]?\d+(?:\.\d+)*\b/;

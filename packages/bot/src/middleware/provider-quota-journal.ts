@@ -25,7 +25,7 @@ type PendingQuotaOutcome =
     }
   | { kind: 'actual'; key: string; actual_amount: number }
   | { kind: 'unstarted'; key: string };
-type TerminalQuotaOutcome = Exclude<PendingQuotaOutcome, { kind: 'unstarted' }>;
+export type TerminalQuotaOutcome = Exclude<PendingQuotaOutcome, { kind: 'unstarted' }>;
 
 const deleteOutcome = {
   rejected: 'DELETE FROM rejections WHERE key = ?',
@@ -43,6 +43,7 @@ export class ProviderQuotaJournal {
   private replaying?: Promise<void>;
   private readonly settlingDeferred = new Set<string>();
   private closing = false;
+  private onIdle?: () => void;
   private readonly starting = new Set<string>();
   private readonly inFlight = new Set<string>();
   private readonly deferred = new Map<string, TerminalQuotaOutcome>();
@@ -119,6 +120,7 @@ export class ProviderQuotaJournal {
   }
 
   beginStart(key: string): void {
+    if (this.closing) throw new Error('Provider quota journal is closing');
     if (this.inFlight.size + this.deferred.size >= MAX_OUTSTANDING_OUTCOMES) {
       throw new Error('Provider quota settlement queue is full');
     }
@@ -134,6 +136,7 @@ export class ProviderQuotaJournal {
   }
 
   authorizeStart(key: string): void {
+    if (this.closing) throw new Error('Provider quota journal is closing');
     if (!this.path || !this.starting.has(key)) throw new Error('Provider quota start is missing');
     const db = openLocalQuotaJournal(this.path);
     try {
@@ -160,6 +163,7 @@ export class ProviderQuotaJournal {
 
   finish(key: string): void {
     this.inFlight.delete(key);
+    if (this.inFlight.size === 0) this.onIdle?.();
   }
 
   recordRejected(
@@ -184,7 +188,7 @@ export class ProviderQuotaJournal {
 
   private record(row: TerminalQuotaOutcome): void {
     try {
-      this.persist(row);
+      this.persist(row, !this.closing);
     } catch (error) {
       // Admission reserves room for each in-flight call's terminal outcome.
       if (this.inFlight.has(row.key) || this.deferred.size < MAX_OUTSTANDING_OUTCOMES) {
@@ -222,7 +226,7 @@ export class ProviderQuotaJournal {
   acknowledge(key: string, outcome: ImageOutcome, waitForWriter = true): void {
     if (this.deferred.get(key)?.kind === outcome) this.deferred.delete(key);
     if (!this.path || !existsSync(this.path)) return;
-    const db = openLocalQuotaJournal(this.path, waitForWriter);
+    const db = openLocalQuotaJournal(this.path, waitForWriter && !this.closing);
     try {
       db.transaction(() => {
         db.run(deleteOutcome[outcome], [key]);
@@ -257,19 +261,32 @@ export class ProviderQuotaJournal {
     retryDisk();
     const timer = setInterval(retryDisk, 100);
     timer.unref();
+    const idle = Promise.withResolvers<void>();
+    this.onIdle = () => idle.resolve();
+    if (this.inFlight.size === 0) idle.resolve();
     const stopRetry = () => {
       clearInterval(timer);
       retryDisk();
+      idle.resolve();
     };
     signal.addEventListener('abort', stopRetry, { once: true });
     try {
       await this.flushDeferred(() => signal.aborted, true);
       await this.replaying;
+      await idle.promise;
+      retryDisk();
       if (!signal.aborted) await this.replay(Date.now(), signal);
     } finally {
+      this.onIdle = undefined;
       signal.removeEventListener('abort', stopRetry);
       clearInterval(timer);
     }
+  }
+
+  finishOnLeaseLoss(): TerminalQuotaOutcome[] {
+    this.closing = true;
+    this.persistDeferredToDisk();
+    return [...this.deferred.values()];
   }
 
   private persistDeferredToDisk(): void {

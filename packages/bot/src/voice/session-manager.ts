@@ -239,7 +239,7 @@ export class VoiceSessionManager {
       beforeConnect?: () => Promise<void>;
       authorizeConnection?: () => void;
       beforeAttach?: () => void;
-      onEnd?: (durationMs: number) => void;
+      onEnd?: (durationMs: number, shuttingDown: boolean) => void;
     }
   ): Promise<RealtimeSession> {
     if (this.shuttingDown) throw new Error('Voice is shutting down.');
@@ -264,7 +264,7 @@ export class VoiceSessionManager {
       if (startedAt === undefined || endRecorded) return;
       endRecorded = true;
       try {
-        options?.onEnd?.(performance.now() - startedAt);
+        options?.onEnd?.(performance.now() - startedAt, this.shuttingDown);
       } catch (error) {
         logger.error('Could not persist measured voice quota', {
           errorType: error instanceof Error ? error.name : 'unknown'
