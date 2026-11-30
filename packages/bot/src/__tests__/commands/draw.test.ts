@@ -376,7 +376,10 @@ describe('DrawCommand', () => {
               executeReserved: async (request: any) => {
                 await request.beforeAttempt();
                 await request.execute();
-                throw new DOMException('Quota acknowledgement timed out', 'TimeoutError');
+                throw new globalThis.DOMException(
+                  'Quota acknowledgement timed out',
+                  'TimeoutError'
+                );
               }
             }
           : testQuota;
