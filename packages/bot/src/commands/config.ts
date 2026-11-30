@@ -115,7 +115,12 @@ export class ConfigCommand implements Command {
       return;
     }
 
-    const member = interaction.member;
+    const subcommand = interaction.options.getSubcommand();
+    const guild = interaction.guild;
+    const requesterId = interaction.user.id;
+    const fetchPromptMember = () =>
+      guild?.members.fetch({ user: requesterId, force: true }).catch(() => null);
+    const member = subcommand === 'system-prompt' ? await fetchPromptMember() : interaction.member;
     if (!(member instanceof GuildMember)) {
       await interaction.reply({
         content: 'Could not verify permissions.',
@@ -136,8 +141,6 @@ export class ConfigCommand implements Command {
       });
       return;
     }
-
-    const subcommand = interaction.options.getSubcommand();
 
     try {
       switch (subcommand) {
@@ -240,11 +243,21 @@ export class ConfigCommand implements Command {
           const forVoice = promptType === 'voice';
           const typeLabel = forVoice ? 'voice' : 'text';
 
-          if (action !== 'view' && !member.permissions.has(PermissionFlagsBits.Administrator)) {
-            await interaction.reply({
-              content: `You need Discord Administrator permission to ${action} the system prompt.`,
+          const currentMember = () => guild?.members.cache.get(requesterId);
+          const denyPromptAccess = () =>
+            interaction.reply({
+              content:
+                action === 'view'
+                  ? 'Could not verify permissions.'
+                  : `You need Discord Administrator permission to ${action} the system prompt.`,
               ephemeral: true
             });
+          const canChangePrompt = (requester: GuildMember | null | undefined) =>
+            requester?.permissions.has(PermissionFlagsBits.Administrator);
+          const requester =
+            action === 'view' || action === 'edit' ? currentMember() : await fetchPromptMember();
+          if (!requester || (action !== 'view' && !canChangePrompt(requester))) {
+            await denyPromptAccess();
             return;
           }
 
@@ -254,6 +267,10 @@ export class ConfigCommand implements Command {
                 interaction.guildId,
                 forVoice
               );
+              if (!currentMember()) {
+                await denyPromptAccess();
+                return;
+              }
 
               if (!prompt) {
                 await interaction.reply({
@@ -294,6 +311,10 @@ export class ConfigCommand implements Command {
                   setTimeout(() => resolve(null), PROMPT_MODAL_PREFILL_TIMEOUT_MS);
                 })
               ]);
+              if (!canChangePrompt(currentMember())) {
+                await denyPromptAccess();
+                return;
+              }
 
               const modal = new ModalBuilder()
                 .setCustomId(`system_prompt_modal_${forVoice ? 'voice' : 'text'}`)
