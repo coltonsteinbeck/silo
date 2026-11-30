@@ -9,11 +9,15 @@ import {
 type ServerPacket = Parameters<DiscordGatewayAdapterLibraryMethods['onVoiceServerUpdate']>[0];
 type StatePacket = Parameters<DiscordGatewayAdapterLibraryMethods['onVoiceStateUpdate']>[0];
 
-const transitions = new WeakMap<VoiceConnection, { channelId: string | null }>();
+const transitions = new WeakMap<
+  VoiceConnection,
+  { channelId: string | null; confirmedChannelId: string | null }
+>();
 
 export function isVoiceReadyInChannel(connection: VoiceConnection, channelId: string): boolean {
+  const transition = transitions.get(connection);
   return (
-    !transitions.get(connection)?.channelId &&
+    (!transition || (!transition.channelId && transition.confirmedChannelId === channelId)) &&
     connection.state.status === VoiceConnectionStatus.Ready &&
     connection.joinConfig.channelId === channelId
   );
@@ -27,7 +31,10 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
   let transitionServer: ServerPacket | undefined;
   let outboundChannel: string | null | undefined;
   let transitionStateReceived = false;
-  const transition = { channelId: null as string | null };
+  const transition = {
+    channelId: null as string | null,
+    confirmedChannelId: null as string | null
+  };
   let createdAdapter = false;
   connection = joinVoiceChannel({
     ...options,
@@ -55,6 +62,7 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
           }
           const previous = lastState;
           lastState = packet;
+          transition.confirmedChannelId = packet.channel_id;
           methods.onVoiceStateUpdate(packet);
           if (!packet.channel_id) {
             transitionStateReceived = false;

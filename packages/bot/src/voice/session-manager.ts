@@ -58,7 +58,10 @@ export class VoiceSessionManager {
   private sessions: Map<string, SessionInfo> = new Map(); // guildId -> SessionInfo
   private shuttingDown = false;
 
-  constructor(private readonly runtime: VoiceSessionRuntimeDependencies = defaultRuntime) {}
+  constructor(
+    private readonly runtime: VoiceSessionRuntimeDependencies = defaultRuntime,
+    private readonly reconnectGraceMs = 5_000
+  ) {}
 
   /**
    * Check if a guild has an active voice session
@@ -197,34 +200,22 @@ export class VoiceSessionManager {
       );
     }
 
-    const retired = new AbortController();
-    const onDisconnected = async () => {
-      const reconnectWait = new AbortController();
-      const reconnectSignal = AbortSignal.any([
-        retired.signal,
-        reconnectWait.signal,
-        AbortSignal.timeout(5_000)
-      ]);
-      try {
-        await Promise.race([
-          this.runtime.waitForState(
-            connection,
-            VoiceConnectionStatus.Signalling,
-            5_000,
-            reconnectSignal
-          ),
-          this.runtime.waitForState(
-            connection,
-            VoiceConnectionStatus.Connecting,
-            5_000,
-            reconnectSignal
-          )
-        ]);
-      } catch {
-        this.cleanup(guildId, sessionInfo);
-      } finally {
-        reconnectWait.abort();
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearReconnectTimer = () => {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    };
+    const onConnectionStateChange = () => {
+      if (this.sessions.get(guildId) !== sessionInfo) return;
+      if (isVoiceReadyInChannel(connection, channel.id)) {
+        clearReconnectTimer();
+        return;
       }
+      reconnectTimer ??= setTimeout(() => {
+        reconnectTimer = undefined;
+        if (!isVoiceReadyInChannel(connection, channel.id)) this.cleanup(guildId, sessionInfo);
+      }, this.reconnectGraceMs);
+      reconnectTimer.unref();
     };
     const onDestroyed = () => this.cleanup(guildId, sessionInfo);
     const sessionInfo: SessionInfo = {
@@ -234,9 +225,9 @@ export class VoiceSessionManager {
       channelId: channel.id,
       leaseToken: reservation.token,
       detachConnectionListeners: () => {
-        connection.off(VoiceConnectionStatus.Disconnected, onDisconnected);
+        connection.off('stateChange', onConnectionStateChange);
         connection.off(VoiceConnectionStatus.Destroyed, onDestroyed);
-        retired.abort();
+        clearReconnectTimer();
       }
     };
     if (!guildVoiceCoordinator.commit(guildId, reservation.token, sessionInfo)) {
@@ -245,7 +236,7 @@ export class VoiceSessionManager {
     }
     this.sessions.set(guildId, sessionInfo);
 
-    connection.on(VoiceConnectionStatus.Disconnected, onDisconnected);
+    connection.on('stateChange', onConnectionStateChange);
     connection.on(VoiceConnectionStatus.Destroyed, onDestroyed);
 
     onCreated?.(async () => {

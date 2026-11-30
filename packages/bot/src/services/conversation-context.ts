@@ -230,6 +230,9 @@ const CURRENT_STATUS_RECHECK =
 const TEXT_TASK_REQUEST =
   /^(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:translate|rewrite|paraphrase|proofread|edit|write|draft|compose|explain|define|compare|describe)\s+/i;
 
+const CURRENT_STATUS_EXPLANATION =
+  /^(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:explain|describe)\s+(?:the\s+)?(?:current|latest)\s+(?:(?:release|launch|version)\s+)?(?:status|availability|news)\b/i;
+
 export function isLinkedPageContextRequest(text: string): boolean {
   const urlPattern = /\bhttps?:\/\/\S+/gi;
   return (
@@ -286,8 +289,14 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
   if (CURRENT_STATUS_RECHECK.test(normalized)) {
     return !previousUserText || isCurrentStatusQuestion(previousUserText);
   }
-  if (TEXT_TASK_REQUEST.test(normalized) || isLinkedPageContextRequest(normalized)) return false;
+  const explainsStatus = CURRENT_STATUS_EXPLANATION.test(normalized);
+  if (
+    (TEXT_TASK_REQUEST.test(normalized) && !explainsStatus) ||
+    isLinkedPageContextRequest(normalized)
+  )
+    return false;
   if (hasHistoricalStatusReference(normalized)) return false;
+  if (explainsStatus) return true;
   const releaseSubject = IMPLICIT_RELEASE_STATUS.exec(normalized)?.[1]?.replace(
     RELEASE_SUBJECT_DETERMINER,
     ''

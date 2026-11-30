@@ -61,6 +61,22 @@ describe('url-context', () => {
     expect(hasUrlContextCandidate('Check https://example.com/docs please.')).toBe(true);
   });
 
+  test('fetches only authored URLs that survive prompt processing', async () => {
+    const fetchSpy = mock(
+      async () => new Response('A public fixture', { headers: { 'content-type': 'text/plain' } })
+    );
+    globalThis.fetch = fetchSpy as any;
+    const result = await fetchUrlContextBlock(
+      'Mentioned user https://example.com/display-name and https://example.com/authored',
+      {
+        authoredText: `Mentioned user <@${'1'.repeat(18)}> and https://example.com/authored but https://example.com/removed`,
+        maxUrls: 1
+      }
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(result.items.map(item => item.url)).toEqual(['https://example.com/authored']);
+  });
+
   test('extracts and formats URL context as untrusted reference data', async () => {
     globalThis.fetch = mock(async () => {
       return new Response(

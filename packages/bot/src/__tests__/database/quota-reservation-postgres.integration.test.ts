@@ -697,6 +697,8 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     );
     try {
       await client.query('BEGIN');
+      await client.query('DROP FUNCTION public.recover_voice_quota_start(TEXT, INTEGER)');
+      await client.query(migration);
       await client.query(migration);
       await client.query('ALTER FUNCTION public.recover_voice_quota_start(TEXT, INTEGER) STABLE');
       await expect(client.query(migration)).rejects.toThrow(
@@ -1115,8 +1117,10 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         CREATE ROLE silo_quota_backend_fixture NOLOGIN;
         CREATE ROLE silo_quota_monitor_fixture NOLOGIN;
         GRANT pg_read_all_data TO silo_quota_monitor_fixture;
-        GRANT USAGE ON SCHEMA public TO silo_quota_backend_fixture;
+        GRANT USAGE ON SCHEMA public, app_private TO silo_quota_backend_fixture;
         GRANT SELECT, UPDATE ON public.quota_usage_reservations TO silo_quota_backend_fixture;
+        GRANT EXECUTE ON FUNCTION app_private.has_legacy_image_release_receipt(text, timestamptz)
+          TO silo_quota_backend_fixture;
         GRANT EXECUTE ON FUNCTION
           public.commit_quota_usage(text, integer),
           public.mark_quota_usage_attempted(text),
@@ -1155,7 +1159,32 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         );
         await client.query(providerRecoveryMigration);
         await client.query(providerRecoveryMigration);
+        const visibilityMigration = readFileSync(
+          new URL(
+            '../../../../../supabase/migrations/20261130145900_scope_quota_receipt_visibility.sql',
+            import.meta.url
+          ),
+          'utf8'
+        );
+        await client.query(visibilityMigration);
+        await client.query(visibilityMigration);
+        const receiptRows = await client.query<{ idempotency_key: string; created_at: string }>(
+          `INSERT INTO app_private.image_rejection_reason_rewrite_receipts
+           SELECT idempotency_key, created_at FROM public.quota_usage_reservations
+           WHERE idempotency_key = ANY($1)
+           RETURNING idempotency_key, reservation_created_at::text AS created_at`,
+          [[key, otherKey]]
+        );
         await client.query('SET LOCAL ROLE silo_quota_backend_fixture');
+        for (const receipt of receiptRows.rows) {
+          const visible = await client.query(
+            'SELECT app_private.has_legacy_image_release_receipt($1, $2) AS visible',
+            [receipt.idempotency_key, receipt.created_at]
+          );
+          expect(visible.rows).toEqual([{ visible: receipt.idempotency_key === key }]);
+        }
+        const scopedStore = new AdminAdapter(connection);
+        expect(await scopedStore.settleAuthorizedProviderQuota(otherKey)).toBe('pending');
         expect((await client.query(sql)).rows).toEqual(expected);
         expect(
           (
@@ -1427,6 +1456,15 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         'utf8'
       );
       await pool.query(imageMigration);
+      await pool.query(
+        readFileSync(
+          new URL(
+            '../../../../../supabase/migrations/20261130145800_preserve_quota_recovery_lock_order.sql',
+            import.meta.url
+          ),
+          'utf8'
+        )
+      );
       const legacyRow = await pool.query(
         'SELECT attempted_at, reason, rejection_request_id FROM public.quota_usage_reservations WHERE idempotency_key=$1',
         [legacy]
@@ -1797,6 +1835,209 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       }
     }
   );
+
+  test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
+    'both migration runners reject historical quota replay with a tracked successor',
+    async () => {
+      const pool = await openPool();
+      const filenames = [
+        '20261129164803_guard_journaled_provider_quota_attempts.sql',
+        '20261129235900_confirm_quota_recovery.sql'
+      ];
+      const migrationScript = fileURLToPath(
+        new URL('../../../../../scripts/migrate.sh', import.meta.url)
+      );
+      const original = await pool.query(
+        'SELECT to_jsonb(m) AS row FROM public.schema_migrations m WHERE filename = ANY($1)',
+        [filenames]
+      );
+      const routines = () =>
+        pool.query(`
+        SELECT pg_get_functiondef('public.recover_unstarted_provider_quota(text)'::regprocedure) AS recover,
+          pg_get_functiondef('public.reconcile_expired_quota_reservations(integer)'::regprocedure) AS sweep,
+          pg_get_functiondef('app_private.has_legacy_image_release_receipt(text,timestamptz)'::regprocedure) AS receipt
+      `);
+      const before = (await routines()).rows;
+      try {
+        expect(original.rowCount).toBe(2);
+        for (const filename of filenames) {
+          await pool.query('DELETE FROM public.schema_migrations WHERE filename = $1', [filename]);
+          const shell = Bun.spawn(['/bin/bash', migrationScript, '--target', 'local'], {
+            env: {
+              PATH: process.env.PATH,
+              MIGRATE_ENV_FILE: '/dev/null',
+              LOCAL_DB_URL: localConnectionString()
+            },
+            stdout: 'ignore',
+            stderr: 'pipe'
+          });
+          const diagnostic = await new Response(shell.stderr).text();
+          expect(await shell.exited).toBe(1);
+          expect(diagnostic).toContain(`Cannot replay quota migration ${filename}`);
+          const adapter = new PostgresAdapter(localConnectionString(), {
+            maxConnections: 2,
+            ssl: false
+          });
+          try {
+            await expect(adapter.connect()).rejects.toThrow(
+              `Cannot replay quota migration ${filename}`
+            );
+          } finally {
+            await adapter.disconnect();
+          }
+          expect((await routines()).rows).toEqual(before);
+          await pool.query(
+            'INSERT INTO public.schema_migrations SELECT * FROM jsonb_populate_recordset(NULL::public.schema_migrations, $1::jsonb) ON CONFLICT (filename) DO NOTHING',
+            [JSON.stringify(original.rows.map(row => row.row))]
+          );
+        }
+      } finally {
+        await pool.query(
+          'INSERT INTO public.schema_migrations SELECT * FROM jsonb_populate_recordset(NULL::public.schema_migrations, $1::jsonb) ON CONFLICT (filename) DO NOTHING',
+          [JSON.stringify(original.rows.map(row => row.row))]
+        );
+        await pool.end();
+      }
+    }
+  );
+
+  test.each(['image', 'voice'] as const)(
+    '%s recovery locks the guild/day before any downstream row',
+    async kind => {
+      const pool = await openPool();
+      const locker = await pool.connect();
+      const recovery = await pool.connect();
+      const guildId = randomUUID();
+      const key = randomUUID();
+      const userId = 'recovery-member';
+      let finished: Promise<unknown> | undefined;
+      try {
+        await installFixture(pool, guildId, generousLimits);
+        await reserve(pool, {
+          key,
+          guildId,
+          userId,
+          resource: kind === 'voice' ? 'voice_minutes' : 'images',
+          requested: 1,
+          minimum: 1
+        });
+        await lifecycle(pool, 'mark_quota_usage_attempted', key);
+        await pool.query('DELETE FROM public.usage_tracking WHERE guild_id = $1', [guildId]);
+        if (kind === 'voice') {
+          await pool.query('DELETE FROM public.guild_daily_usage WHERE guild_id = $1', [guildId]);
+        }
+        const lockerPid = (await locker.query('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        const recoveryPid = (await recovery.query('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await locker.query('BEGIN');
+        await locker.query("SET LOCAL lock_timeout = '250ms'");
+        if (kind === 'voice') {
+          await locker.query(
+            `INSERT INTO public.guild_daily_usage (guild_id, usage_date)
+             SELECT guild_id, usage_date FROM public.quota_usage_reservations WHERE idempotency_key = $1`,
+            [key]
+          );
+        } else {
+          await locker.query(
+            'SELECT 1 FROM public.guild_daily_usage WHERE guild_id = $1 FOR UPDATE',
+            [guildId]
+          );
+        }
+        const outcome =
+          kind === 'voice'
+            ? recovery.query('SELECT public.recover_voice_quota_start($1, 1) AS recovered', [key])
+            : recovery.query(
+                "SELECT status FROM public.release_rejected_image_quota_usage($1, $2, $3, 404, 'model_not_found', 'request_fixture')",
+                [key, guildId, userId]
+              );
+        finished = outcome.catch(() => {});
+        let waiting = false;
+        for (let attempt = 0; attempt < 100 && !waiting; attempt++) {
+          const status = await pool.query<{ waiting: boolean }>(
+            'SELECT $1::int = ANY(pg_blocking_pids($2::int)) AS waiting',
+            [lockerPid, recoveryPid]
+          );
+          waiting = Boolean(status.rows[0]?.waiting);
+          if (!waiting) await Bun.sleep(5);
+        }
+        expect(waiting).toBe(true);
+        if (kind === 'voice') {
+          await locker.query(
+            'SELECT 1 FROM public.quota_usage_reservations WHERE idempotency_key = $1 FOR UPDATE NOWAIT',
+            [key]
+          );
+        } else {
+          await locker.query(
+            `INSERT INTO public.usage_tracking (guild_id, user_id, usage_date)
+             SELECT guild_id, user_id, usage_date FROM public.quota_usage_reservations
+             WHERE idempotency_key = $1
+             ON CONFLICT (guild_id, user_id, usage_date) DO NOTHING`,
+            [key]
+          );
+        }
+        await locker.query('COMMIT');
+        expect((await outcome).rows).toEqual(
+          kind === 'voice' ? [{ recovered: true }] : [{ status: 'released' }]
+        );
+      } finally {
+        await locker.query('ROLLBACK');
+        await finished;
+        locker.release();
+        recovery.release();
+        await cleanupFixtures(pool, [guildId]);
+        await pool.end();
+      }
+    }
+  );
+
+  test('repersists a provider outcome after the lease-loss settlement worker fails', async () => {
+    const pool = await openPool();
+    const directory = mkdtempSync(join(tmpdir(), 'silo-provider-lease-loss-'));
+    const journal = new ProviderQuotaJournal(
+      new AdminAdapter(pool),
+      'fixture-app',
+      async () => 'fixture-database',
+      directory
+    );
+    try {
+      await journal.prepare();
+      journal.beginStart('provider-lease-loss-fixture');
+      journal.authorizeStart('provider-lease-loss-fixture');
+      chmodSync(directory, 0o755);
+      expect(() => journal.recordActual('provider-lease-loss-fixture', 2)).toThrow(
+        'must be private'
+      );
+      const deferred = journal.finishOnLeaseLoss();
+      expect(deferred).toEqual([
+        { kind: 'actual', key: 'provider-lease-loss-fixture', actual_amount: 2 }
+      ]);
+      chmodSync(directory, 0o700);
+      const missingDatabase = new URL(localConnectionString());
+      missingDatabase.pathname = '/missing_disposable_database';
+      settleVoiceQuotaOnLeaseLoss(
+        { connectionString: missingDatabase.toString(), ssl: false },
+        [],
+        deferred,
+        deadline => journal.retryDeferredPersistenceOnLeaseLoss(deadline)
+      );
+      const journalPath = join(
+        directory,
+        readdirSync(directory).find(file => file.endsWith('.sqlite'))!
+      );
+      const db = openLocalQuotaJournal(journalPath);
+      try {
+        expect(db.query('SELECT key, actual_amount FROM measurements').all()).toEqual([
+          { key: 'provider-lease-loss-fixture', actual_amount: 2 }
+        ]);
+        expect(db.query('SELECT key FROM authorized_starts').all()).toEqual([]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      chmodSync(directory, 0o700);
+      rmSync(directory, { recursive: true, force: true });
+      await pool.end();
+    }
+  });
 
   test('replays pre-existing quota and managed-policy schema without losing data', async () => {
     const pool = await openPool();

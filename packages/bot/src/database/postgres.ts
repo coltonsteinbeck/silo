@@ -13,6 +13,21 @@ import {
   logger
 } from '@silo/core';
 
+const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
+  '20261125234019_settle_rejected_image_reservations.sql': [
+    '20261130145800_preserve_quota_recovery_lock_order.sql'
+  ],
+  '20261129164803_guard_journaled_provider_quota_attempts.sql': [
+    '20261129235900_confirm_quota_recovery.sql',
+    '20261130120000_preserve_quota_reservation_scope.sql',
+    '20261130125900_confirm_journaled_provider_release.sql'
+  ],
+  '20261129235900_confirm_quota_recovery.sql': [
+    '20261130120000_preserve_quota_reservation_scope.sql',
+    '20261130145900_scope_quota_receipt_visibility.sql'
+  ]
+};
+
 function isHostedPostgres(host: string): boolean {
   return Boolean(
     host && !host.startsWith('/') && /\.(?:supabase\.co|pooler\.supabase\.com)\.?$/i.test(host)
@@ -55,9 +70,12 @@ export function resolvePostgresTransport(
   // node-postgres accepts credentials with an empty authority host.
   const hostlessWithCredentials = /^(postgres(?:ql)?:\/\/[^/?#]*@)\//i;
   const hostless = hostlessWithCredentials.test(encoded);
-  const url = new URL(
-    hostless ? encoded.replace(hostlessWithCredentials, '$1silo.invalid/') : encoded
-  );
+  let url: URL;
+  try {
+    url = new URL(hostless ? encoded.replace(hostlessWithCredentials, '$1silo.invalid/') : encoded);
+  } catch {
+    throw new Error('Invalid PostgreSQL connection URL');
+  }
   const stringify = () => {
     const connection = url.toString();
     return hostless ? connection.replace('@silo.invalid/', '@/') : connection;
@@ -535,6 +553,14 @@ export class PostgresAdapter implements DatabaseAdapter {
           continue;
         }
 
+        const trackedSuccessor = QUOTA_REPLAY_SUCCESSORS[file]?.find(successor =>
+          appliedMigrations.has(successor)
+        );
+        if (trackedSuccessor) {
+          throw new Error(
+            `Cannot replay quota migration ${file} while ${trackedSuccessor} is still tracked`
+          );
+        }
         const filePath = join(migrationsDir, file);
         const sql = readFileSync(filePath, 'utf-8');
 

@@ -313,7 +313,7 @@ describe('patch-note release card', () => {
   test('groups nonempty sections and formats slash commands without dropping introductory text', () => {
     const embed = buildPatchNotesEmbed(
       'v2.1.0',
-      'A short introduction.\n\nAdded\n- Use /search for sources\n- Try `/draw`\nChanged:\n* Better replies\nFixed\n',
+      'A short introduction.\n\n**Added:**\n- Use /search for sources\n- Try `/draw`\nChanged:\n* Better replies\nFixed\n',
       releaseDate
     );
     expect(embed.title).toBe('Silo v2.1.0 is live');

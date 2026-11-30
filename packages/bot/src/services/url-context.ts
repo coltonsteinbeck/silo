@@ -42,6 +42,7 @@ interface EffectiveUrlPolicy {
 }
 
 interface FetchUrlContextOptions {
+  authoredText?: string;
   maxUrls?: number;
   maxCharsPerUrl?: number;
   timeoutMs?: number;
@@ -128,11 +129,11 @@ function buildEffectivePolicy(policy?: UrlPolicyOptions): EffectiveUrlPolicy {
   };
 }
 
-function extractUrls(text: string, maxUrls: number): string[] {
+function extractUrls(text: string, maxUrls: number, allowed?: ReadonlySet<string>): string[] {
   const matches = text.match(URL_PATTERN) || [];
   const normalized = matches
     .map(candidate => candidate.replace(/[),.;!?]+$/, ''))
-    .filter(Boolean)
+    .filter(url => url && (!allowed || allowed.has(url)))
     .slice(0, maxUrls);
   return [...new Set(normalized)];
 }
@@ -609,7 +610,11 @@ export async function fetchUrlContextBlock(
   const timeoutMs = options.timeoutMs ?? 2500;
   const policy = buildEffectivePolicy(options.policy);
 
-  const urls = extractUrls(text, maxUrls);
+  const authoredUrls =
+    options.authoredText === undefined
+      ? undefined
+      : new Set(extractUrls(options.authoredText, Infinity));
+  const urls = extractUrls(text, maxUrls, authoredUrls);
   if (urls.length === 0) {
     return { items: [], block: '' };
   }

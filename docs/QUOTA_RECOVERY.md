@@ -39,6 +39,8 @@ Keep `20261130125800_keep_quota_reservations_guild_scoped.sql` and its ledger en
 
 Both Silo migration runners execute the quota scope repair in the same transaction as any reapplication of `20261129192000_allow_backend_quota_identity_read.sql`. With another migration client, run the identity ACL SQL and then the quota scope repair SQL before committing the identity ACL ledger row in that same transaction. Verify that the backend can read the singleton identity and settle its own guild's reservations and that its access remains confined to its configured guilds.
 
+The migration runners reject selective replay of older quota routines while a newer definition is tracked. Reconcile the ledger with the installed routine definitions before replaying older migrations. In a reviewed schema downgrade, drain the journals and restore the intended routine versions and ledger rows together.
+
 ## Backend provisioning
 
 The conversation alias key and quota journal namespace depend on the database's singleton identity. Use the same namespace after restoring the database when the existing journal must be replayed.
@@ -55,6 +57,8 @@ GRANT EXECUTE ON FUNCTION public.release_unconfirmed_quota_admission(text) TO qu
 GRANT EXECUTE ON FUNCTION public.cancel_undispatched_quota_usage(text) TO quota_backend;
 GRANT USAGE ON SCHEMA app_private TO quota_backend;
 GRANT EXECUTE ON FUNCTION app_private.has_legacy_image_release_receipt(text, timestamptz) TO quota_backend;
+GRANT SELECT (idempotency_key, reservation_created_at)
+  ON TABLE app_private.image_rejection_reason_rewrite_receipts TO quota_backend;
 ```
 
 Provision the backend login's grants and row policies for the usage tables and quota routines. The quota identity and recovery grants leave the reservation scope defined by those policies. The migration removes only the two table-wide fallback policies. Custom policies and the existing service role policy continue to apply. A custom role that previously relied on a fallback needs an explicit reservation policy for its intended guild scope. Verify identity lookup, a reservation, and recovery using that login in a disposable database before using it to run Silo. If the identity migration reports public or API access, inspect the table and column grants and role memberships. Remove the unintended access through an operator-reviewed change before retrying.

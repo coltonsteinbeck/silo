@@ -233,15 +233,17 @@ export class VoiceQuotaJournal {
       return this.replaying;
     }
     const replay = async () => {
-      do {
-        this.replayRequested = false;
-        await this.replay(now);
-        now = Date.now();
-      } while (this.replayRequested && !this.closing);
+      try {
+        do {
+          this.replayRequested = false;
+          await this.replay(now);
+          now = Date.now();
+        } while (this.replayRequested && !this.closing);
+      } finally {
+        this.replaying = undefined;
+      }
     };
-    return (this.replaying = replay().finally(() => {
-      this.replaying = undefined;
-    }));
+    return (this.replaying = replay());
   }
 
   async drainOnShutdown(
@@ -470,9 +472,13 @@ export function settleVoiceQuotaOnLeaseLoss(
     'connectionString' | 'host' | 'port' | 'user' | 'password' | 'database' | 'ssl' | 'options'
   >,
   measurements: [string, number][],
-  providerOutcomes: TerminalQuotaOutcome[] = []
+  providerOutcomes: TerminalQuotaOutcome[] = [],
+  retryProviderPersistence?: (deadlineMs: number) => void
 ): void {
   if (!measurements.length && !providerOutcomes.length) return;
+  const retrySchedule = providerOutcomes.length ? retryProviderPersistence : undefined;
+  const deadlineMs = performance.now() + COMMIT_TIMEOUT_MS;
+  const settlementWindowMs = COMMIT_TIMEOUT_MS - (retrySchedule ? SHUTDOWN_JOURNAL_SWEEP_MS : 0);
   // Keep the bot event loop stopped until exit. The child can only settle quota.
   const driver = createRequire(import.meta.url).resolve('pg');
   const worker = `
@@ -494,7 +500,7 @@ export function settleVoiceQuotaOnLeaseLoss(
       const waves = Math.ceil(outcomes.length / slots);
       const attemptMs = Math.min(
         ${SHUTDOWN_SETTLEMENT_ATTEMPT_MS},
-        Math.max(1, Math.floor((${COMMIT_TIMEOUT_MS} - 1_000) / waves) - 1)
+        Math.max(1, Math.floor((${settlementWindowMs} - 1_000) / waves) - 1)
       );
       const pool = new pg.Pool({ ...config, max: slots, connectionTimeoutMillis: attemptMs });
       pool.on('error', () => {});
@@ -553,18 +559,24 @@ export function settleVoiceQuotaOnLeaseLoss(
       runLane(providerOutcomes, providerSlots)
     ]);
   `;
-  const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', worker], {
-    stdin: Buffer.from(JSON.stringify({ config, measurements, providerOutcomes })),
-    stdout: 'ignore',
-    stderr: 'ignore',
-    timeout: COMMIT_TIMEOUT_MS,
-    env: {
-      PATH: process.env.PATH,
-      SSL_CERT_FILE: process.env.SSL_CERT_FILE,
-      SSL_CERT_DIR: process.env.SSL_CERT_DIR,
-      NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
-      NODE_USE_SYSTEM_CA: process.env.NODE_USE_SYSTEM_CA
-    }
-  });
-  if (!result.success) logger.error('Quota settlement on lease loss could not be confirmed');
+  try {
+    const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', worker], {
+      stdin: Buffer.from(JSON.stringify({ config, measurements, providerOutcomes })),
+      stdout: 'ignore',
+      stderr: 'ignore',
+      timeout: settlementWindowMs,
+      env: {
+        PATH: process.env.PATH,
+        SSL_CERT_FILE: process.env.SSL_CERT_FILE,
+        SSL_CERT_DIR: process.env.SSL_CERT_DIR,
+        NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
+        NODE_USE_SYSTEM_CA: process.env.NODE_USE_SYSTEM_CA
+      }
+    });
+    if (!result.success) logger.error('Quota settlement on lease loss could not be confirmed');
+  } finally {
+    // Exact database settlement is idempotent if a recovered disk holds the
+    // same terminal outcome. Keep it available when that settlement failed.
+    retrySchedule?.(deadlineMs);
+  }
 }

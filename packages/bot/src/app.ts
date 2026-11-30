@@ -608,7 +608,8 @@ export async function startBot(): Promise<void> {
         settleVoiceQuotaOnLeaseLoss(
           getPostgresClientTarget(leaseClient),
           voiceMeasurements,
-          providerOutcomes
+          providerOutcomes,
+          deadline => providerQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(deadline)
         );
       } finally {
         process.exit(1);
@@ -798,7 +799,10 @@ export async function startBot(): Promise<void> {
       // This prevents the inactivity scheduler from evicting guilds that were
       // never registered (e.g. after a database reset or migration issue).
       try {
-        const syncResult = await guildManager.ensureGuildsRegistered();
+        const syncResult = await guildManager.ensureGuildsRegistered(
+          commandSyncMode === 'guild-only' ? joinedGuildIds : undefined,
+          commandShutdown.signal
+        );
         if (syncResult.synced > 0) {
           logger.info(
             `Guild sync: registered ${syncResult.synced} missing guild(s), ${syncResult.skipped} already registered`
@@ -1830,7 +1834,7 @@ export async function startBot(): Promise<void> {
 
           // Run history fetch and memory retrieval in parallel
           const urlContextPromise = (async () => {
-            if (!hasUrlContextCandidate(conversationContext.mergedUserContent)) {
+            if (!hasUrlContextCandidate(contentWithoutBotMention)) {
               return { items: [], block: '' };
             }
 
@@ -1855,6 +1859,7 @@ export async function startBot(): Promise<void> {
             }
 
             return fetchUrlContextBlock(conversationContext.mergedUserContent, {
+              authoredText: contentWithoutBotMention,
               maxUrls: 2,
               maxCharsPerUrl: 700,
               timeoutMs: 2500,

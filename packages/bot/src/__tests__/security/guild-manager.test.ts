@@ -4,7 +4,10 @@
  * Tests guild onboarding, waitlist, and eviction logic.
  */
 
-import { describe, test, expect, mock, beforeEach } from 'bun:test';
+import { describe, test, expect, mock, beforeEach, spyOn } from 'bun:test';
+import type { Client } from 'discord.js';
+import type { Pool } from 'pg';
+import { guildManager as productionGuildManager } from '../../security/guild-manager';
 
 // Mock the deploymentDetector
 const mockDeploymentConfig = {
@@ -170,4 +173,30 @@ describe('GuildManager', () => {
       expect(config.isSelfHosted).toBe(false);
     });
   });
+});
+
+test.each([false, true])('startup writes only the validated scope (aborted %s)', async aborted => {
+  const manager = new (
+    productionGuildManager.constructor as new () => typeof productionGuildManager
+  )();
+  const controller = new AbortController();
+  const read = Promise.withResolvers<{ rows: []; rowCount: 0 }>();
+  const query = mock(async (sql: string, _values?: unknown[]) =>
+    sql.trim().startsWith('SELECT') ? read.promise : { rows: [], rowCount: 1 }
+  );
+  const cache = new Map([['permitted-guild', { id: 'permitted-guild', name: 'Permitted' }]]);
+  const channel = spyOn(manager, 'findWarningChannel').mockResolvedValue(null);
+  manager.init({ query } as unknown as Pool, { guilds: { cache } } as unknown as Client);
+  try {
+    const pending = manager.ensureGuildsRegistered(['permitted-guild'], controller.signal);
+    cache.set('new-guild', { id: 'new-guild', name: 'New' });
+    if (aborted) controller.abort();
+    read.resolve({ rows: [], rowCount: 0 });
+    expect((await pending).synced).toBe(aborted ? 0 : 1);
+    expect(
+      query.mock.calls.filter(([sql]) => sql.includes('INSERT')).map(([, params]) => params?.[0])
+    ).toEqual(aborted ? [] : ['permitted-guild']);
+  } finally {
+    channel.mockRestore();
+  }
 });

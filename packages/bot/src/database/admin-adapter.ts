@@ -1619,7 +1619,7 @@ export class AdminAdapter {
 
   async settleAuthorizedProviderQuota(
     key: string
-  ): Promise<'settled' | 'pending' | 'missing' | 'unverified_image' | 'unexpected_resource'> {
+  ): Promise<'settled' | 'pending' | 'unverified_image' | 'unexpected_resource'> {
     const query = {
       text: `SELECT status, resource, reserved_amount, reported_actual_amount,
                     expires_at <= NOW() AS expired
@@ -1635,7 +1635,8 @@ export class AdminAdapter {
       expired: boolean;
     }>(query);
     const reservation = result.rows[0];
-    if (!reservation) return 'missing';
+    // A scoped login cannot distinguish an unreadable reservation from an absent one.
+    if (!reservation) return 'pending';
     if (reservation.status === 'released' || reservation.status === 'committed') return 'settled';
     if (!reservation.expired || reservation.status !== 'attempted') return 'pending';
     if (reservation.resource === 'voice_minutes') return 'unexpected_resource';

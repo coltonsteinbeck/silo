@@ -289,10 +289,13 @@ export class ProviderQuotaJournal {
     return [...this.deferred.values()];
   }
 
-  private persistDeferredToDisk(): void {
-    // Disk recovery is independent of PostgreSQL ownership and can save keys
-    // whose database settlement has not started. Rotate failures across sweeps.
-    const deadline = performance.now() + 20;
+  retryDeferredPersistenceOnLeaseLoss(deadline: number): void {
+    this.persistDeferredToDisk(deadline);
+  }
+
+  private persistDeferredToDisk(deadline = performance.now() + 20): void {
+    // Disk recovery is independent of PostgreSQL ownership. Rotate failures
+    // across sweeps so later outcomes also get a chance to reach the journal.
     for (const [key, row] of [...this.deferred]) {
       if (performance.now() >= deadline) break;
       try {

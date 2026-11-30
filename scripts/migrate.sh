@@ -464,6 +464,42 @@ if [ ${#PENDING_FILES[@]} -eq 0 ]; then
     exit 0
 fi
 
+assert_quota_replay_safe() {
+    local filename="$1"
+    local successor
+    local -a successors
+    case "$filename" in
+        20261125234019_settle_rejected_image_reservations.sql)
+            successors=(20261130145800_preserve_quota_recovery_lock_order.sql)
+            ;;
+        20261129164803_guard_journaled_provider_quota_attempts.sql)
+            successors=(
+                20261129235900_confirm_quota_recovery.sql
+                20261130120000_preserve_quota_reservation_scope.sql
+                20261130125900_confirm_journaled_provider_release.sql
+            )
+            ;;
+        20261129235900_confirm_quota_recovery.sql)
+            successors=(
+                20261130120000_preserve_quota_reservation_scope.sql
+                20261130145900_scope_quota_receipt_visibility.sql
+            )
+            ;;
+        *) return ;;
+    esac
+
+    for successor in "${successors[@]}"; do
+        if migration_is_applied "$successor" "$APPLIED_KEYS"; then
+            printf 'Cannot replay quota migration %s while %s is still tracked\n' "$filename" "$successor" >&2
+            return 1
+        fi
+    done
+}
+
+for migration in "${PENDING_FILES[@]}"; do
+    assert_quota_replay_safe "$(basename "$migration")"
+done
+
 for migration in "${PENDING_FILES[@]}"; do
     echo "Applying $(basename "$migration")..."
     apply_migration_with_tracking "$DB_URL" "$migration"

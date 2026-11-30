@@ -71,6 +71,38 @@ describe('Realtime GA session', () => {
     }
   });
 
+  test('requester audio cancels a greeting awaiting output approval', async () => {
+    const decision = Promise.withResolvers<boolean>();
+    const approve = mock(() => decision.promise);
+    const { session, internal, sent, event, delivered } = setup(approve);
+    internal.requestResponse(true);
+    const turnId = internal.pendingResponseToken;
+    event({
+      type: 'response.created',
+      response: { id: 'greeting', metadata: { turn_id: turnId } }
+    });
+    event({
+      type: 'response.output_audio.delta',
+      response_id: 'greeting',
+      delta: Buffer.alloc(2).toString('base64')
+    });
+    const finished = internal.finishVoiceResponse({
+      id: 'greeting',
+      status: 'completed',
+      output: [{ id: 'greeting-item', type: 'message', content: [{ transcript: 'Hello' }] }]
+    });
+    expect(approve).toHaveBeenCalledTimes(1);
+    session.sendAudio(Buffer.alloc(2));
+    expect(sent.slice(-2).map(message => message.type)).toEqual([
+      'response.cancel',
+      'input_audio_buffer.append'
+    ]);
+    decision.resolve(true);
+    await finished;
+    expect(delivered).not.toHaveBeenCalled();
+    await session.disconnect();
+  });
+
   test.each(['stale', 'empty'])('deletes %s unapproved input from provider history', async kind => {
     const { session, internal, sent, event } = setup();
     internal.latestInputItemId = 'current';

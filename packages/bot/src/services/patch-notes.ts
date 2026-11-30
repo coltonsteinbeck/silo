@@ -8,7 +8,7 @@ const snowflake = /^[0-9]{15,22}$/;
 const tokenPattern = /^[A-Za-z0-9._-]{20,200}$/;
 const webhookName = 'Silo Patch Notes';
 const releaseColor = 0x5865f2;
-const sectionHeading = /^(?:\*\*)?(added|changed|fixed)(?:\*\*)?:?$/i;
+const sectionHeading = /^(?:\*\*(added|changed|fixed):?\*\*:?|(added|changed|fixed):?)$/i;
 
 function formatCommands(value: string): string {
   return value
@@ -25,7 +25,8 @@ function formatNotes(notes: string): string {
   const sections: { heading?: string; lines: string[] }[] = [{ lines: [] }];
   for (const raw of notes.trim().split(/\r?\n/)) {
     const line = raw.trim();
-    const heading = line.match(sectionHeading)?.[1];
+    const match = line.match(sectionHeading);
+    const heading = match?.[1] ?? match?.[2];
     if (heading) {
       sections.push({
         heading: heading[0]!.toUpperCase() + heading.slice(1).toLowerCase(),

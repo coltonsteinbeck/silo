@@ -100,6 +100,11 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Did it Launch Before Windows Launched?')).toBe(false);
     expect(isCurrentStatusQuestion('Has Product X launched?')).toBe(true);
     expect(isCurrentStatusQuestion('Has iOS 18 been released?')).toBe(true);
+    expect(isCurrentStatusQuestion('Explain the current release status of Product X.')).toBe(true);
+    expect(isCurrentStatusQuestion('Describe the latest availability of Product X.')).toBe(true);
+    expect(isCurrentStatusQuestion('Translate the current release status into French.')).toBe(
+      false
+    );
     expect(isCurrentStatusQuestion('Has macOS been released?')).toBe(true);
     expect(isCurrentStatusQuestion('Has eBay 2 been released?')).toBe(true);
     expect(isCurrentStatusQuestion('Is the mutex for iOS 18 released?')).toBe(false);

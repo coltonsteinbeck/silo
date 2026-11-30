@@ -6,6 +6,16 @@ import {
   resolvePostgresTransport
 } from '../../database/postgres';
 
+test('rejects malformed connection URLs without logging their credentials', () => {
+  try {
+    resolvePostgresTransport('postgresql://fixture:synthetic-password@[invalid-host/silo');
+    throw new Error('Malformed URL was accepted');
+  } catch (error) {
+    expect((error as Error).message).toBe('Invalid PostgreSQL connection URL');
+    expect(String(error)).not.toContain('synthetic-password');
+  }
+});
+
 test('requires verification for the effective host and checks the effective lease port', () => {
   const transport = resolvePostgresTransport('postgresql:///silo?port=6543', false, {
     PGHOST: 'db.example.pooler.supabase.com'

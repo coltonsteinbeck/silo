@@ -38,7 +38,7 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
           endpoint,
           token: 'fixture-token'
         });
-      const stateUpdate = (sessionId = 'fixture-session', target = channelId) =>
+      const stateUpdate = (sessionId = 'fixture-session', target: string | null = channelId) =>
         voiceAdapter.onVoiceStateUpdate({
           guild_id: guildId,
           channel_id: target,
@@ -189,6 +189,13 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       expect(connection.state).toMatchObject({
         networking: { state: { connectionOptions: { sessionId: 'state-first-session' } } }
       });
+      const lastConnectionState = getVoiceConnection(guildId)?.state;
+      if (lastConnectionState?.status !== VoiceConnectionStatus.Connecting)
+        throw new Error('Expected a completed handshake');
+      connection.state = { ...lastConnectionState, status: VoiceConnectionStatus.Ready };
+      expect(isVoiceReadyInChannel(connection, '8')).toBe(true);
+      stateUpdate('state-first-session', null);
+      expect(isVoiceReadyInChannel(connection, '8')).toBe(false);
     } finally {
       openSocket.mockRestore();
       connection.destroy();

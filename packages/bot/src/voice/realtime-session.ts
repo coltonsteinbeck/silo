@@ -59,6 +59,7 @@ export class RealtimeSession {
   private turnVersion = 0;
   private sentUserAudio = false;
   private pendingResponseToken: string | null = null;
+  private greetingResponseToken: string | null = null;
   private latestInputItemId: string | null = null;
   private lastTranscriptItemId: string | null = null;
   private playbackItem: { id: string; startedAt: number; durationMs: number } | null = null;
@@ -316,6 +317,13 @@ export class RealtimeSession {
    * Audio should be PCM16, 24kHz, mono
    */
   sendAudio(audio: Buffer): void {
+    if (
+      !this.sentUserAudio &&
+      this.greetingResponseToken &&
+      this.greetingResponseToken === this.pendingResponseToken
+    ) {
+      this.interruptPlayback();
+    }
     this.sentUserAudio = true;
     const base64Audio = audio.toString('base64');
     this.send({
@@ -356,8 +364,9 @@ export class RealtimeSession {
     );
   }
 
-  private requestResponse(): void {
+  private requestResponse(isGreeting = false): void {
     this.pendingResponseToken = String(++this.turnVersion);
+    this.greetingResponseToken = isGreeting ? this.pendingResponseToken : null;
     this.traceStage('response_requested');
     this.send({
       type: 'response.create',
@@ -435,7 +444,7 @@ export class RealtimeSession {
       }
     });
 
-    this.requestResponse();
+    this.requestResponse(isGreeting);
   }
 
   private async handleVoiceTranscript(transcript: string, itemId: string): Promise<void> {
@@ -600,6 +609,7 @@ export class RealtimeSession {
   private interruptPlayback(): void {
     this.turnVersion++;
     this.pendingResponseToken = null;
+    this.greetingResponseToken = null;
     this.outputGate.cancel();
     if (this.playbackItem && this.isPlaying) {
       this.send({

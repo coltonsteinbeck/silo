@@ -19,6 +19,12 @@ const connection = () =>
     })
   });
 
+function changeState(value: ReturnType<typeof connection>, status: VoiceConnectionStatus): void {
+  const previous = value.state;
+  value.state = { status };
+  value.emit('stateChange', previous, value.state);
+}
+
 describe('VoiceSessionManager guild voice coordination', () => {
   beforeEach(() => guildVoiceCoordinator.clear());
   afterEach(() => guildVoiceCoordinator.clear());
@@ -147,33 +153,70 @@ describe('VoiceSessionManager guild voice coordination', () => {
     expect(created.destroy).toHaveBeenCalledTimes(1);
   });
 
-  test('reusing a connection retires the previous reconnect listeners and waits', async () => {
+  test('reusing a connection retires the previous reconnect listeners and deadline', async () => {
     const reused = connection();
-    const waiting = Promise.withResolvers<void>();
-    const manager = new VoiceSessionManager({
-      joinVoice: mock(() => reused) as never,
-      waitForState: async (value, status) => {
-        if (status !== VoiceConnectionStatus.Ready) {
-          await waiting.promise;
-          throw new Error('reconnect timed out');
-        }
-        return value;
-      }
-    });
+    const manager = new VoiceSessionManager(
+      { joinVoice: mock(() => reused) as never, waitForState: async value => value },
+      15
+    );
     await manager.joinChannel(channel as never);
-    const oldDisconnect = reused.listeners(VoiceConnectionStatus.Disconnected)[0]!;
-    const pending = oldDisconnect();
+    const oldStateChanged = reused.listeners('stateChange').at(-1)!;
+    changeState(reused, VoiceConnectionStatus.Disconnected);
     await manager.leaveGuild('guild');
-    expect(reused.listenerCount(VoiceConnectionStatus.Disconnected)).toBe(0);
+    expect(reused.listenerCount('stateChange')).toBe(1);
     expect(reused.listenerCount(VoiceConnectionStatus.Destroyed)).toBe(0);
     reused.state.status = VoiceConnectionStatus.Ready;
     await manager.joinChannel(channel as never);
-    waiting.resolve();
-    await pending;
+    oldStateChanged();
+    await Bun.sleep(30);
     expect(manager.hasSession('guild')).toBe(true);
-    expect(reused.listenerCount(VoiceConnectionStatus.Disconnected)).toBe(1);
+    expect(reused.listenerCount('stateChange')).toBe(2);
     expect(reused.listenerCount(VoiceConnectionStatus.Destroyed)).toBe(1);
     expect(reused.listenerCount('error')).toBe(1);
+    await manager.leaveGuild('guild');
+  });
+
+  test.each([VoiceConnectionStatus.Disconnected, VoiceConnectionStatus.Connecting])(
+    'a stalled reconnect from %s stops and settles the active speaker',
+    async firstState => {
+      const created = connection();
+      const disconnect = mock(async () => 0);
+      const onEnd = mock(async (_elapsedMs: number) => {});
+      const manager = new VoiceSessionManager(
+        {
+          joinVoice: mock(() => created) as never,
+          waitForState: async value => value,
+          createRealtimeSession: () =>
+            ({
+              connect: async () => {},
+              disconnect,
+              attachConnection: mock()
+            }) as never
+        },
+        15
+      );
+      await manager.joinChannel(channel as never);
+      await manager.startSpeaking('guild', 'speaker', 'fixture', { onEnd });
+      changeState(created, firstState);
+      changeState(created, VoiceConnectionStatus.Connecting);
+      await Bun.sleep(35);
+      expect(manager.hasSession('guild')).toBe(false);
+      expect(onEnd).toHaveBeenCalledTimes(1);
+      expect(disconnect).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test('readiness within the reconnect grace keeps the active voice session', async () => {
+    const created = connection();
+    const manager = new VoiceSessionManager(
+      { joinVoice: mock(() => created) as never, waitForState: async value => value },
+      15
+    );
+    await manager.joinChannel(channel as never);
+    changeState(created, VoiceConnectionStatus.Connecting);
+    changeState(created, VoiceConnectionStatus.Ready);
+    await Bun.sleep(30);
+    expect(manager.hasSession('guild')).toBe(true);
     await manager.leaveGuild('guild');
   });
 
