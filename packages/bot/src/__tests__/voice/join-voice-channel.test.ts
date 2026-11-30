@@ -171,7 +171,7 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       connection.rejoin({ channelId: '7', selfDeaf: true, selfMute: false });
       stateUpdate('stale-attempt-session', '7');
       serverUpdate(null);
-      expect(connection.state.status).toBe(VoiceConnectionStatus.Disconnected);
+      expect(connection.state).toHaveProperty('status', VoiceConnectionStatus.Disconnected);
       connection.rejoin({ channelId: '7', selfDeaf: true, selfMute: false });
       serverUpdate('fresh-attempt.example.invalid');
       expect(openSocket).toHaveBeenCalledTimes(9);
