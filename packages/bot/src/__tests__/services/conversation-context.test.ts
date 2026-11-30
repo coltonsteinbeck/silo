@@ -78,6 +78,12 @@ describe('conversation-context', () => {
       isCurrentStatusQuestion('Is the lock used by Threads of Time (the game) released?')
     ).toBe(false);
     expect(isCurrentStatusQuestion('Is Threads of Time (the game) out now?')).toBe(true);
+    expect(isCurrentStatusQuestion('Has threads of fate (video game) released?')).toBe(true);
+    expect(isCurrentStatusQuestion('Has THREADS OF FATE (Video Game) released?')).toBe(true);
+    expect(isCurrentStatusQuestion('Has threads after dark (the Game) released?')).toBe(true);
+    expect(
+      isCurrentStatusQuestion('Is the lock held by THREADS OF FATE (Video Game) released?')
+    ).toBe(false);
     expect(isCurrentStatusQuestion('Is the thread for the mobile app released?')).toBe(false);
     expect(isCurrentStatusQuestion('Is the game released?')).toBe(true);
     expect(isCurrentStatusQuestion('Is the Life After Death app supported?')).toBe(true);

@@ -211,7 +211,9 @@ const CODE_LIFECYCLE_SUBJECT =
 const RELEASE_SUBJECT_CATEGORY =
   /\b(?:games?|expansions?|films?|movies?|albums?|updates?|patches?|trailers?)\b/i;
 const QUALIFIED_PRODUCT_TITLE =
-  /^[A-Z][\w.+-]*(?:\s+(?:[A-Z0-9][\w.+-]*|and|as|at|by|for|from|in|of|on|or|the|to|with))*\s+\((?:(?:the|an?)\s+)?([a-z]+(?:\s+[a-z]+){0,2})\)$/u;
+  /^([\p{L}\p{N}][\p{L}\p{N}.'+-]*(?:\s+[\p{L}\p{N}][\p{L}\p{N}.'+-]*)*)\s+\((?:(?:the|an?)\s+)?([a-z]+(?:\s+[a-z]+){0,2})\)$/iu;
+const QUALIFIED_TITLE_DEPENDENCY =
+  /\b(?:(?:used|held|owned|managed|required|created|allocated|acquired|reserved|shared|running|needed)\s+(?:by|for|in|on|within|with|to|from)|(?:for|by|in|with|from)\s+(?:the|a|an|this|that|these|those|my|our|your))\b/i;
 const LIFECYCLE_SUBJECT_MODIFIER =
   /\s+(?:used|held|owned|managed|required|for|from|in|by|within|during|of|that|which|with|while|when|using)\b/i;
 const EARLIER_RELEASE_PREDICATE = /\s+(?:releas(?:e|ed)|launch(?:ed)?|available|out|supported)\b/i;
@@ -239,6 +241,20 @@ export function isCurrentDateQuestion(text: string): boolean {
   return CURRENT_DATE_QUESTION.test(text.replace(/\s+/g, ' ').trim());
 }
 
+function isReleaseProductCategory(subject: string): boolean {
+  return PRODUCT_SUPPORT_SUBJECT.test(subject) || RELEASE_SUBJECT_CATEGORY.test(subject);
+}
+
+function isQualifiedProductTitle(subject: string): boolean {
+  const [, title, category] = QUALIFIED_PRODUCT_TITLE.exec(subject) ?? [];
+  return Boolean(
+    title &&
+    category &&
+    isReleaseProductCategory(category) &&
+    !QUALIFIED_TITLE_DEPENDENCY.test(title)
+  );
+}
+
 export function hasHistoricalStatusReference(text: string): boolean {
   // Ignore title words only within the subject before any release predicate.
   const support = PRODUCT_SUPPORT_QUESTION.exec(text);
@@ -249,7 +265,9 @@ export function hasHistoricalStatusReference(text: string): boolean {
   const comparisonText = subject
     ? text.replace(
         subject,
-        subject.replace(/\b[A-Z][\w.-]*\s+(?:Before|After)\s+[A-Z][\w.-]*\b/g, '')
+        isQualifiedProductTitle(subject)
+          ? ''
+          : subject.replace(/\b[A-Z][\w.-]*\s+(?:Before|After)\s+[A-Z][\w.-]*\b/g, '')
       )
     : text;
   return (
@@ -274,12 +292,7 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
   );
   if (releaseSubject) {
     const subjectHead = releaseSubject.split(LIFECYCLE_SUBJECT_MODIFIER, 1)[0] ?? releaseSubject;
-    const titleCategory = QUALIFIED_PRODUCT_TITLE.exec(releaseSubject)?.[1] ?? '';
-    const productSubject = subjectHead + ' ' + titleCategory;
-    if (
-      PRODUCT_SUPPORT_SUBJECT.test(productSubject) ||
-      RELEASE_SUBJECT_CATEGORY.test(productSubject)
-    ) {
+    if (isReleaseProductCategory(subjectHead) || isQualifiedProductTitle(releaseSubject)) {
       return true;
     }
     if (CODE_LIFECYCLE_SUBJECT.test(subjectHead)) return false;
