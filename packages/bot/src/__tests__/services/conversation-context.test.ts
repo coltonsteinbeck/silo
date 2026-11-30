@@ -73,6 +73,10 @@ describe('conversation-context', () => {
     ).toBe(false);
     expect(isCurrentStatusQuestion('Is the mutex released?')).toBe(false);
     expect(isCurrentStatusQuestion('Is the write lock released yet?')).toBe(false);
+    expect(isCurrentStatusQuestion('Is the Threads app available now?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is the movie out?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is the film out?')).toBe(true);
+    expect(isCurrentStatusQuestion('Did it Launch Before Windows Launched?')).toBe(false);
     expect(isCurrentStatusQuestion('Has Product X launched?')).toBe(true);
     expect(isCurrentStatusQuestion('Is Product X available now?')).toBe(true);
     expect(isCurrentStatusQuestion('Is Adobe After Effects available?')).toBe(true);

@@ -208,6 +208,9 @@ const IMPLICIT_RELEASE_STATUS =
   /^(?:has|have|is|are|did)\s+(.{1,180}?)\s+(?:releas(?:e|ed)|launch(?:ed)?|out|available)(?:\s+(?:yet|already|now))?[?.!]*$/i;
 const CODE_LIFECYCLE_SUBJECT =
   /^(?:(?:read|write|shared|exclusive|async|database)\s+)*(?:mutex|locks?|semaphores?|latches|threads?|process(?:es)?|transactions?|sockets?|memory|resources?)(?:\s|$)/i;
+const RELEASE_SUBJECT_CATEGORY =
+  /\b(?:games?|expansions?|films?|movies?|albums?|updates?|patches?|trailers?)\b/i;
+const EARLIER_RELEASE_PREDICATE = /\s+(?:releas(?:e|ed)|launch(?:ed)?|available|out|supported)\b/i;
 const NAMED_RELEASE_SUBJECT = /\b[A-Z][\w.+-]+\b/;
 const RELEASE_SUBJECT_DETERMINER = /^(?:(?:the|a|an|this|that|these|those|our|my|your)\s+)+/i;
 const PRODUCT_SUPPORT_QUESTION =
@@ -233,8 +236,14 @@ export function isCurrentDateQuestion(text: string): boolean {
 }
 
 export function hasHistoricalStatusReference(text: string): boolean {
-  // Capitalized Before and After inside a named product are part of the subject.
-  const comparisonText = text.replace(/\b[A-Z][\w.-]*\s+(?:Before|After)\s+[A-Z][\w.-]*\b/g, '');
+  // Ignore title words only within the subject before any release predicate.
+  const subject = IMPLICIT_RELEASE_STATUS.exec(text)?.[1]?.split(EARLIER_RELEASE_PREDICATE, 1)[0];
+  const comparisonText = subject
+    ? text.replace(
+        subject,
+        subject.replace(/\b[A-Z][\w.-]*\s+(?:Before|After)\s+[A-Z][\w.-]*\b/g, '')
+      )
+    : text;
   return (
     (/\b(?:in|during|back in|from)\s+(?:19|20)\d{2}\b/i.test(text) &&
       (/^(?:what|which|when)\s+(?:was|were|did)\b/i.test(text) ||
@@ -255,15 +264,17 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
     RELEASE_SUBJECT_DETERMINER,
     ''
   );
-  if (releaseSubject && CODE_LIFECYCLE_SUBJECT.test(releaseSubject)) return false;
+  if (releaseSubject) {
+    if (
+      PRODUCT_SUPPORT_SUBJECT.test(releaseSubject) ||
+      RELEASE_SUBJECT_CATEGORY.test(releaseSubject)
+    )
+      return true;
+    if (CODE_LIFECYCLE_SUBJECT.test(releaseSubject)) return false;
+  }
   return (
     (CURRENT_STATUS_CUE.test(normalized) && CURRENT_STATUS_SUBJECT.test(normalized)) ||
-    (releaseSubject !== undefined &&
-      (PRODUCT_SUPPORT_SUBJECT.test(releaseSubject) ||
-        /\b(?:games?|expansions?|films?|albums?|updates?|patches?|trailers?)\b/i.test(
-          releaseSubject
-        ) ||
-        NAMED_RELEASE_SUBJECT.test(releaseSubject))) ||
+    (releaseSubject !== undefined && NAMED_RELEASE_SUBJECT.test(releaseSubject)) ||
     (PRODUCT_SUPPORT_QUESTION.test(normalized) &&
       (PRODUCT_SUPPORT_SUBJECT.test(normalized) || VERSIONED_PRODUCT_NAME.test(normalized)))
   );

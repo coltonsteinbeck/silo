@@ -150,6 +150,7 @@ describe('bounded current-status search', () => {
     expect(
       currentStatusSearchQuery('Did it launch before Product Y launched?', [topic])
     ).toBeNull();
+    expect(currentStatusSearchQuery('Was It Released Before Windows?', [topic])).toBeNull();
     expect(currentStatusSearchQuery('Has Product X launched already?', [])).toBe(
       'Has Product X launched already?'
     );
