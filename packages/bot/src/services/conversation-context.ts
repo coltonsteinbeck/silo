@@ -305,16 +305,19 @@ export function hasHistoricalStatusReference(text: string): boolean {
   const dates = [...years, ...text.matchAll(HISTORICAL_RELATIVE_PERIOD)];
   const afterDate = (date: RegExpMatchArray) => text.slice((date.index ?? 0) + date[0].length);
   const isEventDate = (date: RegExpMatchArray) => {
-    const suffix = afterDate(date);
+    const suffix = afterDate(date).replace(/^\s*,\s*if any\s*,/i, '');
     return !STATUS_PREDICATE_AFTER_DATE.test(suffix) && !CURRENT_TIME_CUE.test(suffix);
   };
   const hasHistoricalCutoff = dates.some(date => {
     const prefix = text.slice(0, date.index ?? 0);
     if (!/^as of\b/i.test(date[0]) && !/\bas of\s*$/i.test(prefix)) return false;
     // A comma can introduce a separate qualifier after a question's cutoff.
+    const suffix = afterDate(date);
     return (
       isEventDate(date) ||
-      (/^(?:what|which|when|where|how)\b/i.test(prefix) && /^\s*,/.test(afterDate(date)))
+      (/^(?:what|which|when|where|how)\b/i.test(prefix) &&
+        /^\s*,\s*(?:available|supported)\b/i.test(suffix) &&
+        !CURRENT_TIME_CUE.test(suffix))
     );
   });
   return (

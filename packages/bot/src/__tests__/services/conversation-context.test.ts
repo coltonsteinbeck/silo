@@ -149,6 +149,14 @@ describe('conversation-context', () => {
         'What was the latest version of Product X as of 2020, available for Linux?'
       )
     ).toBe(false);
+    expect(
+      isCurrentStatusQuestion(
+        'Which versions available as of 2020, if any, still receive updates today?'
+      )
+    ).toBe(true);
+    expect(
+      isCurrentStatusQuestion('Which versions available as of 2020, if any, still receive updates?')
+    ).toBe(true);
     expect(isCurrentStatusQuestion('Is Adobe After Effects available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 still supported?')).toBe(true);
