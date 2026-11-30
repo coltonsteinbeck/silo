@@ -80,8 +80,42 @@ describe('QuotaReservationReconciler', () => {
       getQuotaReservationBacklog
     } as any);
     await reconciler.runOnce();
-    expect(reconcileQuotaUsageReservations).toHaveBeenCalledWith(100);
+    expect(reconcileQuotaUsageReservations).toHaveBeenCalledWith(100, {
+      guildId: undefined,
+      after: undefined
+    });
     expect(getQuotaReservationBacklog).toHaveBeenCalledTimes(1);
+  });
+
+  test('scopes both database calls and wraps its search after the last page', async () => {
+    const cursor = { expiry: '2000-01-01 00:00:00.000123+00', key: 'fixture-key' };
+    const empty = { processed: 0, committed: 0, released: 0, failed: 0 };
+    const settle = mock(
+      async (): Promise<typeof empty & { cursor?: typeof cursor }> => empty
+    ).mockResolvedValueOnce({ ...empty, cursor });
+    const backlog = mock(async () => ({
+      reserved: 0,
+      attempted: 0,
+      staleAttempted: 0,
+      oldestAttemptedSeconds: 0
+    }));
+    const reconciler = new QuotaReservationReconciler(
+      {
+        reconcileQuotaUsageReservations: settle,
+        getQuotaReservationBacklog: backlog
+      },
+      'fixture-guild'
+    );
+
+    await reconciler.runOnce();
+    await reconciler.runOnce();
+    await reconciler.runOnce();
+
+    expect(settle).toHaveBeenNthCalledWith(1, 100, { guildId: 'fixture-guild', after: undefined });
+    expect(settle).toHaveBeenNthCalledWith(2, 100, { guildId: 'fixture-guild', after: cursor });
+    expect(settle).toHaveBeenNthCalledWith(3, 100, { guildId: 'fixture-guild', after: undefined });
+    expect(backlog).toHaveBeenCalledTimes(3);
+    expect(backlog).toHaveBeenCalledWith('fixture-guild');
   });
 
   test('does not overlap batches', async () => {

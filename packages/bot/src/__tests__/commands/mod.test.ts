@@ -5,7 +5,7 @@
  */
 
 import { describe, test, expect, mock, beforeEach } from 'bun:test';
-import { GuildMember, TextChannel } from 'discord.js';
+import { GuildMember, PermissionFlagsBits, PermissionsBitField, TextChannel } from 'discord.js';
 import {
   createMockInteraction,
   createMockAdminAdapter,
@@ -139,69 +139,77 @@ describe('ModCommand', () => {
       });
     });
 
-    test.each(['requester denied', 'bot missing', 'bot denied', 'allowed', 'requester revoked'])(
-      'checks both Discord permissions before purging: %s',
-      async outcome => {
-        mockPermissions.canModerate = mock(async () => true);
-        mockAdminDb.logModAction = mock();
-        mockAdminDb.logAction = mock();
-        const member = Object.create(GuildMember.prototype);
-        const messages = [{ id: 'message-1' }, { id: 'message-2' }];
-        let requesterAllowed = outcome !== 'requester denied';
-        const fetch = mock(async () => {
-          if (outcome === 'requester revoked') requesterAllowed = false;
-          return messages;
-        });
-        const bulkDelete = mock(async () => ({ size: 2 }));
-        const channel = Object.create(TextChannel.prototype, {
-          id: { value: 'channel' },
-          permissionsFor: {
-            value: (subject: unknown) => ({
-              has: () =>
-                subject === member || typeof subject === 'string'
-                  ? requesterAllowed
-                  : outcome === 'allowed' || outcome === 'requester revoked'
-            })
-          },
-          messages: { value: { fetch } },
-          bulkDelete: { value: bulkDelete }
-        });
-        const interaction = Object.assign(
-          createMockInteraction({ member, options: { subcommand: 'purge', count: 2 } }),
-          { channel, guild: { members: { me: outcome === 'bot missing' ? null : {} } } }
+    test.each([
+      'requester denied',
+      'bot missing',
+      'bot denied',
+      'allowed',
+      'requester revoked',
+      'channel visibility revoked'
+    ])('checks both Discord permissions before purging: %s', async outcome => {
+      mockPermissions.canModerate = mock(async () => true);
+      mockAdminDb.logModAction = mock();
+      mockAdminDb.logAction = mock();
+      const member = Object.create(GuildMember.prototype);
+      const messages = [{ id: 'message-1' }, { id: 'message-2' }];
+      const fullPermissions = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ManageMessages];
+      let requesterPermissions = new PermissionsBitField(
+        outcome === 'requester denied' ? [] : fullPermissions
+      );
+      const fetch = mock(async () => {
+        if (outcome === 'requester revoked') requesterPermissions = new PermissionsBitField();
+        if (outcome === 'channel visibility revoked') {
+          requesterPermissions = new PermissionsBitField(PermissionFlagsBits.ManageMessages);
+        }
+        return messages;
+      });
+      const bulkDelete = mock(async () => ({ size: 2 }));
+      const channel = Object.create(TextChannel.prototype, {
+        id: { value: 'channel' },
+        permissionsFor: {
+          value: (subject: unknown) =>
+            subject === member || typeof subject === 'string'
+              ? requesterPermissions
+              : new PermissionsBitField(outcome === 'bot denied' ? [] : fullPermissions)
+        },
+        messages: { value: { fetch } },
+        bulkDelete: { value: bulkDelete }
+      });
+      const interaction = Object.assign(
+        createMockInteraction({ member, options: { subcommand: 'purge', count: 2 } }),
+        { channel, guild: { members: { me: outcome === 'bot missing' ? null : {} } } }
+      );
+      await command.execute(interaction as never);
+      if (outcome === 'allowed') {
+        expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+        expect(fetch).toHaveBeenCalledWith({ limit: 2 });
+        expect(bulkDelete).toHaveBeenCalledWith(messages, true);
+        expect(mockAdminDb.logModAction).toHaveBeenCalledWith(
+          expect.objectContaining({ actionType: 'purge', messageCount: 2 })
         );
-        await command.execute(interaction as never);
-        if (outcome === 'allowed') {
-          expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
-          expect(fetch).toHaveBeenCalledWith({ limit: 2 });
-          expect(bulkDelete).toHaveBeenCalledWith(messages, true);
-          expect(mockAdminDb.logModAction).toHaveBeenCalledWith(
-            expect.objectContaining({ actionType: 'purge', messageCount: 2 })
-          );
-          return;
-        }
-        if (outcome === 'requester revoked') {
-          expect(fetch).toHaveBeenCalled();
-          expect(bulkDelete).not.toHaveBeenCalled();
-          expect(interaction.editReply).toHaveBeenCalledWith({
-            content: 'You need permission to manage messages in this channel.'
-          });
-          return;
-        }
-        expect(interaction._getReplies()[0]).toMatchObject({
-          content:
-            outcome === 'requester denied'
-              ? 'You need permission to manage messages in this channel.'
-              : 'I do not have permission to manage messages in this channel.',
-          ephemeral: true
-        });
-        expect(interaction.deferReply).not.toHaveBeenCalled();
-        expect(fetch).not.toHaveBeenCalled();
-        expect(bulkDelete).not.toHaveBeenCalled();
-        expect(mockAdminDb.logModAction).not.toHaveBeenCalled();
-        expect(mockAdminDb.logAction).not.toHaveBeenCalled();
+        return;
       }
-    );
+      if (outcome === 'requester revoked' || outcome === 'channel visibility revoked') {
+        expect(fetch).toHaveBeenCalled();
+        expect(bulkDelete).not.toHaveBeenCalled();
+        expect(interaction.editReply).toHaveBeenCalledWith({
+          content: 'You need permission to manage messages in this channel.'
+        });
+        return;
+      }
+      expect(interaction._getReplies()[0]).toMatchObject({
+        content:
+          outcome === 'requester denied'
+            ? 'You need permission to manage messages in this channel.'
+            : 'I do not have permission to manage messages in this channel.',
+        ephemeral: true
+      });
+      expect(interaction.deferReply).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(bulkDelete).not.toHaveBeenCalled();
+      expect(mockAdminDb.logModAction).not.toHaveBeenCalled();
+      expect(mockAdminDb.logAction).not.toHaveBeenCalled();
+    });
 
     test('a Silo moderator still needs Discord permission to time out a member', async () => {
       mockPermissions.canModerate = mock(async () => true);

@@ -156,7 +156,20 @@ export class ProviderQuotaJournal {
     }
   }
 
-  cancelStart(key: string): void {
+  cancelStart(key: string, authorized = false): void {
+    if (authorized) {
+      if (!this.path) throw new Error('Provider quota journal was not prepared');
+      const db = openLocalQuotaJournal(this.path, false);
+      try {
+        db.transaction(() => {
+          if (db.run('DELETE FROM authorized_starts WHERE key = ?', [key]).changes === 1) {
+            db.run('INSERT INTO starts (key) VALUES (?)', [key]);
+          }
+        })();
+      } finally {
+        db.close();
+      }
+    }
     this.starting.delete(key);
     void this.flush();
   }

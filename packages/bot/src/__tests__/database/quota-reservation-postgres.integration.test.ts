@@ -1158,8 +1158,26 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           DROP POLICY voice_quota_existing_backend_read ON public.voice_quota_database_identity;
           DROP TABLE app_private.voice_quota_acl_receipts;
         `);
+        const voiceCapture = readFileSync(
+          new URL(
+            '../../../../../supabase/migrations/20261130170600_record_voice_quota_acl_roles.sql',
+            import.meta.url
+          ),
+          'utf8'
+        );
+        await client.query("SET LOCAL silo.quota_acl_capture = 'voice-before'");
+        await client.query(voiceCapture);
         await client.query(migration);
         await client.query(scopeRepair);
+        await client.query("SET LOCAL silo.quota_acl_capture = 'voice-after'");
+        await client.query(voiceCapture);
+        expect(
+          (
+            await client.query(
+              "SELECT privilege_name FROM app_private.voice_quota_acl_receipts WHERE role_name = 'silo_quota_backend_fixture' ORDER BY privilege_name"
+            )
+          ).rows
+        ).toEqual([{ privilege_name: 'identity_select' }, { privilege_name: 'recovery_execute' }]);
         const providerRecoveryMigration = readFileSync(
           new URL(
             '../../../../../supabase/migrations/20261130123000_grant_backend_provider_quota_recovery.sql',
@@ -2002,6 +2020,79 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   );
 
+  test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
+    'both migration runners recognize a replay successor recorded only in Supabase ledgers',
+    async () => {
+      const pool = await openPool();
+      const adapter = new PostgresAdapter(localConnectionString(), {
+        maxConnections: 2,
+        ssl: false
+      });
+      const predecessor = '20261127082110_recover_voice_quota_starts.sql';
+      const successor = '20261130145800_preserve_quota_recovery_lock_order.sql';
+      const tracked = [predecessor, successor];
+      const rows = await pool.query(
+        'SELECT to_jsonb(m) AS row FROM public.schema_migrations m WHERE filename = ANY($1)',
+        [tracked]
+      );
+      const migrationScript = fileURLToPath(
+        new URL('../../../../../scripts/migrate.sh', import.meta.url)
+      );
+      const routine = () =>
+        pool.query(
+          "SELECT pg_get_functiondef('public.recover_voice_quota_start(text,integer)'::regprocedure) AS definition"
+        );
+      const before = (await routine()).rows;
+      let createdLedger = false;
+      try {
+        expect(rows.rowCount).toBe(2);
+        await pool.query('CREATE SCHEMA IF NOT EXISTS supabase_migrations');
+        await pool.query(
+          'CREATE TABLE supabase_migrations.migrations (filename TEXT, version TEXT, name TEXT)'
+        );
+        createdLedger = true;
+        await pool.query('DELETE FROM public.schema_migrations WHERE filename = ANY($1)', [
+          tracked
+        ]);
+        for (const values of [
+          [successor, null, null],
+          [null, '20261130145800', null],
+          [null, null, successor.slice(0, -'.sql'.length)]
+        ]) {
+          await pool.query('TRUNCATE supabase_migrations.migrations');
+          await pool.query(
+            'INSERT INTO supabase_migrations.migrations VALUES ($1, $2, $3)',
+            values
+          );
+          const shell = Bun.spawn(['/bin/bash', migrationScript, '--target', 'local'], {
+            env: {
+              PATH: process.env.PATH,
+              MIGRATE_ENV_FILE: '/dev/null',
+              LOCAL_DB_URL: localConnectionString()
+            },
+            stdout: 'ignore',
+            stderr: 'pipe'
+          });
+          const stderr = await new Response(shell.stderr).text();
+          expect(await shell.exited).toBe(1);
+          expect(stderr).toContain(`Cannot replay quota migration ${predecessor}`);
+          await expect(adapter.connect()).rejects.toThrow(
+            `Cannot replay quota migration ${predecessor}`
+          );
+          expect((await routine()).rows).toEqual(before);
+        }
+      } finally {
+        await adapter.disconnect();
+        if (createdLedger) await pool.query('DROP TABLE supabase_migrations.migrations');
+        await pool.query(
+          'INSERT INTO public.schema_migrations SELECT * FROM jsonb_populate_recordset(NULL::public.schema_migrations, $1::jsonb) ON CONFLICT (filename) DO NOTHING',
+          [JSON.stringify(rows.rows.map(row => row.row))]
+        );
+        await pool.end();
+      }
+    }
+  );
+
   test.each(['image', 'voice', 'attempt'] as const)(
     '%s recovery locks the guild/day before any downstream row',
     async kind => {
@@ -2094,6 +2185,103 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   );
 
+  test('scoped quota expiry settles and counts only the selected guild', async () => {
+    const pool = await openPool();
+    const guildId = randomUUID();
+    const otherGuildId = randomUUID();
+    const key = randomUUID();
+    const otherKey = randomUUID();
+    const adapter = new AdminAdapter(pool);
+    try {
+      for (const [scope, id] of [
+        [guildId, key],
+        [otherGuildId, otherKey]
+      ] as const) {
+        await installFixture(pool, scope, generousLimits);
+        await reserve(pool, {
+          key: id,
+          guildId: scope,
+          userId: 'scope-member',
+          resource: 'text_tokens',
+          requested: 1,
+          minimum: 1
+        });
+      }
+      await pool.query(
+        "UPDATE public.quota_usage_reservations SET created_at = NOW()-INTERVAL '1 minute', expires_at = NOW()-INTERVAL '1 second' WHERE guild_id = ANY($1)",
+        [[guildId, otherGuildId]]
+      );
+      expect(await adapter.getQuotaReservationBacklog(guildId)).toMatchObject({ reserved: 1 });
+      expect(await adapter.reconcileQuotaUsageReservations(2, { guildId })).toMatchObject({
+        released: 1
+      });
+      expect(await adapter.getQuotaReservationBacklog(guildId)).toMatchObject({ reserved: 0 });
+      expect(await adapter.getQuotaReservationBacklog(otherGuildId)).toMatchObject({ reserved: 1 });
+    } finally {
+      await cleanupFixtures(pool, [guildId, otherGuildId]);
+      await pool.end();
+    }
+  });
+
+  test('a bounded expiry page advances past locked guilds and wraps after reaching the end', async () => {
+    const pool = await openPool();
+    const holder = await pool.connect();
+    const lockedGuild = randomUUID();
+    const availableGuild = randomUUID();
+    const adapter = new AdminAdapter(pool);
+    try {
+      await installFixture(pool, lockedGuild, generousLimits);
+      await installFixture(pool, availableGuild, generousLimits);
+      for (let index = 0; index <= 10; index++) {
+        const guildId = index === 10 ? availableGuild : lockedGuild;
+        await reserve(pool, {
+          key: randomUUID(),
+          guildId,
+          userId: 'page-member',
+          resource: 'text_tokens',
+          requested: 1,
+          minimum: 1
+        });
+      }
+      await pool.query(
+        "UPDATE public.quota_usage_reservations SET created_at = '1999-12-31 00:00:00+00', expires_at = '2000-01-01 00:00:00.000123+00' WHERE guild_id=$1",
+        [lockedGuild]
+      );
+      await pool.query(
+        "UPDATE public.quota_usage_reservations SET created_at = '1999-12-31 00:00:00+00', expires_at = '2000-01-01 00:00:00.000124+00' WHERE guild_id=$1",
+        [availableGuild]
+      );
+      await holder.query('BEGIN');
+      await holder.query('SELECT 1 FROM public.guild_daily_usage WHERE guild_id=$1 FOR UPDATE', [
+        lockedGuild
+      ]);
+
+      const first = await adapter.reconcileQuotaUsageReservations(1);
+      expect(first).toMatchObject({
+        processed: 0,
+        released: 0,
+        cursor: { expiry: '2000-01-01 00:00:00.000123+00' }
+      });
+      const second = await adapter.reconcileQuotaUsageReservations(1, { after: first.cursor });
+      expect(second).toMatchObject({ processed: 1, released: 1 });
+      expect(await adapter.getQuotaReservationBacklog(availableGuild)).toMatchObject({
+        reserved: 0
+      });
+      const end = await adapter.reconcileQuotaUsageReservations(1, { after: second.cursor });
+      expect(end.cursor).toBeUndefined();
+
+      await holder.query('COMMIT');
+      expect(await adapter.reconcileQuotaUsageReservations(1, { after: end.cursor })).toMatchObject(
+        { released: 1 }
+      );
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+      await cleanupFixtures(pool, [lockedGuild, availableGuild]);
+      await pool.end();
+    }
+  });
+
   test('repersists a provider outcome after the lease-loss settlement worker fails', async () => {
     const pool = await openPool();
     const directory = mkdtempSync(join(tmpdir(), 'silo-provider-lease-loss-'));
@@ -2134,6 +2322,52 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           { key: 'provider-lease-loss-fixture', actual_amount: 2 }
         ]);
         expect(db.query('SELECT key FROM authorized_starts').all()).toEqual([]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      chmodSync(directory, 0o700);
+      rmSync(directory, { recursive: true, force: true });
+      await pool.end();
+    }
+  });
+
+  test('repersists measured voice quota after the lease-loss settlement worker fails', async () => {
+    const pool = await openPool();
+    const directory = mkdtempSync(join(tmpdir(), 'silo-voice-lease-loss-'));
+    const journal = new VoiceQuotaJournal(
+      new AdminAdapter(pool),
+      'fixture-app',
+      'fixture-database',
+      directory
+    );
+    try {
+      await journal.assertReady();
+      journal.begin('voice-lease-loss-fixture');
+      journal.authorize('voice-lease-loss-fixture', 10);
+      chmodSync(directory, 0o755);
+      journal.record('voice-lease-loss-fixture', 2, false);
+      let deferred: [string, number][] = [];
+      journal.finishOnLeaseLoss(measurements => {
+        deferred = measurements;
+      });
+      expect(deferred).toEqual([['voice-lease-loss-fixture', 2]]);
+      chmodSync(directory, 0o700);
+      const missingDatabase = new URL(localConnectionString());
+      missingDatabase.pathname = '/missing_disposable_database';
+      settleVoiceQuotaOnLeaseLoss(
+        { connectionString: missingDatabase.toString(), ssl: false },
+        deferred,
+        [],
+        deadline => journal.retryDeferredPersistenceOnLeaseLoss(deadline)
+      );
+      const name = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+      const db = openLocalQuotaJournal(join(directory, name));
+      try {
+        expect(db.query('SELECT reservation_key, minutes FROM pending').all()).toEqual([
+          { reservation_key: 'voice-lease-loss-fixture', minutes: 2 }
+        ]);
+        expect(db.query('SELECT reservation_key FROM voice_starts').all()).toEqual([]);
       } finally {
         db.close();
       }

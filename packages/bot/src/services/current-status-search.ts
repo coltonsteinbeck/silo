@@ -1,3 +1,4 @@
+import { createTimedAbortSignal } from '../runtime/abort-signals';
 import type { GuildMember } from 'discord.js';
 import { logger, RateLimiter, type AnalyticsEvent } from '@silo/core';
 import type { ProviderRegistry } from '../providers/registry';
@@ -135,10 +136,7 @@ export function createCurrentStatusSearch(options: {
       return { content: UNVERIFIED, searched: false };
     }
 
-    const signal = AbortSignal.any([
-      AbortSignal.timeout(30_000),
-      ...(options.shutdownSignal ? [options.shutdownSignal] : [])
-    ]);
+    const signal = createTimedAbortSignal(30_000, options.shutdownSignal);
     let searchAttempted = false;
     try {
       signal.throwIfAborted();

@@ -1,5 +1,5 @@
 import { logger } from '@silo/core';
-import type { AdminAdapter } from '../database/admin-adapter';
+import type { AdminAdapter, QuotaReconciliationCursor } from '../database/admin-adapter';
 
 type QuotaReconciliationStore = Pick<
   AdminAdapter,
@@ -13,7 +13,12 @@ export class QuotaReservationReconciler {
   private pendingStart?: AbortSignal;
   private removeAbortListener?: () => void;
 
-  constructor(private readonly store: QuotaReconciliationStore) {}
+  private cursor?: QuotaReconciliationCursor;
+
+  constructor(
+    private readonly store: QuotaReconciliationStore,
+    private readonly guildId?: string
+  ) {}
 
   start(signal: AbortSignal): void {
     if (this.interval || signal.aborted) return;
@@ -37,8 +42,12 @@ export class QuotaReservationReconciler {
     if (this.running) return;
     this.running = true;
     try {
-      const settled = await this.store.reconcileQuotaUsageReservations(100);
-      const backlog = await this.store.getQuotaReservationBacklog();
+      const { cursor, ...settled } = await this.store.reconcileQuotaUsageReservations(100, {
+        guildId: this.guildId,
+        after: this.cursor
+      });
+      this.cursor = cursor;
+      const backlog = await this.store.getQuotaReservationBacklog(this.guildId);
       const summary = {
         event: 'quota_reservation_reconciliation',
         ...settled,

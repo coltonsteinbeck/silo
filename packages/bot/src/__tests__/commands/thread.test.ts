@@ -5,7 +5,7 @@
  */
 
 import { describe, test, expect, mock, beforeEach, afterEach, spyOn } from 'bun:test';
-import { GuildMember } from 'discord.js';
+import { GuildMember, PermissionFlagsBits, PermissionsBitField } from 'discord.js';
 import {
   createMockInteraction as createBaseInteraction,
   createMockDatabaseAdapter
@@ -105,7 +105,7 @@ describe('ThreadCommand', () => {
       }
     );
 
-    test('checks current channel permissions again after reading context', async () => {
+    test('cannot create a thread when channel visibility is revoked during context lookup', async () => {
       let canCreate = true;
       const createThread = mock();
       mockDb.getPromptContext = mock(async () => {
@@ -115,7 +115,11 @@ describe('ThreadCommand', () => {
       const interaction = Object.assign(createMockInteraction(), {
         channel: {
           type: 0,
-          permissionsFor: () => ({ has: () => canCreate }),
+          permissionsFor: () =>
+            new PermissionsBitField([
+              PermissionFlagsBits.CreatePublicThreads,
+              ...(canCreate ? [PermissionFlagsBits.ViewChannel] : [])
+            ]),
           threads: { create: createThread }
         }
       });

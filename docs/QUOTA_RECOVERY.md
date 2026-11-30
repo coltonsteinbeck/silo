@@ -47,6 +47,12 @@ The receipt helper migration `20261129235900_confirm_quota_recovery.sql` can add
 
 Provider-quota ACL receipts contain the original role OID and routine signature. Both Silo runners capture the role name for new provider receipts, and the forward image-rejection migration records it directly. After a logical restore, resolve the name and routine on the restored cluster and compare them with the receipt's OID and the direct ACL entry. On a rename or any identity mismatch, use the documented role history to approve the exact grantee before revoking a grant. Legacy receipts without a name require a pre-restore role inventory or equivalent deployment evidence. Preserve the receipts and stop the downgrade if the exact grantee or provenance cannot be confirmed.
 
+Voice identity and recovery receipts in `app_private.voice_quota_acl_receipts` record the role name, original OID, and the exact privilege added. For schema rollback, verify the role and the direct identity `SELECT` or recovery `EXECUTE` grant before revoking it. Use a pre-restore role inventory for legacy receipts without names. Stop for operator review if the name, OID or direct privilege disagrees with the deployment records. Retain the singleton UUID and independently provisioned grants.
+
+For a release compatibility-only downgrade, edit the installed definition of `public.release_quota_usage(text, text)` to remove only the exception for receipts that match `legacy_provider_model_not_found`. Keep the guild/day lock before the user/day insert. Replacing that routine wholesale from `027_atomic_quota_reservations.sql` requires a coordinated downgrade of the settlement lock-order migration, with its routine definitions and matching ledger entries. Verify the retained ordering from `pg_get_functiondef` before admitting work.
+
+The new expiry sweep uses an in-memory cursor to move past a bounded window of locked or processed reservations. It restarts at the oldest expiry after reaching the end. A guild-only runtime passes its validated guild ID to both the sweep and the backlog query. The original one-argument sweep remains available during an application rollback.
+
 ## Backend provisioning
 
 The conversation alias key and quota journal namespace depend on the database's singleton identity. Use the same namespace after restoring the database when the existing journal must be replayed.
@@ -62,6 +68,7 @@ GRANT EXECUTE ON FUNCTION public.recover_unstarted_image_quota(text) TO quota_ba
 GRANT EXECUTE ON FUNCTION public.release_rejected_image_quota_usage(text, text, text, integer, text, text) TO quota_backend;
 GRANT EXECUTE ON FUNCTION public.release_unconfirmed_quota_admission(text) TO quota_backend;
 GRANT EXECUTE ON FUNCTION public.cancel_undispatched_quota_usage(text) TO quota_backend;
+GRANT EXECUTE ON FUNCTION public.reconcile_expired_quota_reservation_page(integer, text, timestamptz, text) TO quota_backend;
 GRANT USAGE ON SCHEMA app_private TO quota_backend;
 GRANT EXECUTE ON FUNCTION app_private.has_legacy_image_release_receipt(text, timestamptz) TO quota_backend;
 GRANT SELECT (idempotency_key, reservation_created_at)

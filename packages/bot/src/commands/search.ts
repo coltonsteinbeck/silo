@@ -1,3 +1,4 @@
+import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
 import { GuildMember, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
 import { logger, RateLimiter, type WebSearchResponse } from '@silo/core';
@@ -119,10 +120,7 @@ export class SearchCommand {
     let usageKnown = true;
     let sourceLimitDisclosed = false;
     const startedAt = Date.now();
-    const signal = AbortSignal.any([
-      AbortSignal.timeout(30_000),
-      ...(this.shutdownSignal ? [this.shutdownSignal] : [])
-    ]);
+    const signal = createTimedAbortSignal(30_000, this.shutdownSignal);
     let cancellationReply: Promise<unknown> | undefined;
     const onAbort = () => {
       if (deliveryAttempted) return;

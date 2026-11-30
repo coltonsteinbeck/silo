@@ -1,3 +1,4 @@
+import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
 import {
   ChatInputCommandInteraction,
@@ -36,10 +37,7 @@ export class ThreadCommand implements Command {
   ) {}
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
-    const signal = AbortSignal.any([
-      AbortSignal.timeout(60_000),
-      ...(this.shutdownSignal ? [this.shutdownSignal] : [])
-    ]);
+    const signal = createTimedAbortSignal(60_000, this.shutdownSignal);
     signal.throwIfAborted();
     await interaction.deferReply();
 
@@ -52,7 +50,11 @@ export class ThreadCommand implements Command {
       return;
     }
 
-    if (!interaction.memberPermissions?.has(PermissionFlagsBits.CreatePublicThreads)) {
+    const threadPermissions = [
+      PermissionFlagsBits.ViewChannel,
+      PermissionFlagsBits.CreatePublicThreads
+    ];
+    if (!interaction.memberPermissions?.has(threadPermissions)) {
       await interaction.editReply('You need permission to create public threads in this channel.');
       return;
     }
@@ -195,11 +197,7 @@ export class ThreadCommand implements Command {
     }
 
     signal.throwIfAborted();
-    if (
-      !interaction.channel
-        .permissionsFor(interaction.user.id)
-        ?.has(PermissionFlagsBits.CreatePublicThreads)
-    ) {
+    if (!interaction.channel.permissionsFor(interaction.user.id)?.has(threadPermissions)) {
       await interaction.editReply('You need permission to create public threads in this channel.');
       return;
     }

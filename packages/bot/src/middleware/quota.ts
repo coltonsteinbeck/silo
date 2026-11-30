@@ -7,6 +7,7 @@ import { logger } from '@silo/core';
 import type { QuotaReservationLifecycleRow, QuotaReservationRow } from '../database/admin-adapter';
 import { ImageModelRejectedBeforeGenerationError } from '../providers/image-rejection';
 import type { ProviderQuotaJournal } from './provider-quota-journal';
+import { throwIfDispatchExpired } from '../runtime/abort-signals';
 
 export type UsageType =
   'text_tokens' | 'images' | 'voice_minutes' | 'vision_tokens' | 'video_tokens';
@@ -195,7 +196,8 @@ export class QuotaMiddleware {
           reason: this.formatReservationDenial(request.usageType, denialCode, {
             requestedAmount,
             remaining: reservation.remaining,
-            userLimit: reservation.userLimit
+            userLimit: reservation.userLimit,
+            guildLimit: reservation.guildLimit
           }),
           denialCode,
           remaining: Math.max(0, reservation.remaining),
@@ -342,6 +344,7 @@ export class QuotaMiddleware {
       getActualAmount: (value: T) => number;
     }
   ): Promise<ReservedQuotaExecution<T>> {
+    throwIfDispatchExpired(params.signal);
     const decision = await this.reserveQuota(params);
     if (!decision.allowed) {
       return decision;
@@ -367,10 +370,10 @@ export class QuotaMiddleware {
   ): Promise<ReservedQuotaExecution<T>> {
     if (params.beforeAttempt || journal || params.signal) {
       try {
-        params.signal?.throwIfAborted();
+        throwIfDispatchExpired(params.signal);
         await params.beforeAttempt?.();
         await journal?.prepare();
-        params.signal?.throwIfAborted();
+        throwIfDispatchExpired(params.signal);
         journal?.beginStart(reservation.idempotencyKey);
       } catch (error) {
         try {
@@ -387,22 +390,40 @@ export class QuotaMiddleware {
       }
     }
     let attempted = false;
+    let authorized = false;
     try {
       await this.markQuotaAttempted(reservation, Boolean(journal) && params.usageType !== 'images');
       attempted = true;
-      // Check cancellation, authorize and invoke the provider in the same turn.
-      params.signal?.throwIfAborted();
-      journal?.authorizeStart(reservation.idempotencyKey);
-    } catch (error) {
+      throwIfDispatchExpired(params.signal);
       if (journal) {
+        journal.authorizeStart(reservation.idempotencyKey);
+        authorized = true;
+      }
+      // SQLite may have blocked the event loop past the timer's deadline.
+      throwIfDispatchExpired(params.signal);
+    } catch (error) {
+      if (journal && !authorized) {
         journal.cancelStart(reservation.idempotencyKey);
         throw error;
       }
+      if (authorized) {
+        try {
+          journal?.cancelStart(reservation.idempotencyKey, true);
+        } catch {
+          logger.warn('Could not restore the undispatched provider journal entry');
+        }
+      }
       try {
-        if (attempted && params.signal?.aborted) {
-          await this.retryQuotaTransition('cancel_undispatched', () =>
-            this.adminDb.cancelUndispatchedQuotaUsage(reservation.idempotencyKey)
-          );
+        if (attempted) {
+          await this.retryQuotaTransition('cancel_undispatched', async () => {
+            if (authorized) {
+              if (!(await this.adminDb.recoverUnstartedProviderQuota(reservation.idempotencyKey))) {
+                throw new Error('Could not recover undispatched provider quota');
+              }
+            } else {
+              await this.adminDb.cancelUndispatchedQuotaUsage(reservation.idempotencyKey);
+            }
+          });
         } else {
           await this.releaseUnattemptedQuota(reservation, 'attempt_transition_failed');
         }
@@ -1007,7 +1028,7 @@ export class QuotaMiddleware {
   private formatReservationDenial(
     usageType: UsageType,
     denialCode: string,
-    detail?: { requestedAmount: number; remaining: number; userLimit: number }
+    detail?: { requestedAmount: number; remaining: number; userLimit: number; guildLimit: number }
   ): string {
     if (denialCode === 'guild_limit') {
       return `Server has reached its daily ${this.formatUsageType(usageType)} limit.`;
@@ -1025,6 +1046,9 @@ export class QuotaMiddleware {
     if (usageType === 'images' && denialCode === 'insufficient_quota' && detail) {
       const required = detail.requestedAmount;
       const remaining = Math.max(0, detail.remaining);
+      if (detail.guildLimit < detail.userLimit && required > detail.guildLimit) {
+        return `This image needs ${required} image credits, but the server's full daily allowance is ${detail.guildLimit}. Choose a lower-cost option if available or ask a server admin to review limits.`;
+      }
       if (detail.userLimit > 0 && required > detail.userLimit) {
         return `This image needs ${required} image credits, but your full daily allowance is ${detail.userLimit}. Choose a lower-cost option if available or ask a server admin to review limits.`;
       }

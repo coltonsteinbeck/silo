@@ -237,6 +237,10 @@ export class ModCommand implements Command {
         case 'purge': {
           const count = interaction.options.getInteger('count', true);
           const targetUser = interaction.options.getUser('user');
+          const purgePermissions = [
+            PermissionFlagsBits.ViewChannel,
+            PermissionFlagsBits.ManageMessages
+          ];
 
           if (!(interaction.channel instanceof TextChannel)) {
             await interaction.reply({
@@ -246,9 +250,7 @@ export class ModCommand implements Command {
             return;
           }
 
-          if (
-            !interaction.channel.permissionsFor(member)?.has(PermissionFlagsBits.ManageMessages)
-          ) {
+          if (!interaction.channel.permissionsFor(member)?.has(purgePermissions)) {
             await interaction.reply({
               content: 'You need permission to manage messages in this channel.',
               ephemeral: true
@@ -257,10 +259,7 @@ export class ModCommand implements Command {
           }
 
           const bot = interaction.guild.members.me;
-          if (
-            !bot ||
-            !interaction.channel.permissionsFor(bot)?.has(PermissionFlagsBits.ManageMessages)
-          ) {
+          if (!bot || !interaction.channel.permissionsFor(bot)?.has(purgePermissions)) {
             await interaction.reply({
               content: 'I do not have permission to manage messages in this channel.',
               ephemeral: true
@@ -276,11 +275,7 @@ export class ModCommand implements Command {
             ? messages.filter(msg => msg.author.id === targetUser.id)
             : messages;
 
-          if (
-            !interaction.channel
-              .permissionsFor(interaction.user.id)
-              ?.has(PermissionFlagsBits.ManageMessages)
-          ) {
+          if (!interaction.channel.permissionsFor(interaction.user.id)?.has(purgePermissions)) {
             await interaction.editReply({
               content: 'You need permission to manage messages in this channel.'
             });

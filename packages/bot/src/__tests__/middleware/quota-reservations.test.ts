@@ -5,12 +5,14 @@
  * Note: Full integration tests would require a database connection.
  */
 
-import { describe, test, expect, mock, beforeEach } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { describe, test, expect, mock, beforeEach, spyOn } from 'bun:test';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { QuotaMiddleware } from '../../middleware/quota';
 import { ProviderQuotaJournal } from '../../middleware/provider-quota-journal';
+import { openLocalQuotaJournal } from '../../database/local-quota-journal';
+import { createTimedAbortSignal } from '../../runtime/abort-signals';
 import { ImageModelRejectedBeforeGenerationError } from '../../providers/image-rejection';
 
 describe('QuotaMiddleware', () => {
@@ -233,19 +235,20 @@ describe('QuotaMiddleware', () => {
       });
     });
     test.each([
-      [1, 0, 0, 'unavailable for your role'],
-      [2, 1, 1, 'full daily allowance is 1'],
-      [2, 5, 1, 'only 1 remain under the daily limits']
+      [1, 0, 10, 0, 'unavailable for your role'],
+      [2, 1, 10, 1, 'your full daily allowance is 1'],
+      [2, 5, 1, 1, "server's full daily allowance is 1"],
+      [2, 5, 10, 1, 'only 1 remain under the daily limits']
     ])(
       'explains unaffordable image request using existing quota metadata',
-      async (requestedAmount, userLimit, remaining, expected) => {
+      async (requestedAmount, userLimit, guildLimit, remaining, expected) => {
         mockAdminDb.reserveQuotaUsage.mockResolvedValue({
           allowed: false,
           reason: 'insufficient_quota',
           status: 'released',
           remaining,
           userLimit,
-          guildLimit: 10
+          guildLimit
         });
         const result = await new QuotaMiddleware(mockAdminDb, mockPermissions).reserveQuota({
           operationKey: 'image:denied',
@@ -263,6 +266,61 @@ describe('QuotaMiddleware', () => {
         }
       }
     );
+    test.each(['images', 'text_tokens'] as const)(
+      'recovers %s without dispatch when durable authorization runs past its deadline',
+      async usageType => {
+        const directory = mkdtempSync(join(tmpdir(), 'silo-provider-deadline-'));
+        const execute = mock(async () => ({ usage: 1 }));
+        const key = 'quota:deadline-after-authorization';
+        const journal = new ProviderQuotaJournal(
+          mockAdminDb,
+          'app',
+          async () => 'fixture-database',
+          directory
+        );
+        try {
+          await journal.prepare();
+          const authorize = journal.authorizeStart.bind(journal);
+          const authorizeAndDelay = spyOn(journal, 'authorizeStart').mockImplementation(
+            requestKey => {
+              authorize(requestKey);
+              Bun.sleepSync(180);
+            }
+          );
+          const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
+
+          await expect(
+            middleware.executeReserved({
+              operationKey: key,
+              guildId: 'guild1',
+              userId: 'user1',
+              member: { id: 'user1' } as never,
+              usageType,
+              requestedAmount: 1,
+              signal: createTimedAbortSignal(120),
+              execute,
+              getActualAmount: value => value.usage
+            })
+          ).rejects.toThrow('Provider request deadline exceeded');
+          await journal.flush();
+
+          expect(authorizeAndDelay).toHaveBeenCalledWith(key);
+          expect(execute).not.toHaveBeenCalled();
+          expect(mockAdminDb.recoverUnstartedProviderQuota).toHaveBeenCalledWith(key);
+          expect(mockAdminDb.settleAuthorizedProviderQuota).not.toHaveBeenCalled();
+          const name = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+          const db = openLocalQuotaJournal(join(directory, name));
+          try {
+            expect(db.query('SELECT key FROM authorized_starts').all()).toEqual([]);
+          } finally {
+            db.close();
+          }
+        } finally {
+          rmSync(directory, { recursive: true, force: true });
+        }
+      }
+    );
+
     test('does not execute paid work for a duplicate still-reserved operation', async () => {
       mockAdminDb.reserveQuotaUsage = mock(async () => ({
         idempotencyKey: 'discord:duplicate:search',

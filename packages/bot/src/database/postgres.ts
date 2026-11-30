@@ -1,4 +1,4 @@
-import { Pool, PoolClient, type Client, type ClientConfig } from 'pg';
+import { escapeIdentifier, Pool, PoolClient, type Client, type ClientConfig } from 'pg';
 import { readFileSync, readdirSync, existsSync, statSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import {
@@ -40,6 +40,7 @@ const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const QUOTA_ACL_CAPTURE_PHASE: Readonly<Record<string, string>> = {
+  '20261129192000_allow_backend_quota_identity_read.sql': 'voice',
   '20261129235900_confirm_quota_recovery.sql': 'schema',
   '20261130123000_grant_backend_provider_quota_recovery.sql': 'provider'
 };
@@ -493,6 +494,31 @@ export class PostgresAdapter implements DatabaseAdapter {
     return canAlter;
   }
 
+  private async readAppliedMigrationKeys(client: PoolClient): Promise<Set<string>> {
+    const columns = await client.query<{
+      table_schema: string;
+      table_name: string;
+      column_name: string;
+    }>(`
+      SELECT table_schema, table_name, column_name
+      FROM information_schema.columns
+      WHERE (
+        (table_schema = 'public' AND table_name = 'schema_migrations') OR
+        (table_schema = 'supabase_migrations' AND table_name IN ('schema_migrations', 'migrations'))
+      ) AND column_name IN ('filename', 'version', 'name')
+    `);
+    if (!columns.rows.length) return new Set();
+    const reads = columns.rows.map(({ table_schema, table_name, column_name }) => {
+      const column = escapeIdentifier(column_name);
+      const table = `${escapeIdentifier(table_schema)}.${escapeIdentifier(table_name)}`;
+      return `SELECT ${column}::text AS migration_key FROM ${table} WHERE ${column} IS NOT NULL`;
+    });
+    const result = await client.query<{ migration_key: string }>(
+      `SELECT migration_key FROM (${reads.join(' UNION ')}) AS ledgers WHERE btrim(migration_key) <> ''`
+    );
+    return new Set(result.rows.map(row => row.migration_key));
+  }
+
   // New migrations must be replay-safe: schema can exist before its ledger row.
   // Any other SQL failure rolls back and must never be recorded as applied.
   private async runMigrations(): Promise<void> {
@@ -525,10 +551,14 @@ export class PostgresAdapter implements DatabaseAdapter {
 
       const canAlterTracker = await this.prepareMigrationTracker(client);
 
-      const appliedResult = await client.query<{ filename: string }>(
-        'SELECT filename FROM public.schema_migrations'
+      const appliedKeys = await this.readAppliedMigrationKeys(client);
+      const appliedMigrations = new Set(
+        migrationFiles.filter(file => {
+          const stem = file.slice(0, -'.sql'.length);
+          const version = stem.split('_', 1)[0]!;
+          return appliedKeys.has(file) || appliedKeys.has(stem) || appliedKeys.has(version);
+        })
       );
-      const appliedMigrations = new Set(appliedResult.rows.map(row => row.filename));
 
       if (!canAlterTracker && migrationFiles.some(file => !appliedMigrations.has(file))) {
         throw new Error('Database has pending migrations that must be applied by the schema owner');
@@ -538,7 +568,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       let skippedCount = 0;
       let baselineMarkedCount = 0;
 
-      if (appliedMigrations.size === 0 && (await this.hasLegacySchema(client))) {
+      if (appliedKeys.size === 0 && (await this.hasLegacySchema(client))) {
         const baselineVersion = this.getBaselineVersion();
         const filesToBaseline = migrationFiles.filter(file => {
           const version = this.parseMigrationVersion(file);
@@ -582,7 +612,12 @@ export class PostgresAdapter implements DatabaseAdapter {
         const capturePhase = QUOTA_ACL_CAPTURE_PHASE[file];
         const captureSql = capturePhase
           ? readFileSync(
-              join(migrationsDir, '20261130160200_record_quota_acl_provenance.sql'),
+              join(
+                migrationsDir,
+                capturePhase === 'voice'
+                  ? '20261130170600_record_voice_quota_acl_roles.sql'
+                  : '20261130160200_record_quota_acl_provenance.sql'
+              ),
               'utf-8'
             )
           : undefined;

@@ -1,3 +1,4 @@
+import { createTimedAbortSignal } from '../runtime/abort-signals';
 import {
   ActionRowBuilder,
   DiscordAPIError,
@@ -532,10 +533,7 @@ export class DrawCommand implements Command {
   }
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
-    const signal = AbortSignal.any([
-      AbortSignal.timeout(180_000),
-      ...(this.shutdownSignal ? [this.shutdownSignal] : [])
-    ]);
+    const signal = createTimedAbortSignal(180_000, this.shutdownSignal);
     signal.throwIfAborted();
     this.cleanupSessions();
 
@@ -732,10 +730,7 @@ export class DrawCommand implements Command {
     if (!interaction.customId.startsWith('draw_')) {
       return false;
     }
-    const signal = AbortSignal.any([
-      AbortSignal.timeout(180_000),
-      ...(this.shutdownSignal ? [this.shutdownSignal] : [])
-    ]);
+    const signal = createTimedAbortSignal(180_000, this.shutdownSignal);
     signal.throwIfAborted();
 
     this.cleanupSessions();
@@ -883,10 +878,7 @@ export class DrawCommand implements Command {
     if (!interaction.customId.startsWith('draw_modal:')) {
       return false;
     }
-    const signal = AbortSignal.any([
-      AbortSignal.timeout(180_000),
-      ...(this.shutdownSignal ? [this.shutdownSignal] : [])
-    ]);
+    const signal = createTimedAbortSignal(180_000, this.shutdownSignal);
     signal.throwIfAborted();
 
     this.cleanupSessions();

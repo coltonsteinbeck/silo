@@ -478,6 +478,13 @@ export class VoiceQuotaJournal {
     }
   }
 
+  retryDeferredPersistenceOnLeaseLoss(deadlineMs: number): void {
+    for (const [key, minutes] of this.unjournaled) {
+      if (performance.now() >= deadlineMs) return;
+      if (this.ownedMeasurements.has(key)) this.retryJournalWrite(key, minutes);
+    }
+  }
+
   finishOnLeaseLoss(settle: (measurements: [string, number][]) => void): void {
     const measurements = [...this.unjournaled].filter(([key]) => this.ownedMeasurements.has(key));
     if (measurements.length) settle(measurements);
@@ -491,15 +498,16 @@ export function settleVoiceQuotaOnLeaseLoss(
   >,
   measurements: [string, number][],
   providerOutcomes: TerminalQuotaOutcome[] = [],
-  retryProviderPersistence?: (deadlineMs: number) => void
+  retryPersistence?: (deadlineMs: number) => void
 ): void {
   if (!measurements.length && !providerOutcomes.length) return;
-  const retrySchedule = providerOutcomes.length ? retryProviderPersistence : undefined;
   const deadlineMs = performance.now() + COMMIT_TIMEOUT_MS;
-  const settlementWindowMs = COMMIT_TIMEOUT_MS - (retrySchedule ? SHUTDOWN_JOURNAL_SWEEP_MS : 0);
-  // Keep the bot event loop stopped until exit. The child can only settle quota.
-  const driver = createRequire(import.meta.url).resolve('pg');
-  const worker = `
+  const journalWindowMs = retryPersistence ? SHUTDOWN_JOURNAL_SWEEP_MS : 0;
+  const settlementWindowMs = COMMIT_TIMEOUT_MS - journalWindowMs;
+  try {
+    // Keep the bot event loop stopped until exit. The child can only settle quota.
+    const driver = createRequire(import.meta.url).resolve('pg');
+    const worker = `
     import pg from ${JSON.stringify(driver)};
     const { config, measurements, providerOutcomes } = await Bun.stdin.json();
     const voiceOutcomes = measurements.map(([key, minutes]) => ({
@@ -576,13 +584,14 @@ export function settleVoiceQuotaOnLeaseLoss(
       runLane(voiceOutcomes, voiceSlots),
       runLane(providerOutcomes, providerSlots)
     ]);
-  `;
-  try {
+    `;
+    const remainingMs = Math.floor(deadlineMs - journalWindowMs - performance.now());
+    if (remainingMs <= 0) return;
     const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', worker], {
       stdin: Buffer.from(JSON.stringify({ config, measurements, providerOutcomes })),
       stdout: 'ignore',
       stderr: 'ignore',
-      timeout: settlementWindowMs,
+      timeout: remainingMs,
       env: {
         PATH: process.env.PATH,
         SSL_CERT_FILE: process.env.SSL_CERT_FILE,
@@ -595,6 +604,6 @@ export function settleVoiceQuotaOnLeaseLoss(
   } finally {
     // Exact database settlement is idempotent if a recovered disk holds the
     // same terminal outcome. Keep it available when that settlement failed.
-    retrySchedule?.(deadlineMs);
+    retryPersistence?.(deadlineMs);
   }
 }

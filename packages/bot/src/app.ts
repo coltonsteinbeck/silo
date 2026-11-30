@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { toLangfuseUsage } from './telemetry/langfuse-usage';
 import {
   Client,
@@ -162,7 +163,7 @@ import {
 } from './telemetry/langfuse-metadata';
 import { installProcessErrorHandlers } from './runtime/process-errors';
 import { acquireProcessLock } from './runtime/process-lock';
-import { combineAbortSignals } from './runtime/abort-signals';
+import { combineAbortSignals, createTimedAbortSignal } from './runtime/abort-signals';
 import { ProviderQuotaJournal } from './middleware/provider-quota-journal';
 import { shutdownApplication } from './runtime/shutdown';
 import { Client as PostgresClient } from 'pg';
@@ -609,7 +610,16 @@ export async function startBot(): Promise<void> {
           getPostgresClientTarget(leaseClient),
           voiceMeasurements,
           providerOutcomes,
-          deadline => providerQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(deadline)
+          deadline => {
+            if (voiceMeasurements.length > 0) {
+              const voiceDeadline =
+                providerOutcomes.length > 0 ? (performance.now() + deadline) / 2 : deadline;
+              voiceQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(voiceDeadline);
+            }
+            if (providerOutcomes.length > 0) {
+              providerQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(deadline);
+            }
+          }
         );
       } finally {
         process.exit(1);
@@ -644,7 +654,11 @@ export async function startBot(): Promise<void> {
       ? undefined
       : new ProviderQuotaJournal(adminDb, config.discord.clientId, getDatabaseIdentity);
   const quotaMiddleware = new QuotaMiddleware(adminDb, permissions, providerQuotaJournal);
-  const quotaReconciler = new QuotaReservationReconciler(adminDb);
+  const reconcileGuildId = commandSyncMode === 'guild-only' ? config.discord.guildId : undefined;
+  const quotaReconciler =
+    commandSyncMode === 'legacy' || reconcileGuildId
+      ? new QuotaReservationReconciler(adminDb, reconcileGuildId)
+      : undefined;
   voiceQuotaJournal =
     commandSyncMode === 'none'
       ? undefined
@@ -850,7 +864,7 @@ export async function startBot(): Promise<void> {
     }
 
     if (commandSyncMode !== 'none') {
-      quotaReconciler.start(commandShutdown.signal);
+      quotaReconciler?.start(commandShutdown.signal);
       providerQuotaJournal?.start(commandShutdown.signal);
       voiceQuotaJournal?.start(commandShutdown.signal);
     }
@@ -1234,8 +1248,10 @@ export async function startBot(): Promise<void> {
         channelId: message.channelId,
         userId: message.author.id
       });
-      if (!admitted) return;
+      // Keep a committed claim through shutdown to preserve at-most-once delivery.
+      if (!admitted || !admitsEvent(message.guildId)) return;
     } catch (error) {
+      if (!admitsEvent(message.guildId)) return;
       logger.error('Message admission failed closed', {
         errorType: error instanceof Error ? error.name : 'unknown'
       });
@@ -1289,6 +1305,7 @@ export async function startBot(): Promise<void> {
         let imageRejectionSettlementPending = false;
         try {
           const requestStart = Date.now();
+          const requestMonotonicStart = performance.now();
           void message.channel.sendTyping().catch(error => {
             logger.debug('Failed to send typing indicator', error);
           });
@@ -2507,13 +2524,13 @@ export async function startBot(): Promise<void> {
                   )
                     ? 12 * 60_000
                     : 180_000;
-                  const remainingMs = requestStart + mediaBudgetMs - Date.now();
+                  const remainingMs = requestMonotonicStart + mediaBudgetMs - performance.now();
                   if (remainingMs <= 0)
                     throw new globalThis.DOMException('Turn deadline exceeded', 'TimeoutError');
-                  textRoute.options.signal = AbortSignal.any([
-                    commandShutdown.signal,
-                    AbortSignal.timeout(remainingMs)
-                  ]);
+                  textRoute.options.signal = createTimedAbortSignal(
+                    remainingMs,
+                    commandShutdown.signal
+                  );
                 }
                 const providerToolExecutor = createProviderToolExecutor({
                   registry: providers,

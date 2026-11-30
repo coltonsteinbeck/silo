@@ -54,6 +54,11 @@ export interface QuotaReservationRow {
   quotaExempt: boolean;
 }
 
+export interface QuotaReconciliationCursor {
+  expiry: string;
+  key: string;
+}
+
 export interface QuotaReservationLifecycleRow {
   idempotencyKey: string;
   status: QuotaReservationStatus;
@@ -1704,15 +1709,24 @@ export class AdminAdapter {
     return mapQuotaLifecycleRow(result.rows[0]);
   }
 
-  async reconcileQuotaUsageReservations(limit = 100): Promise<{
+  async reconcileQuotaUsageReservations(
+    limit = 100,
+    scope?: { guildId?: string; after?: QuotaReconciliationCursor }
+  ): Promise<{
     released: number;
     committed: number;
     processed: number;
     failed: number;
+    cursor?: QuotaReconciliationCursor;
   }> {
     const query = {
-      text: 'SELECT * FROM reconcile_expired_quota_reservations($1)',
-      values: [limit],
+      text: 'SELECT * FROM public.reconcile_expired_quota_reservation_page($1, $2, $3, $4)',
+      values: [
+        limit,
+        scope?.guildId ?? null,
+        scope?.after?.expiry ?? null,
+        scope?.after?.key ?? null
+      ],
       query_timeout: 15_000
     };
     const result = await this.pool.query(query);
@@ -1721,11 +1735,14 @@ export class AdminAdapter {
       released: asFiniteQuotaNumber(row.released),
       committed: asFiniteQuotaNumber(row.committed),
       processed: asFiniteQuotaNumber(row.processed),
-      failed: asFiniteQuotaNumber(row.failed)
+      failed: asFiniteQuotaNumber(row.failed),
+      ...(typeof row.next_expiry === 'string' && typeof row.next_key === 'string'
+        ? { cursor: { expiry: row.next_expiry, key: row.next_key } }
+        : {})
     };
   }
 
-  async getQuotaReservationBacklog(): Promise<{
+  async getQuotaReservationBacklog(guildId?: string): Promise<{
     reserved: number;
     attempted: number;
     staleAttempted: number;
@@ -1740,8 +1757,9 @@ export class AdminAdapter {
         COALESCE(max(EXTRACT(EPOCH FROM NOW() - attempted_at))
           FILTER (WHERE status = 'attempted'), 0) AS oldest_attempted_seconds
       FROM public.quota_usage_reservations
-      WHERE status IN ('reserved', 'attempted')
+      WHERE status IN ('reserved', 'attempted') AND ($1::text IS NULL OR guild_id = $1)
       `,
+      values: [guildId ?? null],
       query_timeout: 5_000
     };
     const result = await this.pool.query(query);

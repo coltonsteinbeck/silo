@@ -266,13 +266,15 @@ apply_migration_with_tracking() {
         20261129192000_allow_backend_quota_identity_read.sql)
             # Retire the historical table-wide policies before this ACL replay commits.
             sources+=(-f "$SCRIPT_DIR/../supabase/migrations/20261130125800_keep_quota_reservations_guild_scoped.sql")
+            acl_phase='voice'
+            acl_capture="$SCRIPT_DIR/../supabase/migrations/20261130170600_record_voice_quota_acl_roles.sql"
             ;;
         20261129235900_confirm_quota_recovery.sql) acl_phase='schema' ;;
         20261130123000_grant_backend_provider_quota_recovery.sql) acl_phase='provider' ;;
     esac
     if [ -n "$acl_phase" ]; then
         sources=(-c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-before'"
-            -f "$acl_capture" -f "$migration_file"
+            -f "$acl_capture" "${sources[@]}"
             -c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-after'" -f "$acl_capture")
     fi
 
