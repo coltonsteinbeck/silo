@@ -202,8 +202,9 @@ const CURRENT_DATE_QUESTION =
   /^(?:(?:please\s+)?(?:tell me\s+)?(?:what(?:'s| is)\s+(?:(?:today'?s|the current)\s+date|the\s+date(?:\s+(?:today|right now))?)|what\s+(?:day|date)\s+is\s+it(?:\s+(?:today|now|right now))?|what\s+day\s+of\s+the\s+week\s+is\s+it(?:\s+today)?|tell me\s+today'?s\s+date))\s*[?.!]*$/i;
 const CURRENT_STATUS_CUE =
   /\b(?:today|now|current|currently|latest|recent|yet|already|still|this week|right now|up[- ]to[- ]date)\b/i;
-const CURRENT_TIME_CUE = /\b(?:today|now|currently|this week)\b/i;
 const HISTORICAL_YEAR = /\b(?:in|during|back in|from)\s+(?:19|20)\d{2}\b/i;
+const HISTORICAL_YEAR_AT_END =
+  /\b(?:in|during|back in|from)\s+(?:19|20)\d{2}(?:\s+(?:or|and|through|to)\s+(?:19|20)\d{2})?\s*[?.!]*$/i;
 const CURRENT_STATUS_SUBJECT =
   /\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|come out|out now|available|status|updates?|news|versions?)\b/i;
 const IMPLICIT_RELEASE_STATUS =
@@ -291,15 +292,13 @@ export function hasHistoricalStatusReference(text: string): boolean {
       );
     }
   }
-  const year = HISTORICAL_YEAR.exec(text);
-  // A present-time cue after a dated subject can anchor a different event.
-  const asksAboutCurrentTime =
-    year && CURRENT_TIME_CUE.test(text.slice(year.index + year[0].length));
+  // A trailing date can qualify the requested event. An earlier date may
+  // describe the subject of a separate current-status question.
+  const asksAboutDatedEvent =
+    /^(?:(?:what|which|when)\s+)?(?:was|were|did)\b/i.test(text) &&
+    HISTORICAL_YEAR_AT_END.test(text);
   return (
-    (year !== null &&
-      !asksAboutCurrentTime &&
-      (/^(?:(?:what|which|when)\s+)?(?:was|were|did)\b/i.test(text) ||
-        !CURRENT_STATUS_CUE.test(text))) ||
+    (HISTORICAL_YEAR.test(text) && (asksAboutDatedEvent || !CURRENT_STATUS_CUE.test(text))) ||
     (/\b(?:before|after|prior to|earlier than|later than)\b/i.test(comparisonText) &&
       !CURRENT_STATUS_CUE.test(text))
   );
