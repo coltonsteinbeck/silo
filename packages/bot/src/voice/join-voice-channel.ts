@@ -111,7 +111,6 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
             packet.channel_id === previous?.channel_id &&
             packet.session_id === previous.session_id
           ) {
-            if (serverAwaitingState) serverAwaitingState.establishedChannelId = packet.channel_id;
             return;
           }
 

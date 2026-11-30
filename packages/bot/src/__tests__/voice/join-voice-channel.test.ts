@@ -128,6 +128,10 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       });
 
       serverUpdate('failover.example.invalid');
+      const readyFailover = getVoiceConnection(guildId)?.state;
+      if (readyFailover?.status !== VoiceConnectionStatus.Connecting)
+        throw new Error('Expected failover handshake');
+      connection.state = { ...readyFailover, status: VoiceConnectionStatus.Ready };
       stateUpdate('requested-session', '5');
       expect(openSocket).toHaveBeenCalledTimes(6);
       stateUpdate('unexpected-move-session', '6');
@@ -142,8 +146,8 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       expect(openSocket).toHaveBeenCalledTimes(7);
       stateUpdate('returned-session', '6');
       expect(openSocket).toHaveBeenCalledTimes(8);
-      const returned = connection.state;
-      if (returned.status !== VoiceConnectionStatus.Connecting)
+      const returned = getVoiceConnection(guildId)?.state;
+      if (returned?.status !== VoiceConnectionStatus.Connecting)
         throw new Error('Expected return handshake');
       expect(returned.networking.state).toMatchObject({
         connectionOptions: {
@@ -248,20 +252,36 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
         }
       });
 
-      requestChannel('11');
+      serverUpdate('server-first-move.example.invalid');
+      stateUpdate('refreshed-session', '10');
+      stateUpdate('server-first-move-session', '11');
+      expect(connection.state).toMatchObject({
+        status: VoiceConnectionStatus.Connecting,
+        networking: {
+          state: {
+            connectionOptions: {
+              endpoint: 'server-first-move.example.invalid',
+              channelId: '11',
+              sessionId: 'server-first-move-session'
+            }
+          }
+        }
+      });
+
+      requestChannel('12');
       const sentForSuccessor = sendPayload.mock.calls.length;
       (connection as unknown as { onNetworkingClose: (code: number) => void }).onNetworkingClose(
         4006
       );
       expect(sendPayload).toHaveBeenCalledTimes(sentForSuccessor);
       serverUpdate('successor.example.invalid');
-      stateUpdate('successor', '11');
+      stateUpdate('successor', '12');
       expect(connection.state).toMatchObject({
-        networking: { state: { connectionOptions: { channelId: '11', sessionId: 'successor' } } }
+        networking: { state: { connectionOptions: { channelId: '12', sessionId: 'successor' } } }
       });
 
       stateUpdate('unsolicited-move', null);
-      expect(isVoiceReadyInChannel(connection, '11')).toBe(false);
+      expect(isVoiceReadyInChannel(connection, '12')).toBe(false);
     } finally {
       openSocket.mockRestore();
       connection.destroy();
