@@ -76,6 +76,15 @@ export class VoiceSessionManager {
     return Boolean(speaker && (!expected || speaker.session === expected));
   }
 
+  isReadyForSpeaker(guildId: string, userId: string, expected: RealtimeSession): boolean {
+    const state = this.sessions.get(guildId);
+    return Boolean(
+      state &&
+      state.activeSpeakers.get(userId)?.session === expected &&
+      isReadyInChannel(state.connection, state.channelId)
+    );
+  }
+
   /**
    * Get active speaker count for a guild
    */

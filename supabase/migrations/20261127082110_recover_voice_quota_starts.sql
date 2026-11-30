@@ -4,7 +4,12 @@
 -- Expiry still leaves unmeasured voice attempts to the journal, which replays
 -- measured usage first and settles abandoned starts from their durable state.
 -- To revert a committed migration, stop voice admission and drain both
--- journal tables. Preserve any unsettled journal files. Then run:
+-- journal tables. Preserve any unsettled journal files. If
+-- 20261129192000_allow_backend_quota_identity_read.sql is installed, follow its
+-- rollback instructions and remove its ledger entry before dropping this
+-- function. Reapply this migration and then the ACL migration in order.
+-- Reverify any separately provisioned backend grants before resuming voice.
+-- Then run:
 -- BEGIN;
 -- DROP FUNCTION public.recover_voice_quota_start(TEXT, INTEGER);
 -- DELETE FROM public.schema_migrations WHERE filename = '20261127082110_recover_voice_quota_starts.sql';

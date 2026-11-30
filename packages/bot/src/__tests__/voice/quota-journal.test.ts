@@ -178,6 +178,41 @@ test('a locked voice settlement does not block another shutdown measurement', as
   chmodSync(directory, 0o700);
 });
 
+test('later voice measurements run when the first shutdown batch stalls', async () => {
+  const locked = Promise.withResolvers<void>();
+  const commit = mock(async (key: string, minutes: number) => {
+    if (key !== 'later') await locked.promise;
+    return {
+      idempotencyKey: key,
+      status: 'committed' as const,
+      reservedAmount: 10,
+      actualAmount: minutes,
+      usageDate: '2026-01-01',
+      idempotent: false
+    };
+  });
+  const journal = new VoiceQuotaJournal(
+    { commitQuotaUsage: commit, recoverVoiceQuotaStart, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+  const keys = ['locked-1', 'locked-2', 'locked-3', 'locked-4', 'later'];
+  for (const key of keys) {
+    journal.begin(key);
+    journal.authorize(key, 10);
+  }
+  chmodSync(directory, 0o755);
+  try {
+    for (const key of keys) journal.record(key, 2);
+    await journal.drainOnShutdown(AbortSignal.timeout(4_000));
+    expect(commit.mock.calls.map(call => call.slice(0, 2))).toEqual(keys.map(key => [key, 2]));
+  } finally {
+    locked.resolve();
+    chmodSync(directory, 0o700);
+  }
+});
+
 test('moves a missing voice start to the unsettled archive after a restore', async () => {
   const recover = mock(async () => false);
   const journal = new VoiceQuotaJournal(

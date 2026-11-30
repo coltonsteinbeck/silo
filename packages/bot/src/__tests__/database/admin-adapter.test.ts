@@ -262,3 +262,16 @@ describe('AdminAdapter cost helpers', () => {
     });
   });
 });
+
+test('a timed-out quota checkout releases a late pool client without issuing SQL', async () => {
+  const checkout = Promise.withResolvers<{ release: () => void; query: () => void }>();
+  const calls: string[] = [];
+  const client = { release: () => calls.push('release'), query: () => calls.push('query') };
+  const admin = new AdminAdapter({ connect: () => checkout.promise } as never);
+  await expect(admin.commitQuotaUsage('reservation', 2, 1000, 15)).rejects.toThrow(
+    'Quota connection timed out'
+  );
+  checkout.resolve(client);
+  await checkout.promise;
+  expect(calls).toEqual(['release']);
+});

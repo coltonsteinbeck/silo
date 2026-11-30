@@ -151,6 +151,7 @@ describe('SpeakCommand', () => {
       'success reply was retried',
       'left while replying',
       'session ended while replying',
+      'connection dropped while replying',
       'provider rejected the connection',
       'speech in another channel',
       'attempt failed'
@@ -230,6 +231,9 @@ describe('SpeakCommand', () => {
         spyOn(voiceSessionManager, 'isUserSpeaking').mockImplementation(
           manager.isUserSpeaking.bind(manager)
         ),
+        spyOn(voiceSessionManager, 'isReadyForSpeaker').mockImplementation(
+          manager.isReadyForSpeaker.bind(manager)
+        ),
         spyOn(voiceSessionManager, 'joinChannel').mockImplementation(
           manager.joinChannel.bind(manager)
         ),
@@ -249,10 +253,18 @@ describe('SpeakCommand', () => {
       const priorKey = process.env.OPENAI_API_KEY;
       process.env.OPENAI_API_KEY = 'synthetic-fixture';
       try {
-        if (access === 'left while replying' || access === 'session ended while replying') {
+        if (
+          access === 'left while replying' ||
+          access === 'session ended while replying' ||
+          access === 'connection dropped while replying'
+        ) {
           interaction.editReply.mockImplementationOnce(async () => {
             if (access === 'left while replying') {
               interaction.member.voice.channelId = 'other-channel';
+            } else if (access === 'connection dropped while replying') {
+              const connection = manager.getConnection(interaction.guildId);
+              expect(connection).toBeDefined();
+              Object.assign(connection!.state, { status: 'disconnected' });
             } else {
               await manager.stopSpeaking(interaction.guildId, interaction.user.id);
             }
@@ -272,7 +284,11 @@ describe('SpeakCommand', () => {
           activity.length = 0;
         }
         await new SpeakCommand(mockAdminDb, quota, journal).execute(interaction as never);
-        if (access === 'left while replying' || access === 'session ended while replying') {
+        if (
+          access === 'left while replying' ||
+          access === 'session ended while replying' ||
+          access === 'connection dropped while replying'
+        ) {
           expect(interaction.editReply).toHaveBeenCalledTimes(2);
           expect(interaction._getReplies()).toContainEqual({
             content: expect.stringContaining('The voice session ended')

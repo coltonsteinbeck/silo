@@ -887,6 +887,78 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('reason rollback distinguishes rewritten reservations from existing legacy reasons', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const prior = 'provider_model_not_found';
+    const legacy = 'legacy_provider_model_not_found';
+    const changedKey = randomUUID();
+    const unchangedKey = randomUUID();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        'ALTER TABLE quota_usage_reservations DROP CONSTRAINT quota_rejection_reason_requires_evidence'
+      );
+      const connection = client as unknown as Pool;
+      const guildId = randomUUID();
+      await installFixture(connection, guildId, generousLimits);
+      for (const [key, reason] of [
+        [changedKey, prior],
+        [unchangedKey, legacy]
+      ] as const) {
+        await reserve(connection, {
+          key,
+          guildId,
+          userId: key,
+          resource: 'images',
+          requested: 1,
+          minimum: 1
+        });
+        await lifecycle(connection, 'release_quota_usage', key, reason);
+      }
+      for (const file of [
+        '20261129173812_require_image_rejection_evidence.sql',
+        '20261129180106_validate_image_rejection_evidence.sql',
+        '20261129180106_validate_image_rejection_evidence.sql'
+      ]) {
+        await client.query(
+          readFileSync(
+            new URL('../../../../../supabase/migrations/' + file, import.meta.url),
+            'utf8'
+          )
+        );
+      }
+      const receipts = await client.query(
+        'SELECT idempotency_key FROM app_private.image_rejection_reason_rewrite_receipts WHERE idempotency_key IN ($1, $2)',
+        [changedKey, unchangedKey]
+      );
+      expect(receipts.rows).toEqual([{ idempotency_key: changedKey }]);
+      await client.query(`
+        ALTER TABLE quota_usage_reservations DROP CONSTRAINT quota_rejection_reason_requires_evidence;
+        UPDATE quota_usage_reservations AS reservation
+        SET reason = 'provider_model_not_found'
+        FROM app_private.image_rejection_reason_rewrite_receipts AS receipt
+        WHERE reservation.idempotency_key = receipt.idempotency_key
+          AND reservation.created_at = receipt.reservation_created_at
+          AND reservation.rejection_request_id IS NULL
+          AND reservation.reason = 'legacy_provider_model_not_found';
+      `);
+      for (const [key, reason] of [
+        [changedKey, prior],
+        [unchangedKey, legacy]
+      ] as const) {
+        expect(await lifecycle(connection, 'release_quota_usage', key, reason)).toMatchObject({
+          status: 'released',
+          idempotent: true
+        });
+      }
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
   test('an authorized backend role can read the singleton identity without granting API access', async () => {
     const pool = await openPool();
     const client = await pool.connect();

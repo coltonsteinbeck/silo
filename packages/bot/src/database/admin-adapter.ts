@@ -2,6 +2,7 @@ import { isManagedGuildCustomPromptDisabled } from '../security/guild-persona-po
 import { Pool } from 'pg';
 import { redactUrlForTelemetry, redactUrlSecurityMetadata } from '../security/url-telemetry';
 import { createHash } from 'crypto';
+import { performance } from 'node:perf_hooks';
 import {
   ServerConfig,
   AuditLog,
@@ -15,6 +16,7 @@ import { hashPrompt } from '../security/prompt-policy';
 
 const QUOTA_LOCAL_DATE_SQL = `quota_local_date()`;
 const QUOTA_QUERY_TIMEOUT_MS = 5_000;
+const PERMISSIONS_QUERY_TIMEOUT_MS = 5_000;
 
 export interface PatchNotesWebhook {
   guildId: string;
@@ -249,9 +251,12 @@ export class AdminAdapter {
 
   // Server Configuration
   async getServerConfig(guildId: string): Promise<ServerConfig | null> {
-    const result = await this.pool.query('SELECT * FROM server_config WHERE guild_id = $1', [
-      guildId
-    ]);
+    const query = {
+      text: 'SELECT * FROM server_config WHERE guild_id = $1',
+      values: [guildId],
+      query_timeout: PERMISSIONS_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query(query);
 
     if (result.rows.length === 0) return null;
 
@@ -896,10 +901,12 @@ export class AdminAdapter {
 
   // User Roles
   async getUserRole(guildId: string, userId: string): Promise<UserRole | null> {
-    const result = await this.pool.query(
-      'SELECT * FROM user_roles WHERE guild_id = $1 AND user_id = $2',
-      [guildId, userId]
-    );
+    const query = {
+      text: 'SELECT * FROM user_roles WHERE guild_id = $1 AND user_id = $2',
+      values: [guildId, userId],
+      query_timeout: PERMISSIONS_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query(query);
 
     if (result.rows.length === 0) return null;
 
@@ -1451,17 +1458,60 @@ export class AdminAdapter {
   async commitQuotaUsage(
     idempotencyKey: string,
     actualAmount: number,
-    queryTimeoutMs = QUOTA_QUERY_TIMEOUT_MS
+    queryTimeoutMs = QUOTA_QUERY_TIMEOUT_MS,
+    totalTimeoutMs?: number
   ): Promise<QuotaReservationLifecycleRow> {
     const text = 'SELECT * FROM commit_quota_usage($1, $2)';
     const values = [idempotencyKey, actualAmount];
     // On read timeout pg-pool removes the checked-out connection.
     const query = { text, values, query_timeout: queryTimeoutMs };
-    const result = await this.pool.query(query);
+    const result =
+      totalTimeoutMs === undefined
+        ? await this.pool.query(query)
+        : await this.queryQuotaCommitBeforeDeadline(query, totalTimeoutMs);
     if (!result.rows[0]) {
       throw new Error('Quota commit returned no result');
     }
     return mapQuotaLifecycleRow(result.rows[0]);
+  }
+
+  private async queryQuotaCommitBeforeDeadline(
+    query: { text: string; values: (string | number)[]; query_timeout: number },
+    timeoutMs: number
+  ) {
+    const deadline = performance.now() + timeoutMs;
+    const connection = this.pool.connect();
+    const expired = Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () => expired.reject(new Error('Quota connection timed out')),
+      timeoutMs
+    );
+    let client;
+    try {
+      client = await Promise.race([connection, expired.promise]);
+    } catch (error) {
+      // A pending pool checkout cannot be canceled. Release it without querying
+      // when it eventually completes.
+      void connection.then(
+        lateClient => lateClient.release(),
+        () => {}
+      );
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    let failed = true;
+    try {
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) throw new Error('Quota connection timed out');
+      const boundedQuery = { ...query, query_timeout: Math.min(remaining, query.query_timeout) };
+      const result = await client.query(boundedQuery);
+      failed = false;
+      return result;
+    } finally {
+      client.release(failed);
+    }
   }
 
   async getVoiceQuotaDatabaseId(): Promise<string> {

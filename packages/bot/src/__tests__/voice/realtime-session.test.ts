@@ -1,6 +1,7 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { RealtimeSession } from '../../voice/realtime-session';
 import { VoiceOutputGate } from '../../voice/output-gate';
+import * as promptSafety from '../../security/prompt-safety';
 import { PassThrough } from 'node:stream';
 import { EventEmitter, once } from 'node:events';
 import { OpusEncoder } from 'mediaplex';
@@ -28,7 +29,7 @@ describe('Realtime GA session', () => {
     const sendText = mock();
     session.sendText = sendText;
     session.sendGreeting('Hello');
-    expect(sendText).toHaveBeenCalledWith('Hello');
+    expect(sendText).toHaveBeenCalledWith('Hello', true);
     await session.disconnect();
   });
 
@@ -48,6 +49,26 @@ describe('Realtime GA session', () => {
     expect(sent).toHaveLength(messagesAfterResponse);
     expect(internal.pendingResponseToken).toBe(pendingToken);
     await session.disconnect();
+  });
+
+  test('suppresses a greeting if user audio arrives during its safety check', async () => {
+    const { session, internal, sent } = setup();
+    internal.turnVersion = 0;
+    const check =
+      Promise.withResolvers<Awaited<ReturnType<typeof promptSafety.evaluatePromptSafety>>>();
+    const safety = spyOn(promptSafety, 'evaluatePromptSafety').mockReturnValue(check.promise);
+    try {
+      session.sendGreeting();
+      expect(safety).toHaveBeenCalledTimes(1);
+      session.sendAudio(Buffer.alloc(2));
+      const afterAudio = sent.length;
+      check.resolve({ allowed: true } as Awaited<typeof check.promise>);
+      await check.promise;
+      expect(sent).toHaveLength(afterAudio);
+    } finally {
+      safety.mockRestore();
+      await session.disconnect();
+    }
   });
 
   test.each(['stale', 'empty'])('deletes %s unapproved input from provider history', async kind => {

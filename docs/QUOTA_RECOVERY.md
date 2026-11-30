@@ -8,8 +8,12 @@
    UNION ALL
    SELECT 'measurements', COUNT(*) FROM measurements
    UNION ALL
-   SELECT 'starts', COUNT(*) FROM starts;
+   SELECT 'starts', COUNT(*) FROM starts
+   UNION ALL
+   SELECT 'authorized_starts', COUNT(*) FROM authorized_starts;
    ```
+
+   Inspect `unresolved_authorized_starts` separately. Preserve those records for review of unknown outcomes. Leave periodic replay enabled on the compatible binary until `authorized_starts` is empty. Shutdown alone does not process that queue.
 
 3. Also check the voice journal for the same application and singleton UUID. Inspect unresolved records separately and preserve them for review.
 

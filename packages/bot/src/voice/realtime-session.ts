@@ -336,8 +336,8 @@ export class RealtimeSession {
   /**
    * Send a text message for the AI to respond to (with voice)
    */
-  sendText(text: string): void {
-    this.sendTextGuarded(text).catch(error => {
+  sendText(text: string, isGreeting = false): void {
+    this.sendTextGuarded(text, isGreeting).catch(error => {
       this.handleVoiceSafetyError('Failed to send guarded voice text', error);
     });
   }
@@ -351,7 +351,8 @@ export class RealtimeSession {
     if (this.sentUserAudio || this.turnVersion > 0) return;
     this.sendText(
       greeting ||
-        'Introduce yourself briefly and explain that you can answer questions. Keep it under 15 seconds.'
+        'Introduce yourself briefly and explain that you can answer questions. Keep it under 15 seconds.',
+      true
     );
   }
 
@@ -393,7 +394,7 @@ export class RealtimeSession {
     }
   }
 
-  private async sendTextGuarded(text: string): Promise<void> {
+  private async sendTextGuarded(text: string, isGreeting: boolean): Promise<void> {
     this.interruptPlayback();
     const version = this.turnVersion;
     let safetyResult;
@@ -406,12 +407,13 @@ export class RealtimeSession {
         userId: this.userId
       });
     } catch (error) {
-      if (version === this.turnVersion)
+      if (version === this.turnVersion && !(isGreeting && this.sentUserAudio))
         this.handleVoiceSafetyError('Voice text guardrail evaluation failed', error);
       return;
     }
 
-    if (version !== this.turnVersion || !this.isConnected()) return;
+    if (version !== this.turnVersion || !this.isConnected() || (isGreeting && this.sentUserAudio))
+      return;
     if (!safetyResult.allowed) {
       this.emitVoiceSafetyFallback(safetyResult.reasons, safetyResult.moderationCategories);
       return;

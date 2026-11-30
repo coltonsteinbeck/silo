@@ -310,7 +310,7 @@ export class SpeakCommand implements Command {
       content: 'The voice session ended before you could join. Run `/speak` to try again.'
     };
     const canGreet = () =>
-      voiceSessionManager.isUserSpeaking(guildId, userId, session) &&
+      voiceSessionManager.isReadyForSpeaker(guildId, userId, session) &&
       hasChannelAccess() &&
       requesterCanSpeakAndHear() &&
       botCanParticipate();

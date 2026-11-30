@@ -13,6 +13,7 @@ const RETRY_INTERVAL_MS = 60_000;
 const COMMIT_TIMEOUT_MS = 5_000;
 const REPLAY_BATCH_SIZE = 25;
 const SHUTDOWN_SETTLEMENT_CONCURRENCY = 4;
+const SHUTDOWN_SETTLEMENT_ATTEMPT_MS = 1_000;
 
 class ConflictingMeasurement extends Error {}
 
@@ -180,20 +181,29 @@ export class VoiceQuotaJournal {
     }
   }
 
-  private async commit(key: string, minutes: number): Promise<void> {
+  private async commit(key: string, minutes: number, totalTimeoutMs?: number): Promise<void> {
     const existing = this.settlements.get(key);
     if (existing) {
       if (existing.minutes !== minutes)
         throw new ConflictingMeasurement('Conflicting voice settlement');
       return existing.done;
     }
-    const done = this.commitMeasurement(key, minutes).finally(() => this.settlements.delete(key));
+    const done = this.commitMeasurement(key, minutes, totalTimeoutMs).finally(() =>
+      this.settlements.delete(key)
+    );
     this.settlements.set(key, { minutes, done });
     return done;
   }
 
-  private async commitMeasurement(key: string, minutes: number): Promise<void> {
-    const result = await this.store.commitQuotaUsage(key, minutes, COMMIT_TIMEOUT_MS);
+  private async commitMeasurement(
+    key: string,
+    minutes: number,
+    totalTimeoutMs?: number
+  ): Promise<void> {
+    const result =
+      totalTimeoutMs === undefined
+        ? await this.store.commitQuotaUsage(key, minutes, COMMIT_TIMEOUT_MS)
+        : await this.store.commitQuotaUsage(key, minutes, COMMIT_TIMEOUT_MS, totalTimeoutMs);
     if (
       result.idempotencyKey !== key ||
       result.status !== 'committed' ||
@@ -237,20 +247,38 @@ export class VoiceQuotaJournal {
     const worker = async () => {
       while (!signal?.aborted && (signal || !this.closing) && next < batch.length) {
         const [key, minutes] = batch[next++]!;
-        await this.settleUnjournaled(key, minutes);
+        await this.settleUnjournaled(key, minutes, Boolean(signal));
       }
     };
     const concurrency = signal ? SHUTDOWN_SETTLEMENT_CONCURRENCY : 1;
     await Promise.all(Array.from({ length: Math.min(concurrency, batch.length) }, worker));
   }
 
-  private async settleUnjournaled(key: string, minutes: number): Promise<void> {
+  private async settleUnjournaled(key: string, minutes: number, draining: boolean): Promise<void> {
     if (this.unjournaled.get(key) !== minutes) return;
     try {
       this.record(key, minutes);
       // A measurement owned by this runtime can settle directly if SQLite is unavailable.
       if (this.unjournaled.has(key) && this.ownedMeasurements.has(key)) {
-        await this.commit(key, minutes);
+        if (draining) {
+          const expired = Promise.withResolvers<never>();
+          // A periodic settlement may already own this key. Give it the same
+          // wait budget without starting another commit or blocking later keys.
+          const timer = setTimeout(
+            () => expired.reject(new Error('Voice settlement timed out')),
+            SHUTDOWN_SETTLEMENT_ATTEMPT_MS
+          );
+          try {
+            await Promise.race([
+              this.commit(key, minutes, SHUTDOWN_SETTLEMENT_ATTEMPT_MS),
+              expired.promise
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+        } else {
+          await this.commit(key, minutes);
+        }
         this.unjournaled.delete(key);
         this.ownedMeasurements.delete(key);
       }

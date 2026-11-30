@@ -1,8 +1,22 @@
 -- The previous transaction installed the guard for new writes. Validate
 -- existing rows now without holding the earlier exclusive DDL lock.
-UPDATE public.quota_usage_reservations
-SET reason = 'legacy_provider_model_not_found'
-WHERE reason = 'provider_model_not_found' AND rejection_request_id IS NULL;
+CREATE TABLE IF NOT EXISTS app_private.image_rejection_reason_rewrite_receipts (
+  idempotency_key TEXT NOT NULL,
+  reservation_created_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (idempotency_key, reservation_created_at)
+);
+ALTER TABLE app_private.image_rejection_reason_rewrite_receipts ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE app_private.image_rejection_reason_rewrite_receipts FROM PUBLIC;
+
+WITH rewritten AS (
+  UPDATE public.quota_usage_reservations
+  SET reason = 'legacy_provider_model_not_found'
+  WHERE reason = 'provider_model_not_found' AND rejection_request_id IS NULL
+  RETURNING idempotency_key, created_at
+)
+INSERT INTO app_private.image_rejection_reason_rewrite_receipts
+SELECT idempotency_key, created_at FROM rewritten
+ON CONFLICT DO NOTHING;
 
 ALTER TABLE public.quota_usage_reservations
   VALIDATE CONSTRAINT quota_usage_reservations_settlement_version,
@@ -10,5 +24,15 @@ ALTER TABLE public.quota_usage_reservations
   VALIDATE CONSTRAINT quota_usage_reservations_rejection_evidence,
   VALIDATE CONSTRAINT quota_rejection_reason_requires_evidence;
 
--- Before removing these guards, delete this validation's tracking row as part
--- of the guard rollback. Validation does not change enforcement for new writes.
+-- To roll back the rewrite, pause admission and reverse dependent migrations.
+-- In a transaction, remove quota_rejection_reason_requires_evidence before
+-- restoring the exact rows recorded here:
+-- UPDATE public.quota_usage_reservations AS r
+-- SET reason = 'provider_model_not_found'
+-- FROM app_private.image_rejection_reason_rewrite_receipts AS receipt
+-- WHERE r.idempotency_key = receipt.idempotency_key
+--   AND r.created_at = receipt.reservation_created_at
+--   AND r.rejection_request_id IS NULL
+--   AND r.reason = 'legacy_provider_model_not_found';
+-- Drop the receipt table and remove this migration's tracking row. Restore
+-- the older constraint definitions in the same schema rollback.
