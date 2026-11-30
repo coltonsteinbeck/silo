@@ -130,6 +130,15 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Was Product X still available in 2020?')).toBe(false);
     expect(isCurrentStatusQuestion('Is Product X still available now?')).toBe(true);
     expect(
+      isCurrentStatusQuestion('Did the game released in 2020 receive any updates today?')
+    ).toBe(true);
+    expect(
+      isCurrentStatusQuestion('What updates did the game released in 2020 get this week?')
+    ).toBe(true);
+    expect(
+      isCurrentStatusQuestion('Was the game now called Product X still available in 2020?')
+    ).toBe(false);
+    expect(
       isCurrentStatusQuestion(
         'Explain the difference between a current version and a supported version'
       )
