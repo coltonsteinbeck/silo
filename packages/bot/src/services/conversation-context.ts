@@ -203,9 +203,14 @@ const CURRENT_DATE_QUESTION =
 const CURRENT_STATUS_CUE =
   /\b(?:today|now|current|currently|latest|recent|yet|already|still|this week|right now|up[- ]to[- ]date)\b/i;
 const CURRENT_STATUS_SUBJECT =
-  /\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|come out|out now|available|support(?:ed)?|status|updates?|news|versions?)\b/i;
+  /\b(?:releas(?:e|ed|ing)|launch(?:ed|ing)?|come out|out now|available|status|updates?|news|versions?)\b/i;
 const IMPLICIT_RELEASE_STATUS =
-  /^(?:has|have|is|are|did)\b.{1,180}\b(?:releas(?:e|ed)|launch(?:ed)?|out yet|(?:available|supported)(?: yet)?)\b[?.!]*$/i;
+  /^(?:has|have|is|are|did)\b.{1,180}\b(?:releas(?:e|ed)|launch(?:ed)?|out yet|available(?: yet)?)\b[?.!]*$/i;
+const PRODUCT_SUPPORT_QUESTION =
+  /^(?:(?:is|are)\b.{1,180}\bsupported\b|(?:does|do)\b.{1,180}\bsupport\s).{0,100}$/i;
+const PRODUCT_SUPPORT_SUBJECT =
+  /\b(?:products?|software|hardware|apps?|applications?|operating systems?|browsers?|libraries?|packages?|drivers?|devices?|frameworks?|plugins?|versions?|releases?|apis?|sdks?)\b/i;
+const VERSIONED_PRODUCT_NAME = /\b[A-Z][\w.+-]*\s+[vV]?\d+(?:\.\d+)*\b/;
 const CURRENT_STATUS_RECHECK =
   /^(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:check|look|verify|search)(?:\s+(?:that|it|this))?\s+again\s*[?.!]*$/i;
 const TEXT_TASK_REQUEST =
@@ -242,7 +247,9 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
   if (hasHistoricalStatusReference(normalized)) return false;
   return (
     (CURRENT_STATUS_CUE.test(normalized) && CURRENT_STATUS_SUBJECT.test(normalized)) ||
-    IMPLICIT_RELEASE_STATUS.test(normalized)
+    IMPLICIT_RELEASE_STATUS.test(normalized) ||
+    (PRODUCT_SUPPORT_QUESTION.test(normalized) &&
+      (PRODUCT_SUPPORT_SUBJECT.test(normalized) || VERSIONED_PRODUCT_NAME.test(normalized)))
   );
 }
 

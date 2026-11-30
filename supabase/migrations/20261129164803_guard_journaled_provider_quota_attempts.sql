@@ -245,20 +245,7 @@ BEGIN
       PERFORM 1 FROM public.guild_daily_usage
       WHERE guild_id = v_candidate.guild_id AND usage_date = v_candidate.usage_date
       FOR UPDATE SKIP LOCKED;
-      IF NOT FOUND THEN
-        -- An existing row was locked. A missing aggregate can be recreated.
-        IF EXISTS (
-          SELECT 1 FROM public.guild_daily_usage
-          WHERE guild_id = v_candidate.guild_id AND usage_date = v_candidate.usage_date
-        ) THEN CONTINUE; END IF;
-        INSERT INTO public.guild_daily_usage (guild_id, usage_date)
-        VALUES (v_candidate.guild_id, v_candidate.usage_date)
-        ON CONFLICT ON CONSTRAINT guild_daily_usage_pkey DO NOTHING;
-        PERFORM 1 FROM public.guild_daily_usage
-        WHERE guild_id = v_candidate.guild_id AND usage_date = v_candidate.usage_date
-        FOR UPDATE SKIP LOCKED;
-        IF NOT FOUND THEN CONTINUE; END IF;
-      END IF;
+      IF NOT FOUND THEN CONTINUE; END IF;
 
       SELECT r.* INTO v_current FROM public.quota_usage_reservations r
       WHERE r.idempotency_key = v_candidate.idempotency_key;

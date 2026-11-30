@@ -1401,15 +1401,18 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
-  test('cancels only an unpaid attempt and reconciles a measured purged day', async () => {
+  test('cancels only an unpaid attempt and upgrades reconciliation of a measured purged day', async () => {
     const pool = await openPool();
+    const client = await pool.connect();
+    const connection = client as unknown as Pool;
     const guildId = randomUUID();
     const cancelled = randomUUID();
     const measured = randomUUID();
     try {
-      await installFixture(pool, guildId, generousLimits);
+      await client.query('BEGIN');
+      await installFixture(connection, guildId, generousLimits);
       for (const key of [cancelled, measured]) {
-        await reserve(pool, {
+        await reserve(connection, {
           key,
           guildId,
           userId: 'member',
@@ -1417,29 +1420,52 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           requested: 1,
           minimum: 1
         });
-        await lifecycle(pool, 'mark_quota_usage_attempted', key);
+        await lifecycle(connection, 'mark_quota_usage_attempted', key);
       }
-      await new AdminAdapter(pool).cancelUndispatchedQuotaUsage(cancelled);
-      await pool.query('SELECT public.record_quota_usage_actual($1, 1)', [measured]);
-      await expect(new AdminAdapter(pool).cancelUndispatchedQuotaUsage(measured)).rejects.toThrow();
-      await pool.query(
+      await new AdminAdapter(connection).cancelUndispatchedQuotaUsage(cancelled);
+      await client.query('SELECT public.record_quota_usage_actual($1, 1)', [measured]);
+      await expect(
+        new AdminAdapter(connection).cancelUndispatchedQuotaUsage(measured)
+      ).rejects.toThrow();
+      await client.query(
         "UPDATE public.quota_usage_reservations SET created_at = NOW() - INTERVAL '4 hours', expires_at = NOW() - INTERVAL '1 hour' WHERE idempotency_key = $1",
         [measured]
       );
-      await pool.query('DELETE FROM public.guild_daily_usage WHERE guild_id = $1', [guildId]);
-      expect(
-        (await pool.query('SELECT * FROM public.reconcile_expired_quota_reservations(1)')).rows
-      ).toEqual([{ processed: 1, committed: 1, released: 0, failed: 0 }]);
+      await client.query('DELETE FROM public.guild_daily_usage WHERE guild_id = $1', [guildId]);
+      const guardMigration = readFileSync(
+        new URL(
+          '../../../../../supabase/migrations/20261129164803_guard_journaled_provider_quota_attempts.sql',
+          import.meta.url
+        ),
+        'utf8'
+      );
+      const recoveryMigration = readFileSync(
+        new URL(
+          '../../../../../supabase/migrations/20261129235900_confirm_quota_recovery.sql',
+          import.meta.url
+        ),
+        'utf8'
+      );
+      await client.query(guardMigration);
+      const reconcile = 'SELECT * FROM public.reconcile_expired_quota_reservations(1)';
+      expect((await client.query(reconcile)).rows).toEqual([
+        { processed: 0, committed: 0, released: 0, failed: 0 }
+      ]);
+      await client.query(recoveryMigration);
+      expect((await client.query(reconcile)).rows).toEqual([
+        { processed: 1, committed: 1, released: 0, failed: 0 }
+      ]);
       expect(
         (
-          await pool.query(
+          await client.query(
             'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
             [measured]
           )
         ).rows
       ).toEqual([{ status: 'committed' }]);
     } finally {
-      await cleanupFixtures(pool, [guildId]);
+      await client.query('ROLLBACK');
+      client.release();
       await pool.end();
     }
   });
