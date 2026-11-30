@@ -11,7 +11,7 @@ import {
   createMockPermissionManager,
   createMockGuildMember
 } from '@silo/core/test-setup';
-import { GuildMember } from 'discord.js';
+import { GuildMember, MessageFlags } from 'discord.js';
 import { ConfigCommand } from '../../commands/config';
 
 function installPromptGuild(
@@ -217,9 +217,15 @@ describe('ConfigCommand', () => {
           expect(interaction._getReplies()).toEqual([
             {
               content: `You need Discord Administrator permission to ${action} the system prompt.`,
-              ephemeral: true
+              ...(action === 'edit' ? { ephemeral: true } : {})
             }
           ]);
+          if (action === 'edit') {
+            expect(interaction.deferReply).not.toHaveBeenCalled();
+          } else {
+            expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+            expect(interaction.reply).not.toHaveBeenCalled();
+          }
           expect(mockAdminDb.getSystemPrompt).not.toHaveBeenCalled();
           expect(mockAdminDb.setSystemPrompt).not.toHaveBeenCalled();
           expect(mockAdminDb.toggleSystemPrompt).not.toHaveBeenCalled();
@@ -268,9 +274,7 @@ describe('ConfigCommand', () => {
         expect(fetch).toHaveBeenCalledWith({ user: interaction.user.id, force: true });
         expect(mockPermissions.isAdmin).not.toHaveBeenCalled();
         expect(mockAdminDb.toggleSystemPrompt).not.toHaveBeenCalled();
-        expect(interaction._getReplies()).toEqual([
-          { content: 'Could not verify permissions.', ephemeral: true }
-        ]);
+        expect(interaction._getReplies()).toEqual([{ content: 'Could not verify permissions.' }]);
       });
 
       test('withholds the edit form when Administrator is revoked during prefill', async () => {
@@ -298,6 +302,68 @@ describe('ConfigCommand', () => {
             ephemeral: true
           }
         ]);
+      });
+
+      test.each(['member lookup', 'role lookup'])(
+        'denies editing within the modal response budget if %s stalls',
+        async stalledStep => {
+          const member = Object.create(GuildMember.prototype, {
+            permissions: { value: { has: () => true } }
+          });
+          const interaction = Object.assign(
+            createMockInteraction({
+              options: { subcommand: 'system-prompt', action: 'edit' },
+              member
+            }),
+            { createdTimestamp: Date.now() - 2260 }
+          );
+          const fetch = installPromptGuild(interaction);
+          if (stalledStep === 'member lookup') {
+            fetch.mockImplementation(() => new Promise(() => {}));
+          } else {
+            mockPermissions.isAdmin = mock(() => new Promise(() => {}));
+          }
+          mockAdminDb.getSystemPrompt = mock();
+
+          await Promise.race([
+            command.execute(interaction as never),
+            Bun.sleep(850).then(() => {
+              throw new Error('Modal verification exceeded its budget');
+            })
+          ]);
+
+          expect(interaction.deferReply).not.toHaveBeenCalled();
+          expect(interaction.showModal).not.toHaveBeenCalled();
+          expect(interaction.reply).toHaveBeenCalledTimes(1);
+          expect(mockAdminDb.getSystemPrompt).not.toHaveBeenCalled();
+        }
+      );
+
+      test('opens an unfilled modal when the membership check leaves little prefill time', async () => {
+        const member = Object.create(GuildMember.prototype, {
+          permissions: { value: { has: () => true } }
+        });
+        const interaction = Object.assign(
+          createMockInteraction({
+            options: { subcommand: 'system-prompt', action: 'edit' },
+            member
+          }),
+          { createdTimestamp: Date.now() - 2260 }
+        );
+        installPromptGuild(interaction);
+        mockAdminDb.getSystemPrompt = mock(() => new Promise(() => {}));
+
+        await Promise.race([
+          command.execute(interaction as never),
+          Bun.sleep(850).then(() => {
+            throw new Error('Prefill exceeded the modal budget');
+          })
+        ]);
+
+        expect(mockAdminDb.getSystemPrompt).toHaveBeenCalledTimes(1);
+        expect(interaction.deferReply).not.toHaveBeenCalled();
+        expect(interaction.showModal).toHaveBeenCalledTimes(1);
+        expect(interaction.reply).not.toHaveBeenCalled();
       });
 
       test('shows edit modal even when prompt preload fails', async () => {
