@@ -168,6 +168,27 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
           }
         }
       });
+      connection.rejoin({ channelId: '7', selfDeaf: true, selfMute: false });
+      stateUpdate('stale-attempt-session', '7');
+      serverUpdate(null);
+      expect(connection.state.status).toBe(VoiceConnectionStatus.Disconnected);
+      connection.rejoin({ channelId: '7', selfDeaf: true, selfMute: false });
+      serverUpdate('fresh-attempt.example.invalid');
+      expect(openSocket).toHaveBeenCalledTimes(9);
+      stateUpdate('fresh-attempt-session', '7');
+      expect(openSocket).toHaveBeenCalledTimes(10);
+      expect(connection.state).toMatchObject({
+        networking: { state: { connectionOptions: { sessionId: 'fresh-attempt-session' } } }
+      });
+
+      connection.rejoin({ channelId: '8', selfDeaf: true, selfMute: false });
+      stateUpdate('state-first-session', '8');
+      serverUpdate(null);
+      serverUpdate('state-first.example.invalid');
+      expect(openSocket).toHaveBeenCalledTimes(11);
+      expect(connection.state).toMatchObject({
+        networking: { state: { connectionOptions: { sessionId: 'state-first-session' } } }
+      });
     } finally {
       openSocket.mockRestore();
       connection.destroy();

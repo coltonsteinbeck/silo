@@ -99,6 +99,10 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Is the film out?')).toBe(true);
     expect(isCurrentStatusQuestion('Did it Launch Before Windows Launched?')).toBe(false);
     expect(isCurrentStatusQuestion('Has Product X launched?')).toBe(true);
+    expect(isCurrentStatusQuestion('Has iOS 18 been released?')).toBe(true);
+    expect(isCurrentStatusQuestion('Has macOS been released?')).toBe(true);
+    expect(isCurrentStatusQuestion('Has eBay 2 been released?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is the mutex for iOS 18 released?')).toBe(false);
     expect(isCurrentStatusQuestion('Is Product X available now?')).toBe(true);
     expect(isCurrentStatusQuestion('Is Adobe After Effects available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 available?')).toBe(true);

@@ -16,6 +16,7 @@ const COMMIT_TIMEOUT_MS = 5_000;
 const REPLAY_BATCH_SIZE = 25;
 const SHUTDOWN_SETTLEMENT_CONCURRENCY = 4;
 const SHUTDOWN_SETTLEMENT_ATTEMPT_MS = 1_000;
+const SHUTDOWN_JOURNAL_SWEEP_MS = 100;
 
 class ConflictingMeasurement extends Error {}
 
@@ -248,27 +249,30 @@ export class VoiceQuotaJournal {
     deadlineMs = performance.now() + COMMIT_TIMEOUT_MS
   ): Promise<void> {
     this.closing = true;
-    // Try every SQLite write before waiting on PostgreSQL. Leave time to retry
-    // SQLite after failed commits, and share the remaining time across waves.
-    this.retryJournalWrites(signal);
+    // Synchronous journal writes can delay the abort timer. Reserve most of
+    // the shutdown window for PostgreSQL before retrying the journal again.
+    const now = performance.now();
+    const initialSweepMs = Math.min(SHUTDOWN_JOURNAL_SWEEP_MS, (deadlineMs - now) / 10);
+    this.retryJournalWrites(signal, now + initialSweepMs);
     const batch = [...this.unjournaled].filter(([key]) => this.ownedMeasurements.has(key));
     const concurrency = Math.min(SHUTDOWN_SETTLEMENT_CONCURRENCY, batch.length);
     let next = 0;
     const worker = async () => {
       while (!signal.aborted && next < batch.length) {
+        const remainingMs = deadlineMs - performance.now();
+        if (remainingMs <= 0) break;
         const waves = Math.ceil((batch.length - next) / concurrency);
         const attemptMs = Math.min(
           SHUTDOWN_SETTLEMENT_ATTEMPT_MS,
-          Math.max(1, Math.floor((deadlineMs - performance.now()) / (waves + 1)))
+          Math.max(1, Math.floor(remainingMs / (waves + 1)))
         );
         const [key, minutes] = batch[next++]!;
         await this.settleUnjournaled(key, minutes, attemptMs);
-        if (!signal.aborted) this.retryJournalWrite(key, minutes);
       }
     };
     await Promise.all(Array.from({ length: concurrency }, worker));
-    this.retryJournalWrites(signal);
-    if (!signal.aborted) this.cleanSettledStarts();
+    this.retryJournalWrites(signal, deadlineMs);
+    if (!signal.aborted) this.cleanSettledStarts(deadlineMs);
     if (this.unjournaled.size) {
       logger.warn('Voice measurements still require recovery after shutdown', {
         pending: this.unjournaled.size
@@ -276,9 +280,9 @@ export class VoiceQuotaJournal {
     }
   }
 
-  private retryJournalWrites(signal: AbortSignal): void {
+  private retryJournalWrites(signal: AbortSignal, deadlineMs: number): void {
     for (const [key, minutes] of this.unjournaled) {
-      if (signal.aborted) return;
+      if (signal.aborted || performance.now() >= deadlineMs) return;
       this.retryJournalWrite(key, minutes);
     }
   }
@@ -335,12 +339,13 @@ export class VoiceQuotaJournal {
     }
   }
 
-  private cleanSettledStarts(): void {
-    if (!this.settledStarts.size) return;
+  private cleanSettledStarts(deadlineMs = Infinity): void {
+    if (!this.settledStarts.size || performance.now() >= deadlineMs) return;
     let db: Database | undefined;
     try {
       db = this.open(false);
       for (const key of this.settledStarts) {
+        if (performance.now() >= deadlineMs) break;
         db.run('DELETE FROM voice_starts WHERE reservation_key = ?', [key]);
         this.settledStarts.delete(key);
       }
@@ -428,21 +433,10 @@ export class VoiceQuotaJournal {
             db.run('DELETE FROM voice_starts WHERE reservation_key = ?', [key]);
             continue;
           }
-          if (!(await this.store.getVoiceQuotaReservation(key))) {
-            journal.transaction(() => {
-              journal.run(
-                `INSERT INTO unsettled_starts (reservation_key, fallback_minutes, reservation_status)
-                 VALUES (?, ?, 'missing') ON CONFLICT (reservation_key) DO NOTHING`,
-                [key, minutes]
-              );
-              journal.run('DELETE FROM voice_starts WHERE reservation_key = ?', [key]);
-            })();
-            logger.warn('Voice quota start refers to a missing reservation');
-            continue;
-          }
         } catch {
-          logger.warn('Abandoned voice quota recovery will retry');
+          // Keep the start available after transient failures or loss of reservation access.
         }
+        logger.warn('Unconfirmed voice quota start remains queued for recovery');
         db.run('UPDATE voice_starts SET recover_at = ? WHERE reservation_key = ?', [
           Date.now() + RETRY_INTERVAL_MS,
           key

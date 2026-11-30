@@ -59,6 +59,44 @@ GRANT EXECUTE ON FUNCTION app_private.has_legacy_image_release_receipt(text, tim
 
 Provision the backend login's grants and row policies for the usage tables and quota routines. The quota identity and recovery grants leave the reservation scope defined by those policies. The migration removes only the two table-wide fallback policies. Custom policies and the existing service role policy continue to apply. A custom role that previously relied on a fallback needs an explicit reservation policy for its intended guild scope. Verify identity lookup, a reservation, and recovery using that login in a disposable database before using it to run Silo. If the identity migration reports public or API access, inspect the table and column grants and role memberships. Remove the unintended access through an operator-reviewed change before retrying.
 
-Before narrowing a backend login's guild scope, drain the quota journals under the original login and check both queues for the guilds being removed. If a reservation cannot be read, its measured voice entry and its unconfirmed provider start stay queued. Replay with a login that can see and settle the reservation. If a database administrator confirms the reservation is absent after a restore, account for the journal entry as part of reconciliation and preserve the measured amount for review.
+Before narrowing a backend login's guild scope, drain the quota journals under the original login and check both journals. Unreadable reservations keep their measured voice entries, unconfirmed voice starts, and unconfirmed provider starts queued. Replay with a login that can see and settle the reservation.
+
+## Archiving voice entries after a restore
+
+Stop all Silo processes that share the journal. Have a database administrator verify the singleton identity and confirm the exact reservation key is absent using a role that can see all quota reservations. Back up the voice journal with its WAL before editing it. In the voice journal for that database and bot, bind the confirmed key as `:reservation_key` and run the following transaction.
+
+```sql
+BEGIN IMMEDIATE;
+
+INSERT OR IGNORE INTO unsettled (reservation_key, minutes, reservation_status)
+SELECT reservation_key, minutes, 'missing'
+FROM pending WHERE reservation_key = :reservation_key;
+
+DELETE FROM pending
+WHERE reservation_key = :reservation_key
+  AND EXISTS (
+    SELECT 1 FROM unsettled AS archived
+    WHERE archived.reservation_key = pending.reservation_key
+      AND archived.minutes = pending.minutes
+      AND archived.reservation_status = 'missing'
+  );
+
+INSERT OR IGNORE INTO unsettled_starts (reservation_key, fallback_minutes, reservation_status)
+SELECT reservation_key, fallback_minutes, 'missing'
+FROM voice_starts WHERE reservation_key = :reservation_key;
+
+DELETE FROM voice_starts
+WHERE reservation_key = :reservation_key
+  AND EXISTS (
+    SELECT 1 FROM unsettled_starts AS archived
+    WHERE archived.reservation_key = voice_starts.reservation_key
+      AND archived.fallback_minutes = voice_starts.fallback_minutes
+      AND archived.reservation_status = 'missing'
+  );
+
+COMMIT;
+```
+
+The archive retains the original minutes or fallback estimate. If the active entry remains, check the existing archive for a conflict before proceeding with rollback.
 
 Voice quota starts at authorized provider dispatch. An attempt rejected after dispatch can still consume the one-minute minimum. Failures before authorization release the reservation without a debit.

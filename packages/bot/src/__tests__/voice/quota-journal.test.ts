@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test';
 import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
@@ -330,6 +330,50 @@ test('later voice measurements run when the first shutdown batch stalls', async 
   }
 });
 
+test('a slow initial journal sweep still leaves time for every PostgreSQL attempt', async () => {
+  const operations: string[] = [];
+  const commitQuotaUsage = mock(async (key: string, minutes: number) => {
+    operations.push('postgres');
+    return {
+      idempotencyKey: key,
+      status: 'committed' as const,
+      reservedAmount: 10,
+      actualAmount: minutes,
+      usageDate: '2026-01-01',
+      idempotent: false
+    };
+  });
+  const journal = new VoiceQuotaJournal(
+    { commitQuotaUsage, recoverVoiceQuotaStart, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+  const keys = ['slow-volume-a', 'slow-volume-b', 'slow-volume-c'];
+  for (const key of keys) {
+    journal.begin(key);
+    journal.authorize(key, 10);
+  }
+  chmodSync(directory, 0o755);
+  for (const key of keys) journal.record(key, 2);
+  const record = journal.record.bind(journal);
+  const write = spyOn(journal, 'record').mockImplementation((key, minutes, waitForWriter) => {
+    operations.push('sqlite');
+    Bun.sleepSync(70);
+    record(key, minutes, waitForWriter);
+  });
+  try {
+    await journal.drainOnShutdown(AbortSignal.timeout(600), performance.now() + 600);
+    expect(operations).toEqual(['sqlite', 'postgres', 'postgres', 'postgres']);
+    expect(commitQuotaUsage.mock.calls.map(call => call.slice(0, 2))).toEqual(
+      keys.map(key => [key, 2])
+    );
+  } finally {
+    write.mockRestore();
+    chmodSync(directory, 0o700);
+  }
+});
+
 test('retries SQLite when a shutdown commit fails and journal storage recovers', async () => {
   const commitQuotaUsage = mock(async () => {
     chmodSync(directory, 0o700);
@@ -363,24 +407,24 @@ test('retries SQLite when a shutdown commit fails and journal storage recovers',
   }
 });
 
-test('moves a missing voice start to the unsettled archive after a restore', async () => {
-  const recover = mock(async () => false);
+test('an unreadable voice start remains queued and replays after access returns', async () => {
+  let visible = false;
+  const recover = mock(async (_key: string, _minutes: number) => visible);
   const journal = new VoiceQuotaJournal(
     {
       commitQuotaUsage: mock(),
       recoverVoiceQuotaStart: recover,
-      getVoiceQuotaReservation: async () => null
+      getVoiceQuotaReservation: async () => (visible ? getVoiceQuotaReservation() : null)
     },
     'app',
     database,
     directory
   );
-  journal.begin('restored-away');
-  journal.authorize('restored-away', 10);
-  journal.cancel('restored-away');
-  await journal.flush(Date.now() + 11 * 60_000);
-  await journal.flush(Date.now() + 12 * 60_000);
-  expect(recover).toHaveBeenCalledTimes(1);
+  journal.begin('unreadable-start');
+  journal.authorize('unreadable-start', 10);
+  journal.cancel('unreadable-start');
+  const later = Date.now() + 12 * 60_000;
+  await journal.flush(later);
   const db = openLocalQuotaJournal(
     join(
       directory,
@@ -388,10 +432,17 @@ test('moves a missing voice start to the unsettled archive after a restore', asy
     )
   );
   try {
-    expect(db.query('SELECT * FROM voice_starts').all()).toEqual([]);
-    expect(db.query('SELECT * FROM unsettled_starts').all()).toEqual([
-      { reservation_key: 'restored-away', fallback_minutes: 10, reservation_status: 'missing' }
+    expect(db.query('SELECT reservation_key, fallback_minutes FROM voice_starts').all()).toEqual([
+      { reservation_key: 'unreadable-start', fallback_minutes: 10 }
     ]);
+    expect(db.query('SELECT * FROM unsettled_starts').all()).toEqual([]);
+    visible = true;
+    await journal.flush(later + 61_000);
+    expect(recover.mock.calls).toEqual([
+      ['unreadable-start', 10],
+      ['unreadable-start', 10]
+    ]);
+    expect(db.query('SELECT * FROM voice_starts').all()).toEqual([]);
   } finally {
     db.close();
   }
