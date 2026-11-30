@@ -138,6 +138,8 @@ describe('conversation-context', () => {
       false
     );
     expect(isCurrentStatusQuestion('Did the update from last week release yet?')).toBe(true);
+    expect(isCurrentStatusQuestion('Did the November 30, 2026 update release?')).toBe(true);
+    expect(isCurrentStatusQuestion('Did the update release on November 30, 2026?')).toBe(false);
     expect(isCurrentStatusQuestion('Did the update release last week?')).toBe(false);
     expect(isCurrentStatusQuestion('Did the update from 2020 release?')).toBe(true);
     expect(isCurrentStatusQuestion('Did the update release in 2020?')).toBe(false);

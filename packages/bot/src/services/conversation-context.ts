@@ -303,12 +303,18 @@ export function hasHistoricalStatusReference(text: string): boolean {
   }
   // A date before the requested status can describe its subject. A date can
   // still qualify the requested event when followed by a platform or region.
-  const years = [...text.matchAll(HISTORICAL_YEAR)];
-  const dates = [
-    ...years,
+  const subjectStart = subject ? text.indexOf(subject) : -1;
+  const subjectEnd = subjectStart + (subject?.length ?? 0);
+  const isOutsideSubject = (date: RegExpMatchArray) => {
+    const start = date.index ?? 0;
+    return subjectStart === -1 || start < subjectStart || start + date[0].length > subjectEnd;
+  };
+  const years = [...text.matchAll(HISTORICAL_YEAR)].filter(isOutsideSubject);
+  const otherDates = [
     ...text.matchAll(HISTORICAL_RELATIVE_PERIOD),
     ...text.matchAll(CALENDAR_DATE)
-  ];
+  ].filter(isOutsideSubject);
+  const dates = [...years, ...otherDates];
   const afterDate = (date: RegExpMatchArray) => text.slice((date.index ?? 0) + date[0].length);
   const isEventDate = (date: RegExpMatchArray) => {
     const suffix = afterDate(date).replace(/^\s*,\s*if any\s*,/i, '');

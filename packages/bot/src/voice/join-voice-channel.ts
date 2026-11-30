@@ -127,9 +127,28 @@ export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {
 
           // A same-channel session refresh may arrive after forwarding the server packet.
           const serverMatches = serverAwaitingChannel === packet.channel_id;
+          const conflictingServer = serverAwaitingChannel !== undefined && !serverMatches;
           stateAwaitingServer = !serverMatches;
           serverAwaitingChannel = undefined;
-          if (serverMatches) connection?.configureNetworking();
+          if (serverMatches) {
+            connection?.configureNetworking();
+          } else if (conflictingServer) {
+            const channelId = packet.channel_id;
+            // The forwarded packet has no channel ID. Give an already queued server
+            // update a chance to arrive, then request a fresh handshake in the confirmed channel.
+            queueMicrotask(() => {
+              if (
+                connection &&
+                stateAwaitingServer &&
+                !transition.channelId &&
+                transition.confirmedState?.channel_id === channelId &&
+                transition.confirmedState.session_id === packet.session_id
+              ) {
+                const { selfDeaf, selfMute } = connection.joinConfig;
+                connection.rejoin({ channelId, selfDeaf, selfMute });
+              }
+            });
+          }
         }
       });
       return {

@@ -14,7 +14,7 @@ import {
 
 test.each(['server-first', 'state-first', 'replacement-server-first'])(
   'voice starts the handshake with %s gateway packets',
-  order => {
+  async order => {
     const guildId = '1';
     const channelId = '2';
     const destroyAdapter = mock(() => {});
@@ -269,10 +269,17 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
       serverUpdate('previous-channel-failover.example.invalid');
       stateUpdate('refreshed-session', '10');
       const handshakeCount = openSocket.mock.calls.length;
+      const sendsBeforeMove = sendPayload.mock.calls.length;
       stateUpdate('server-first-move-session', '11');
       expect(openSocket).toHaveBeenCalledTimes(handshakeCount);
       expect(isVoiceReadyInChannel(connection, '11')).toBe(false);
+      await Promise.resolve();
+      expect(sendPayload).toHaveBeenCalledTimes(sendsBeforeMove + 1);
+      expect(sendPayload.mock.calls.at(-1) as unknown).toEqual([
+        expect.objectContaining({ d: expect.objectContaining({ channel_id: '11' }) })
+      ]);
       serverUpdate('server-first-move.example.invalid');
+      stateUpdate('server-first-move-session', '11');
       expect(connection.state).toMatchObject({
         status: VoiceConnectionStatus.Connecting,
         networking: {
