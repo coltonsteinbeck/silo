@@ -257,12 +257,23 @@ apply_migration_with_tracking() {
     local db_url="$1"
     local migration_file="$2"
     local filename
+    local acl_phase=''
+    local acl_capture="$SCRIPT_DIR/../supabase/migrations/20261130160200_record_quota_acl_provenance.sql"
     local -a sources=(-f "$migration_file")
 
     filename=$(basename "$migration_file")
-    if [ "$filename" = '20261129192000_allow_backend_quota_identity_read.sql' ]; then
-        # Retire the historical table-wide policies before this ACL replay commits.
-        sources+=(-f "$SCRIPT_DIR/../supabase/migrations/20261130125800_keep_quota_reservations_guild_scoped.sql")
+    case "$filename" in
+        20261129192000_allow_backend_quota_identity_read.sql)
+            # Retire the historical table-wide policies before this ACL replay commits.
+            sources+=(-f "$SCRIPT_DIR/../supabase/migrations/20261130125800_keep_quota_reservations_guild_scoped.sql")
+            ;;
+        20261129235900_confirm_quota_recovery.sql) acl_phase='schema' ;;
+        20261130123000_grant_backend_provider_quota_recovery.sql) acl_phase='provider' ;;
+    esac
+    if [ -n "$acl_phase" ]; then
+        sources=(-c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-before'"
+            -f "$acl_capture" -f "$migration_file"
+            -c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-after'" -f "$acl_capture")
     fi
 
     psql "$db_url" -v ON_ERROR_STOP=1 --single-transaction \
@@ -469,6 +480,16 @@ assert_quota_replay_safe() {
     local successor
     local -a successors
     case "$filename" in
+        027_atomic_quota_reservations.sql)
+            successors=(
+                20261129235900_confirm_quota_recovery.sql
+                20261130130000_lock_quota_guild_before_user.sql
+                20261130160100_lock_quota_guild_before_attempt.sql
+            )
+            ;;
+        20261127082110_recover_voice_quota_starts.sql)
+            successors=(20261130145800_preserve_quota_recovery_lock_order.sql)
+            ;;
         20261125234019_settle_rejected_image_reservations.sql)
             successors=(20261130145800_preserve_quota_recovery_lock_order.sql)
             ;;
@@ -484,6 +505,9 @@ assert_quota_replay_safe() {
                 20261130120000_preserve_quota_reservation_scope.sql
                 20261130145900_scope_quota_receipt_visibility.sql
             )
+            ;;
+        20261130123000_grant_backend_provider_quota_recovery.sql)
+            successors=(20261130160200_record_quota_acl_provenance.sql)
             ;;
         *) return ;;
     esac

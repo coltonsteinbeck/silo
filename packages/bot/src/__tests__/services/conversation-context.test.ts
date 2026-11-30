@@ -78,6 +78,9 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('Is the `async_socket` available now?')).toBe(false);
     expect(isCurrentStatusQuestion('Is workerThread released?')).toBe(false);
     expect(isCurrentStatusQuestion('Has SmartLock 2 been released?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is AtlasMemory released yet?')).toBe(true);
+    expect(isCurrentStatusQuestion('Has SmartLock been released?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is the `RWLock` still available?')).toBe(false);
     expect(isCurrentStatusQuestion('Is the mutex used by the game released?')).toBe(false);
     expect(
       isCurrentStatusQuestion('Is the lock used by Threads of Time (the game) released?')

@@ -240,10 +240,7 @@ export class ConfigCommand implements Command {
           const forVoice = promptType === 'voice';
           const typeLabel = forVoice ? 'voice' : 'text';
 
-          if (
-            (action === 'edit' || action === 'clear') &&
-            !member.permissions.has(PermissionFlagsBits.Administrator)
-          ) {
+          if (action !== 'view' && !member.permissions.has(PermissionFlagsBits.Administrator)) {
             await interaction.reply({
               content: `You need Discord Administrator permission to ${action} the system prompt.`,
               ephemeral: true
@@ -330,7 +327,7 @@ export class ConfigCommand implements Command {
                 promptType: forVoice ? 'voice' : 'text'
               });
               await interaction.reply({
-                content: `✅ ${typeLabel.charAt(0).toUpperCase() + typeLabel.slice(1)} system prompt **enabled**`,
+                content: '✅ Custom text and voice system prompts **enabled**',
                 ephemeral: true
               });
               break;
@@ -342,7 +339,7 @@ export class ConfigCommand implements Command {
                 promptType: forVoice ? 'voice' : 'text'
               });
               await interaction.reply({
-                content: `⏸️ ${typeLabel.charAt(0).toUpperCase() + typeLabel.slice(1)} system prompt **disabled** (prompt preserved)`,
+                content: '⏸️ Custom text and voice system prompts **disabled** (prompts preserved)',
                 ephemeral: true
               });
               break;

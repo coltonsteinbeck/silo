@@ -208,6 +208,45 @@ describe('VoiceSessionManager guild voice coordination', () => {
     }
   );
 
+  test('leaving voice settles the active speaker and leaves other requests alone', async () => {
+    const firstConnection = connection();
+    const secondConnection = connection();
+    const pendingConnections = [firstConnection, secondConnection];
+    const disconnect = mock(async () => 0);
+    const manager = new VoiceSessionManager({
+      joinVoice: mock(() => pendingConnections.shift()) as never,
+      waitForState: async value => value,
+      createRealtimeSession: () =>
+        ({
+          connect: async () => {},
+          disconnect,
+          attachConnection: mock()
+        }) as never
+    });
+    await manager.joinChannel(channel as never);
+    const firstEnd = mock();
+    const secondEnd = mock();
+    await manager.startSpeaking('guild', 'first', 'fixture', { onEnd: firstEnd });
+
+    manager.handleRequesterVoiceState('guild', 'first', channel.id);
+    manager.handleRequesterVoiceState('guild', 'other-member', null);
+    expect(firstEnd).not.toHaveBeenCalled();
+
+    manager.handleRequesterVoiceState('guild', 'first', 'other-channel');
+    await Bun.sleep(0);
+    expect(firstEnd).toHaveBeenCalledTimes(1);
+    expect(firstConnection.destroy).toHaveBeenCalledTimes(1);
+    expect(guildVoiceCoordinator.getActiveActivity('guild')).toBeNull();
+
+    await manager.joinChannel(channel as never);
+    await manager.startSpeaking('guild', 'second', 'fixture', { onEnd: secondEnd });
+    manager.handleRequesterVoiceState('guild', 'first', null);
+    expect(secondEnd).not.toHaveBeenCalled();
+    expect(manager.isUserSpeaking('guild', 'second')).toBe(true);
+    await manager.leaveGuild('guild');
+    expect(disconnect).toHaveBeenCalledTimes(2);
+  });
+
   test('readiness within the reconnect grace keeps the active voice session', async () => {
     const created = connection();
     const manager = new VoiceSessionManager(

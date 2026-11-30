@@ -186,11 +186,12 @@ describe('ConfigCommand', () => {
     });
 
     describe('system-prompt subcommand', () => {
-      test.each(['edit', 'clear'])(
+      test.each(['edit', 'clear', 'enable', 'disable'])(
         'requires Discord Administrator to %s the prompt',
         async action => {
           mockAdminDb.getSystemPrompt = mock();
           mockAdminDb.setSystemPrompt = mock();
+          mockAdminDb.toggleSystemPrompt = mock();
           const interaction = createMockInteraction({
             options: { subcommand: 'system-prompt', action, type: 'voice' },
             member: Object.create(GuildMember.prototype, {
@@ -206,6 +207,7 @@ describe('ConfigCommand', () => {
           ]);
           expect(mockAdminDb.getSystemPrompt).not.toHaveBeenCalled();
           expect(mockAdminDb.setSystemPrompt).not.toHaveBeenCalled();
+          expect(mockAdminDb.toggleSystemPrompt).not.toHaveBeenCalled();
           expect(interaction.showModal).not.toHaveBeenCalled();
         }
       );

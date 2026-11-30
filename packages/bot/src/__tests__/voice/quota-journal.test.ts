@@ -448,6 +448,75 @@ test('an unreadable voice start remains queued and replays after access returns'
   }
 });
 
+test('recovery skips a start authorized after reading its fallback', async () => {
+  const original = new VoiceQuotaJournal(
+    { commitQuotaUsage: mock(), recoverVoiceQuotaStart, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+  original.begin('earlier-start');
+  original.begin('later-start');
+  const recover = mock(async (key: string, _minutes: number) => {
+    if (key === 'earlier-start') original.authorize('later-start', 10);
+    return true;
+  });
+  const successor = new VoiceQuotaJournal(
+    { commitQuotaUsage: mock(), recoverVoiceQuotaStart: recover, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+
+  await successor.flush();
+
+  expect(recover.mock.calls).toEqual([['earlier-start', 0]]);
+});
+
+test('a successor fences late authorization when it claims a legacy start for recovery', async () => {
+  const original = new VoiceQuotaJournal(
+    { commitQuotaUsage: mock(), recoverVoiceQuotaStart, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+  original.begin('retired-start');
+  const journalPath = readdirSync(directory).find(file => file.endsWith('.sqlite'))!;
+  const db = openLocalQuotaJournal(join(directory, journalPath));
+  try {
+    db.exec('ALTER TABLE voice_starts DROP COLUMN recovering');
+  } finally {
+    db.close();
+  }
+
+  const claimed = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<boolean>();
+  const recover = mock((_key: string, _minutes: number) => {
+    claimed.resolve();
+    return finish.promise;
+  });
+  const successor = new VoiceQuotaJournal(
+    { commitQuotaUsage: mock(), recoverVoiceQuotaStart: recover, getVoiceQuotaReservation },
+    'app',
+    database,
+    directory
+  );
+  const replay = successor.flush();
+  try {
+    await Promise.race([
+      claimed.promise,
+      replay.then(() => {
+        throw new Error('Start was not claimed');
+      })
+    ]);
+    expect(() => original.authorize('retired-start', 10)).toThrow('missing or in recovery');
+    expect(recover.mock.calls).toEqual([['retired-start', 0]]);
+  } finally {
+    finish.resolve(true);
+    await replay;
+  }
+});
+
 test('failed abandoned starts back off so later reservations are recovered', async () => {
   const blocked = Array.from({ length: 25 }, (_, index) => `blocked-${index}`);
   const recover = mock(async (key: string, _minutes: number) => {

@@ -215,7 +215,7 @@ const QUALIFIED_PRODUCT_TITLE =
 const QUALIFIED_TITLE_DEPENDENCY =
   /\b(?:from|for|by|in|with|(?:used|held|owned|managed|required|created|allocated|acquired|reserved|shared|running|needed)\s+(?:on|within|to))\b/i;
 const LIFECYCLE_SUBJECT_MODIFIER =
-  /\s+(?:used|held|owned|managed|required|for|from|in|by|within|during|of|that|which|with|while|when|using)\b/i;
+  /\s+(?:used|held|owned|managed|required|for|from|in|by|within|during|of|that|which|with|while|when|using|still|currently|already)\b/i;
 const EARLIER_RELEASE_PREDICATE = /\s+(?:releas(?:e|ed)|launch(?:ed)?|available|out|supported)\b/i;
 const NAMED_RELEASE_SUBJECT = /\b(?:[A-Z][\w.+-]+|[a-z][a-z0-9]*[A-Z]{2,}[\w.+-]*)\b/;
 const RELEASE_SUBJECT_DETERMINER = /^(?:(?:the|a|an|this|that|these|those|our|my|your)\s+)+/i;
@@ -251,8 +251,9 @@ function isReleaseProductCategory(subject: string): boolean {
 
 function isCodeLifecycleSubject(subject: string): boolean {
   if (CODE_LIFECYCLE_SUBJECT.test(subject)) return true;
-  const identifier = subject.replace(/^`(\w+)`$/, '$1');
-  if (!/^[A-Za-z_]\w*$/.test(identifier)) return false;
+  // A capitalized bare name is ambiguous; backticks explicitly mark code.
+  const identifier = /^`([A-Za-z_]\w*)`$/.exec(subject)?.[1] ?? /^[a-z_]\w*$/.exec(subject)?.[0];
+  if (!identifier) return false;
 
   const words = identifier
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')

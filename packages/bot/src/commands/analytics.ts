@@ -172,7 +172,7 @@ export class AnalyticsCommand implements Command {
 
       const costCoverage =
         unknownCostEvents > 0
-          ? ` (partial)\nEvents without pricing (30d): **${unknownCostEvents.toLocaleString()}**`
+          ? ` (partial)\nEvents with unknown cost (30d): **${unknownCostEvents.toLocaleString()}**`
           : '';
 
       const displayTokens = aggTokens > 0 ? aggTokens : totalTokens;

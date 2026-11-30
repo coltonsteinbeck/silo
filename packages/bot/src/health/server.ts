@@ -53,7 +53,8 @@ export class HealthServer {
     private readonly hasLeaderLease: () => boolean = () => false,
     private readonly hasCompletedStartup: () => boolean = () => true,
     private readonly discordNotificationsEnabled = true,
-    private readonly alertGuildId?: string
+    private readonly alertGuildId?: string,
+    private readonly shutdownSignal?: AbortSignal
   ) {
     // Support both HEALTHCHECKS_URL and HEALTH_CHECK_SECRET for healthcheck.io URL
     this.healthchecksUrl = process.env.HEALTHCHECKS_URL || process.env.HEALTH_CHECK_SECRET || null;
@@ -355,13 +356,16 @@ export class HealthServer {
   }
 
   private async runDiscordHealthNotificationCheck(): Promise<void> {
+    const signal = this.shutdownSignal;
+    if (signal?.aborted) return;
     const health = await this.getHealthStatus();
+    if (signal?.aborted) return;
 
     if (health.status === 'healthy') {
       this.discordConsecutiveUnhealthyChecks = 0;
 
       if (this.discordOutageAlerted) {
-        await this.notifyDiscordChannels('healthy');
+        await this.notifyDiscordChannels('healthy', signal);
         this.discordOutageAlerted = false;
       }
 
@@ -380,7 +384,7 @@ export class HealthServer {
       return;
     }
 
-    await this.notifyDiscordChannels('unhealthy');
+    await this.notifyDiscordChannels('unhealthy', signal);
     this.discordOutageAlerted = true;
   }
 
@@ -391,7 +395,7 @@ export class HealthServer {
     status: 'healthy' | 'unhealthy' | 'shutdown',
     signal?: AbortSignal
   ): Promise<void> {
-    if (!this.client.isReady() || !this.adminDb) return;
+    if (signal?.aborted || !this.client.isReady() || !this.adminDb) return;
 
     const guilds = this.client.guilds.cache;
 

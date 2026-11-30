@@ -662,7 +662,8 @@ export async function startBot(): Promise<void> {
     permissions,
     limiter: searchLimiter,
     enabled: agentGraphConfig.searchEnabled,
-    shutdownSignal: commandShutdown.signal
+    shutdownSignal: commandShutdown.signal,
+    logUsage: event => adminDb.logEvent(event)
   });
   logger.info('Agent graph runtime:', {
     enabled: agentGraphConfig.enabled,
@@ -727,7 +728,8 @@ export async function startBot(): Promise<void> {
     () => runtimeLease.isHeld(),
     () => scopedReady && !commandShutdown.signal.aborted,
     commandSyncMode !== 'none',
-    commandSyncMode === 'guild-only' ? config.discord.guildId : undefined
+    commandSyncMode === 'guild-only' ? config.discord.guildId : undefined,
+    commandShutdown.signal
   );
   await healthServer.start();
 
@@ -757,9 +759,8 @@ export async function startBot(): Promise<void> {
     logger.warn('Safety monitor alert', { guildId, detail: messageContent });
   };
 
-  // A no-registration dev session is a passive readiness check. It must not
-  // process guild activity or start jobs that can send Discord messages.
-  if (commandSyncMode !== 'none') costAggregator.start();
+  // Only the multi-guild runtime owns the database-wide cost aggregation job.
+  if (commandSyncMode === 'legacy') costAggregator.start();
 
   const admitsEvent = (guildId: string | null | undefined): boolean =>
     !commandShutdown.signal.aborted &&
@@ -1071,6 +1072,8 @@ export async function startBot(): Promise<void> {
     if (!admitsEvent(guildId)) return;
     if (newState.id === client.user?.id) {
       voiceSessionManager.handleBotVoiceState(guildId, newState.channelId);
+    } else if (oldState.channelId !== newState.channelId) {
+      voiceSessionManager.handleRequesterVoiceState(guildId, newState.id, newState.channelId);
     }
     if (!(radioCommand instanceof RadioCommand)) return;
     const metadataInput = {
@@ -3737,8 +3740,8 @@ export async function startBot(): Promise<void> {
             userId: message.author.id,
             eventType: 'message_response',
             command: undefined,
-            provider: textProvider.name,
-            model: response.model || undefined,
+            provider: isDeterministicGeneration ? undefined : textProvider.name,
+            model: isDeterministicGeneration ? undefined : response.model || undefined,
             inputTokens: response.usage?.promptTokens || 0,
             outputTokens: response.usage?.completionTokens || actualTokens,
             tokensUsed: response.usage?.totalTokens || actualTokens,

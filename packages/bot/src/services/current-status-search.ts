@@ -1,5 +1,5 @@
 import type { GuildMember } from 'discord.js';
-import { RateLimiter } from '@silo/core';
+import { logger, RateLimiter, type AnalyticsEvent } from '@silo/core';
 import type { ProviderRegistry } from '../providers/registry';
 import type { QuotaMiddleware } from '../middleware/quota';
 import type { PermissionManager } from '../permissions/manager';
@@ -115,6 +115,7 @@ export function createCurrentStatusSearch(options: {
   enabled: boolean;
   limiter?: RateLimiter;
   shutdownSignal?: AbortSignal;
+  logUsage?: (event: Omit<AnalyticsEvent, 'id' | 'createdAt'>) => Promise<void>;
   moderate?: typeof moderateCommandPrompt;
   evaluate?: typeof evaluateSafetyDecision;
 }) {
@@ -201,6 +202,24 @@ export function createCurrentStatusSearch(options: {
               return result;
             }
           );
+          void options
+            .logUsage?.({
+              guildId: input.guildId,
+              userId: input.userId,
+              eventType: 'provider_usage',
+              command: 'current-status-search',
+              provider: provider.name,
+              model: response.model,
+              inputTokens: response.usage?.promptTokens,
+              outputTokens: response.usage?.completionTokens,
+              tokensUsed: response.usage?.totalTokens,
+              success: !response.refused && (response.searchCalls ?? 0) > 0
+            })
+            ?.catch(error => {
+              logger.warn('Could not record current-status search usage', {
+                errorType: error instanceof Error ? error.name : 'unknown'
+              });
+            });
           const tokens = response.usage?.completionTokens;
           completionTokens =
             typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens >= 0

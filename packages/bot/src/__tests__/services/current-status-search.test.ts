@@ -13,6 +13,7 @@ const sourced = {
   content: 'The official release page lists the current status.',
   citations: [{ url: 'https://example.org/releases/sample-game' }],
   searchCalls: 1,
+  model: 'fixture-search-model',
   usage: { promptTokens: 25, completionTokens: 40, totalTokens: 65 }
 };
 
@@ -52,6 +53,7 @@ function fixture(
     params.getActualAmount();
     return { allowed: true, value };
   });
+  const logUsage = mock(async (_event: object) => {});
   const lookup = createCurrentStatusSearch({
     registry: registry as any,
     quota: { executeReserved } as any,
@@ -59,6 +61,7 @@ function fixture(
     enabled: options.enabled ?? true,
     limiter: options.limiter,
     shutdownSignal: options.shutdownSignal,
+    logUsage,
     moderate: moderate as any,
     evaluate: evaluate as any
   });
@@ -70,7 +73,17 @@ function fixture(
     messageId: 'message-1',
     member
   };
-  return { lookup, input, searchWeb, registry, getRateLimits, moderate, evaluate, executeReserved };
+  return {
+    lookup,
+    input,
+    searchWeb,
+    registry,
+    getRateLimits,
+    moderate,
+    evaluate,
+    executeReserved,
+    logUsage
+  };
 }
 
 describe('bounded current-status search', () => {
@@ -256,6 +269,19 @@ describe('bounded current-status search', () => {
     });
     expect(f.moderate).toHaveBeenCalledTimes(1);
     expect(f.evaluate).toHaveBeenCalledTimes(1);
+    expect(f.logUsage).toHaveBeenCalledTimes(1);
+    expect(f.logUsage).toHaveBeenCalledWith({
+      guildId: 'guild',
+      userId: 'user',
+      eventType: 'provider_usage',
+      command: 'current-status-search',
+      provider: 'openai',
+      model: 'fixture-search-model',
+      inputTokens: 25,
+      outputTokens: 40,
+      tokensUsed: 65,
+      success: true
+    });
   });
 
   test('contextual recheck sends the prior topic as query', async () => {

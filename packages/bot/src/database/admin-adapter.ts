@@ -657,26 +657,30 @@ export class AdminAdapter {
   async logEvent(event: Omit<AnalyticsEvent, 'id' | 'createdAt'>): Promise<void> {
     try {
       const createdAt = new Date();
-      const cost = event.provider
-        ? await this.calculateEventCost({
-            provider: event.provider,
-            model: event.model,
-            occurredAt: createdAt,
-            inputTokens: event.inputTokens,
-            imageInputTokens: event.imageInputTokens,
-            outputTokens: event.outputTokens,
-            images:
-              event.success && (event.command === 'draw' || event.command === 'image_generation')
-                ? 1
-                : 0,
-            voiceMinutes: event.durationMs ? event.durationMs / 60000 : 0
-          }).catch(error => {
-            logger.warn('Analytics pricing lookup failed', {
-              errorType: error instanceof Error ? error.name : 'unknown'
-            });
-            return null;
-          })
-        : null;
+      const hasSearchUsage =
+        event.command !== 'current-status-search' ||
+        (event.inputTokens !== undefined && event.outputTokens !== undefined);
+      const cost =
+        event.provider && hasSearchUsage
+          ? await this.calculateEventCost({
+              provider: event.provider,
+              model: event.model,
+              occurredAt: createdAt,
+              inputTokens: event.inputTokens,
+              imageInputTokens: event.imageInputTokens,
+              outputTokens: event.outputTokens,
+              images:
+                event.success && (event.command === 'draw' || event.command === 'image_generation')
+                  ? 1
+                  : 0,
+              voiceMinutes: event.durationMs ? event.durationMs / 60000 : 0
+            }).catch(error => {
+              logger.warn('Analytics pricing lookup failed', {
+                errorType: error instanceof Error ? error.name : 'unknown'
+              });
+              return null;
+            })
+          : null;
       const metadata =
         event.imageInputTokens === undefined
           ? event.metadata
@@ -727,7 +731,7 @@ export class AdminAdapter {
       outputTokens: row.output_tokens,
       tokensUsed: row.tokens_used,
       durationMs: row.duration_ms,
-      estimatedCostUsd: row.estimated_cost_usd,
+      estimatedCostUsd: row.estimated_cost_usd == null ? undefined : Number(row.estimated_cost_usd),
       responseTimeMs: row.response_time_ms,
       success: row.success,
       metadata: row.metadata,

@@ -41,6 +41,12 @@ Both Silo migration runners execute the quota scope repair in the same transacti
 
 The migration runners reject selective replay of older quota routines while a newer definition is tracked. Reconcile the ledger with the installed routine definitions before replaying older migrations. In a reviewed schema downgrade, drain the journals and restore the intended routine versions and ledger rows together.
 
+For a downgrade of `20261127082110_recover_voice_quota_starts.sql`, include `20261130145800_preserve_quota_recovery_lock_order.sql` and the voice identity ACL in the reviewed downgrade. The lock-order migration also repairs image rejection. If image rejection remains installed, retain its repaired routine while downgrading voice. Clear the affected ledger entries together. During reapply, restore the voice function, reapply its identity ACL and scope repair, and then verify the forward lock-order migration for both routines.
+
+The receipt helper migration `20261129235900_confirm_quota_recovery.sql` can add direct `USAGE` grants on `app_private`. Both Silo runners compare the direct ACL before and after applying it and record each added grantee in `app_private.quota_schema_usage_acl_receipts`. When using another runner, capture the pre- and post-migration schema ACLs in the same transaction. During a reviewed schema downgrade, revoke a recorded direct grant only after confirming the grantee identity and proving later provisioning no longer needs it. For an installation that predates receipts, use its pre-migration ACL. Retain the grants and stop for operator review if the original ACL is unavailable. Effective or inherited permissions alone cannot establish the grant's origin.
+
+Provider-quota ACL receipts contain the original role OID and routine signature. Both Silo runners capture the role name for new provider receipts, and the forward image-rejection migration records it directly. After a logical restore, resolve the name and routine on the restored cluster and compare them with the receipt's OID and the direct ACL entry. On a rename or any identity mismatch, use the documented role history to approve the exact grantee before revoking a grant. Legacy receipts without a name require a pre-restore role inventory or equivalent deployment evidence. Preserve the receipts and stop the downgrade if the exact grantee or provenance cannot be confirmed.
+
 ## Backend provisioning
 
 The conversation alias key and quota journal namespace depend on the database's singleton identity. Use the same namespace after restoring the database when the existing journal must be replayed.
@@ -53,6 +59,7 @@ GRANT EXECUTE ON FUNCTION public.recover_voice_quota_start(text, integer) TO quo
 GRANT EXECUTE ON FUNCTION public.mark_journaled_provider_quota_attempted(text) TO quota_backend;
 GRANT EXECUTE ON FUNCTION public.recover_unstarted_provider_quota(text) TO quota_backend;
 GRANT EXECUTE ON FUNCTION public.recover_unstarted_image_quota(text) TO quota_backend;
+GRANT EXECUTE ON FUNCTION public.release_rejected_image_quota_usage(text, text, text, integer, text, text) TO quota_backend;
 GRANT EXECUTE ON FUNCTION public.release_unconfirmed_quota_admission(text) TO quota_backend;
 GRANT EXECUTE ON FUNCTION public.cancel_undispatched_quota_usage(text) TO quota_backend;
 GRANT USAGE ON SCHEMA app_private TO quota_backend;
@@ -64,6 +71,54 @@ GRANT SELECT (idempotency_key, reservation_created_at)
 Provision the backend login's grants and row policies for the usage tables and quota routines. The quota identity and recovery grants leave the reservation scope defined by those policies. The migration removes only the two table-wide fallback policies. Custom policies and the existing service role policy continue to apply. A custom role that previously relied on a fallback needs an explicit reservation policy for its intended guild scope. Verify identity lookup, a reservation, and recovery using that login in a disposable database before using it to run Silo. If the identity migration reports public or API access, inspect the table and column grants and role memberships. Remove the unintended access through an operator-reviewed change before retrying.
 
 Before narrowing a backend login's guild scope, drain the quota journals under the original login and check both journals. Unreadable reservations keep their measured voice entries, unconfirmed voice starts, and unconfirmed provider starts queued. Replay with a login that can see and settle the reservation.
+
+## Archiving provider starts after a restore
+
+Stop all Silo processes using the provider journal and preserve a consistent backup of the journal and its WAL. Have a database administrator verify the singleton identity and confirm that the exact reservation key is absent using a role that sees every reservation. A scoped backend's empty result cannot prove absence. Leave existing reservations queued and replay them under a login that can see and settle them.
+
+In the provider journal for that database and application, bind the confirmed key to `:reservation_key` and run this transaction. It retains unstarted and authorized entries separately, including their original retry and authorization fields.
+
+```sql
+BEGIN IMMEDIATE;
+
+CREATE TABLE IF NOT EXISTS archived_absent_provider_starts (
+  kind TEXT NOT NULL CHECK (kind IN ('unstarted', 'authorized')),
+  key TEXT NOT NULL,
+  authorized_at INTEGER,
+  retry_at INTEGER NOT NULL,
+  recovering INTEGER,
+  PRIMARY KEY (kind, key)
+);
+
+INSERT OR IGNORE INTO archived_absent_provider_starts
+SELECT 'unstarted', key, NULL, retry_at, recovering
+FROM starts WHERE key = :reservation_key;
+
+DELETE FROM starts
+WHERE key = :reservation_key
+  AND EXISTS (
+    SELECT 1 FROM archived_absent_provider_starts AS archived
+    WHERE archived.kind = 'unstarted' AND archived.key = starts.key
+      AND archived.retry_at = starts.retry_at AND archived.recovering = starts.recovering
+  );
+
+INSERT OR IGNORE INTO archived_absent_provider_starts
+SELECT 'authorized', key, authorized_at, retry_at, NULL
+FROM authorized_starts WHERE key = :reservation_key;
+
+DELETE FROM authorized_starts
+WHERE key = :reservation_key
+  AND EXISTS (
+    SELECT 1 FROM archived_absent_provider_starts AS archived
+    WHERE archived.kind = 'authorized' AND archived.key = authorized_starts.key
+      AND archived.authorized_at = authorized_starts.authorized_at
+      AND archived.retry_at = authorized_starts.retry_at
+  );
+
+COMMIT;
+```
+
+Verify that the confirmed key moved to the archive and that other keys remain untouched. If an archive row conflicts, retain the active entry until the operator reconciles the records.
 
 ## Archiving voice entries after a restore
 

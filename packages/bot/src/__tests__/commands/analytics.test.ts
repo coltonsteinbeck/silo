@@ -196,6 +196,7 @@ describe('AnalyticsCommand', () => {
         outputTokens: 500,
         images: 0,
         totalCost: 1.5,
+        unknownCostEvents: 2,
         providerBreakdown: { openai: 1.5 }
       }));
 
@@ -212,6 +213,7 @@ describe('AnalyticsCommand', () => {
 
       expect(costField?.value).toContain('$1.5000');
       expect(costField?.value).toContain('1,000');
+      expect(costField?.value).toContain('Events with unknown cost (30d): **2**');
     });
 
     test('falls back to token-based estimate when no cost logged', async () => {

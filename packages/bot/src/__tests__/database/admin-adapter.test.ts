@@ -221,13 +221,27 @@ describe('AdminAdapter cost helpers', () => {
     pool.query.mockResolvedValueOnce({
       rowCount: 2,
       rows: [
-        { metadata: { imageInputTokens: 'invalid' }, created_at },
-        { metadata: { imageInputTokens: 0 }, created_at }
+        { metadata: { imageInputTokens: 'invalid' }, estimated_cost_usd: null, created_at },
+        { metadata: { imageInputTokens: 0 }, estimated_cost_usd: '0.000000', created_at }
       ]
     });
-    expect(
-      (await adapter.getAnalytics('guild-1', new Date())).map(event => event.imageInputTokens)
-    ).toEqual([undefined, 0]);
+    const events = await adapter.getAnalytics('guild-1', new Date());
+    expect(events.map(event => event.imageInputTokens)).toEqual([undefined, 0]);
+    expect(events.map(event => event.estimatedCostUsd)).toEqual([undefined, 0]);
+  });
+
+  test('stores an unknown cost when current-status search usage is unavailable', async () => {
+    await adapter.logEvent({
+      guildId: 'guild-1',
+      userId: 'user-1',
+      eventType: 'provider_usage',
+      command: 'current-status-search',
+      provider: 'openai',
+      model: 'fixture-model',
+      success: true
+    });
+    expect(pool.query.mock.calls).toHaveLength(1);
+    expect(pool.query.mock.calls[0]?.[1]?.[13]).toBeNull();
   });
 
   test('getGuildCostAggregate uses duration_ms for voice minute aggregation', async () => {

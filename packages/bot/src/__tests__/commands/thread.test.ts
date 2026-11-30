@@ -105,6 +105,30 @@ describe('ThreadCommand', () => {
       }
     );
 
+    test('checks current channel permissions again after reading context', async () => {
+      let canCreate = true;
+      const createThread = mock();
+      mockDb.getPromptContext = mock(async () => {
+        canCreate = false;
+        return { messages: [] };
+      });
+      const interaction = Object.assign(createMockInteraction(), {
+        channel: {
+          type: 0,
+          permissionsFor: () => ({ has: () => canCreate }),
+          threads: { create: createThread }
+        }
+      });
+
+      await command.execute(interaction as never);
+
+      expect(mockDb.getPromptContext).toHaveBeenCalled();
+      expect(createThread).not.toHaveBeenCalled();
+      expect(interaction.editReply).toHaveBeenCalledWith(
+        'You need permission to create public threads in this channel.'
+      );
+    });
+
     test('handles missing channel', async () => {
       const interaction = createMockInteraction({
         guildId: undefined
@@ -124,6 +148,7 @@ describe('ThreadCommand', () => {
         id: 'channel123',
         type: 0, // GuildText
         isTextBased: () => true,
+        permissionsFor: () => ({ has: () => true }),
         threads: {
           create: mock(async () => ({
             id: 'thread123',
@@ -176,6 +201,7 @@ describe('ThreadCommand', () => {
         id: 'channel123',
         type: 0,
         isTextBased: () => true,
+        permissionsFor: () => ({ has: () => true }),
         threads: {
           create: createThread
         }
@@ -223,6 +249,7 @@ describe('ThreadCommand', () => {
         id: 'channel123',
         type: 0,
         isTextBased: () => true,
+        permissionsFor: () => ({ has: () => true }),
         threads: {
           create: createThread
         }
@@ -254,6 +281,7 @@ describe('ThreadCommand', () => {
         id: 'channel123',
         type: 0,
         isTextBased: () => true,
+        permissionsFor: () => ({ has: () => true }),
         threads: {
           create: createThread
         }

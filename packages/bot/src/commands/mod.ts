@@ -150,9 +150,10 @@ export class ModCommand implements Command {
         }
 
         case 'timeout': {
+          const permissionDenied = 'You need the Discord Timeout Members permission.';
           if (!member.permissions.has(PermissionFlagsBits.ModerateMembers)) {
             await interaction.reply({
-              content: 'You need the Discord Timeout Members permission.',
+              content: permissionDenied,
               ephemeral: true
             });
             return;
@@ -170,11 +171,16 @@ export class ModCommand implements Command {
             return;
           }
 
+          const requester = interaction.guild.members.cache.get(interaction.user.id);
+          if (!requester?.permissions.has(PermissionFlagsBits.ModerateMembers)) {
+            await interaction.reply({ content: permissionDenied, ephemeral: true });
+            return;
+          }
           if (
-            targetMember.id === member.id ||
+            targetMember.id === requester.id ||
             targetMember.id === interaction.guild.ownerId ||
-            (member.id !== interaction.guild.ownerId &&
-              member.roles.highest.comparePositionTo(targetMember.roles.highest) <= 0)
+            (requester.id !== interaction.guild.ownerId &&
+              requester.roles.highest.comparePositionTo(targetMember.roles.highest) <= 0)
           ) {
             await interaction.reply({
               content: 'Your Discord role cannot time out this member.',
@@ -270,7 +276,16 @@ export class ModCommand implements Command {
             ? messages.filter(msg => msg.author.id === targetUser.id)
             : messages;
 
-          // Delete messages
+          if (
+            !interaction.channel
+              .permissionsFor(interaction.user.id)
+              ?.has(PermissionFlagsBits.ManageMessages)
+          ) {
+            await interaction.editReply({
+              content: 'You need permission to manage messages in this channel.'
+            });
+            return;
+          }
           const deleted = await interaction.channel.bulkDelete(messagesToDelete, true);
 
           await this.adminDb.logModAction({

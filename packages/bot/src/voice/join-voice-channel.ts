@@ -15,12 +15,20 @@ const transitions = new WeakMap<
 >();
 
 export function isVoiceReadyInChannel(connection: VoiceConnection, channelId: string): boolean {
+  const state = connection.state;
+  if (
+    state.status !== VoiceConnectionStatus.Ready ||
+    connection.joinConfig.channelId !== channelId
+  ) {
+    return false;
+  }
   const transition = transitions.get(connection);
-  return (
-    (!transition || (!transition.channelId && transition.confirmedChannelId === channelId)) &&
-    connection.state.status === VoiceConnectionStatus.Ready &&
-    connection.joinConfig.channelId === channelId
-  );
+  if (!transition) return true;
+  if (transition.channelId || transition.confirmedChannelId !== channelId) return false;
+
+  // A voice state packet updates joinConfig before the matching transport exists.
+  const networking = state.networking.state;
+  return 'connectionOptions' in networking && networking.connectionOptions.channelId === channelId;
 }
 
 export const joinSiloVoiceChannel: typeof joinVoiceChannel = options => {

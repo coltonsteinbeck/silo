@@ -68,7 +68,8 @@ export class VoiceQuotaJournal {
         CREATE TABLE IF NOT EXISTS voice_starts (
           reservation_key TEXT PRIMARY KEY NOT NULL,
           fallback_minutes INTEGER NOT NULL DEFAULT 0,
-          recover_at INTEGER NOT NULL DEFAULT 0
+          recover_at INTEGER NOT NULL DEFAULT 0,
+          recovering INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS unsettled (
           reservation_key TEXT PRIMARY KEY NOT NULL,
@@ -81,6 +82,18 @@ export class VoiceQuotaJournal {
           reservation_status TEXT NOT NULL
         );
       `);
+      const needsRecoveryFence = () =>
+        db
+          .query<{ name: string }, []>('PRAGMA table_info(voice_starts)')
+          .all()
+          .every(column => column.name !== 'recovering');
+      if (needsRecoveryFence()) {
+        db.transaction(() => {
+          if (needsRecoveryFence()) {
+            db.exec('ALTER TABLE voice_starts ADD COLUMN recovering INTEGER NOT NULL DEFAULT 0');
+          }
+        }).immediate();
+      }
       return db;
     } catch (error) {
       db.close();
@@ -126,10 +139,11 @@ export class VoiceQuotaJournal {
     const db = this.open();
     try {
       const result = db.run(
-        'UPDATE voice_starts SET fallback_minutes = ?, recover_at = ? WHERE reservation_key = ?',
+        `UPDATE voice_starts SET fallback_minutes = ?, recover_at = ?
+         WHERE reservation_key = ? AND recovering = 0`,
         [reservedMinutes, Date.now() + reservedMinutes * 60_000 + RETRY_INTERVAL_MS, key]
       );
-      if (result.changes !== 1) throw new Error('Voice quota start is missing');
+      if (result.changes !== 1) throw new Error('Voice quota start is missing or in recovery');
     } finally {
       db.close();
     }
@@ -430,6 +444,14 @@ export class VoiceQuotaJournal {
         .all(now, JSON.stringify([...this.active, ...this.unjournaled.keys()]), REPLAY_BATCH_SIZE);
       for (const { reservation_key: key, fallback_minutes: minutes } of abandoned) {
         if (this.closing) return;
+        // Claim the same eligible journal row before releasing database quota.
+        // Another runtime may have authorized dispatch since the batch read.
+        const claim = db.run(
+          `UPDATE voice_starts SET recovering = 1, recover_at = ?
+           WHERE reservation_key = ? AND fallback_minutes = ? AND recover_at <= ?`,
+          [now + RETRY_INTERVAL_MS, key, minutes, now]
+        );
+        if (claim.changes !== 1) continue;
         try {
           if (await this.store.recoverVoiceQuotaStart(key, minutes)) {
             db.run('DELETE FROM voice_starts WHERE reservation_key = ?', [key]);
@@ -439,10 +461,6 @@ export class VoiceQuotaJournal {
           // Keep the start available after transient failures or loss of reservation access.
         }
         logger.warn('Unconfirmed voice quota start remains queued for recovery');
-        db.run('UPDATE voice_starts SET recover_at = ? WHERE reservation_key = ?', [
-          Date.now() + RETRY_INTERVAL_MS,
-          key
-        ]);
       }
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;

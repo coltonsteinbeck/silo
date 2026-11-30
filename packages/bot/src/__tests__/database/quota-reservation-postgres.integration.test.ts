@@ -1084,6 +1084,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         const otherGuild = randomUUID();
         const otherKey = randomUUID();
         const recoverKey = randomUUID();
+        const rejectedImageKey = randomUUID();
         await installFixture(connection, guildId, generousLimits);
         await reserve(connection, {
           key,
@@ -1101,6 +1102,15 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           requested: 1,
           minimum: 1
         });
+        await reserve(connection, {
+          key: rejectedImageKey,
+          guildId,
+          userId: 'recovery-member',
+          resource: 'images',
+          requested: 1,
+          minimum: 1
+        });
+        await lifecycle(connection, 'mark_quota_usage_attempted', rejectedImageKey);
         await installFixture(connection, otherGuild, generousLimits);
         await reserve(connection, {
           key: otherKey,
@@ -1157,8 +1167,26 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           ),
           'utf8'
         );
+        const captureAcl = readFileSync(
+          new URL(
+            '../../../../../supabase/migrations/20261130160200_record_quota_acl_provenance.sql',
+            import.meta.url
+          ),
+          'utf8'
+        );
+        await client.query("SET LOCAL silo.quota_acl_capture = 'provider-before'");
+        await client.query(captureAcl);
         await client.query(providerRecoveryMigration);
+        await client.query("SET LOCAL silo.quota_acl_capture = 'provider-after'");
+        await client.query(captureAcl);
         await client.query(providerRecoveryMigration);
+        expect(
+          (
+            await client.query(
+              "SELECT COUNT(*)::int AS count FROM app_private.provider_quota_acl_receipts WHERE role_name = 'silo_quota_backend_fixture'"
+            )
+          ).rows
+        ).toEqual([{ count: 3 }]);
         const visibilityMigration = readFileSync(
           new URL(
             '../../../../../supabase/migrations/20261130145900_scope_quota_receipt_visibility.sql',
@@ -1168,6 +1196,24 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         );
         await client.query(visibilityMigration);
         await client.query(visibilityMigration);
+        const rejectionGrants = readFileSync(
+          new URL(
+            '../../../../../supabase/migrations/20261130160000_grant_backend_image_rejection_recovery.sql',
+            import.meta.url
+          ),
+          'utf8'
+        );
+        await client.query(rejectionGrants);
+        await client.query(rejectionGrants);
+        expect(
+          (
+            await client.query(
+              `SELECT role_name::text FROM app_private.provider_quota_acl_receipts
+             WHERE role_name = 'silo_quota_backend_fixture'
+               AND routine_id = 'public.release_rejected_image_quota_usage(text,text,text,integer,text,text)'::regprocedure`
+            )
+          ).rows
+        ).toEqual([{ role_name: 'silo_quota_backend_fixture' }]);
         const receiptRows = await client.query<{ idempotency_key: string; created_at: string }>(
           `INSERT INTO app_private.image_rejection_reason_rewrite_receipts
            SELECT idempotency_key, created_at FROM public.quota_usage_reservations
@@ -1176,6 +1222,15 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           [[key, otherKey]]
         );
         await client.query('SET LOCAL ROLE silo_quota_backend_fixture');
+        expect(
+          (
+            await client.query(
+              "SELECT status FROM public.release_rejected_image_quota_usage($1,$2,$3,404,'model_not_found','request_fixture')",
+              [rejectedImageKey, guildId, 'recovery-member']
+            )
+          ).rows
+        ).toEqual([{ status: 'released' }]);
+
         for (const receipt of receiptRows.rows) {
           const visible = await client.query(
             'SELECT app_private.has_legacy_image_release_receipt($1, $2) AS visible',
@@ -1837,12 +1892,56 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
   );
 
   test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
+    'records only direct schema grants added by quota recovery',
+    async () => {
+      const pool = await openPool();
+      const client = await pool.connect();
+      const migration = (filename: string) =>
+        readFileSync(
+          new URL(`../../../../../supabase/migrations/${filename}`, import.meta.url),
+          'utf8'
+        );
+      const capture = migration('20261130160200_record_quota_acl_provenance.sql');
+      try {
+        await client.query('BEGIN');
+        await client.query(`
+          CREATE ROLE silo_acl_existing_fixture NOLOGIN;
+          CREATE ROLE silo_acl_inherited_fixture NOLOGIN;
+          GRANT USAGE ON SCHEMA app_private TO silo_acl_existing_fixture;
+          GRANT silo_acl_existing_fixture TO silo_acl_inherited_fixture;
+          GRANT EXECUTE ON FUNCTION public.release_quota_usage(text,text)
+          TO silo_acl_existing_fixture, silo_acl_inherited_fixture;
+        `);
+        await client.query("SET LOCAL silo.quota_acl_capture = 'schema-before'");
+        await client.query(capture);
+        await client.query(migration('20261129235900_confirm_quota_recovery.sql'));
+        await client.query("SET LOCAL silo.quota_acl_capture = 'schema-after'");
+        await client.query(capture);
+        expect(
+          (
+            await client.query(
+              "SELECT role_name::text FROM app_private.quota_schema_usage_acl_receipts WHERE role_name IN ('silo_acl_existing_fixture', 'silo_acl_inherited_fixture')"
+            )
+          ).rows
+        ).toEqual([{ role_name: 'silo_acl_inherited_fixture' }]);
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+        await pool.end();
+      }
+    }
+  );
+
+  test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
     'both migration runners reject historical quota replay with a tracked successor',
     async () => {
       const pool = await openPool();
       const filenames = [
+        '027_atomic_quota_reservations.sql',
+        '20261127082110_recover_voice_quota_starts.sql',
         '20261129164803_guard_journaled_provider_quota_attempts.sql',
-        '20261129235900_confirm_quota_recovery.sql'
+        '20261129235900_confirm_quota_recovery.sql',
+        '20261130123000_grant_backend_provider_quota_recovery.sql'
       ];
       const migrationScript = fileURLToPath(
         new URL('../../../../../scripts/migrate.sh', import.meta.url)
@@ -1854,12 +1953,14 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       const routines = () =>
         pool.query(`
         SELECT pg_get_functiondef('public.recover_unstarted_provider_quota(text)'::regprocedure) AS recover,
+          pg_get_functiondef('public.recover_voice_quota_start(text,integer)'::regprocedure) AS voice,
+          pg_get_functiondef('public.mark_quota_usage_attempted(text)'::regprocedure) AS attempt,
           pg_get_functiondef('public.reconcile_expired_quota_reservations(integer)'::regprocedure) AS sweep,
           pg_get_functiondef('app_private.has_legacy_image_release_receipt(text,timestamptz)'::regprocedure) AS receipt
       `);
       const before = (await routines()).rows;
       try {
-        expect(original.rowCount).toBe(2);
+        expect(original.rowCount).toBe(filenames.length);
         for (const filename of filenames) {
           await pool.query('DELETE FROM public.schema_migrations WHERE filename = $1', [filename]);
           const shell = Bun.spawn(['/bin/bash', migrationScript, '--target', 'local'], {
@@ -1901,7 +2002,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   );
 
-  test.each(['image', 'voice'] as const)(
+  test.each(['image', 'voice', 'attempt'] as const)(
     '%s recovery locks the guild/day before any downstream row',
     async kind => {
       const pool = await openPool();
@@ -1921,7 +2022,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           requested: 1,
           minimum: 1
         });
-        await lifecycle(pool, 'mark_quota_usage_attempted', key);
+        if (kind !== 'attempt') await lifecycle(pool, 'mark_quota_usage_attempted', key);
         await pool.query('DELETE FROM public.usage_tracking WHERE guild_id = $1', [guildId]);
         if (kind === 'voice') {
           await pool.query('DELETE FROM public.guild_daily_usage WHERE guild_id = $1', [guildId]);
@@ -1945,10 +2046,12 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         const outcome =
           kind === 'voice'
             ? recovery.query('SELECT public.recover_voice_quota_start($1, 1) AS recovered', [key])
-            : recovery.query(
-                "SELECT status FROM public.release_rejected_image_quota_usage($1, $2, $3, 404, 'model_not_found', 'request_fixture')",
-                [key, guildId, userId]
-              );
+            : kind === 'attempt'
+              ? recovery.query('SELECT status FROM public.mark_quota_usage_attempted($1)', [key])
+              : recovery.query(
+                  "SELECT status FROM public.release_rejected_image_quota_usage($1, $2, $3, 404, 'model_not_found', 'request_fixture')",
+                  [key, guildId, userId]
+                );
         finished = outcome.catch(() => {});
         let waiting = false;
         for (let attempt = 0; attempt < 100 && !waiting; attempt++) {
@@ -1976,7 +2079,9 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         }
         await locker.query('COMMIT');
         expect((await outcome).rows).toEqual(
-          kind === 'voice' ? [{ recovered: true }] : [{ status: 'released' }]
+          kind === 'voice'
+            ? [{ recovered: true }]
+            : [{ status: kind === 'attempt' ? 'attempted' : 'released' }]
         );
       } finally {
         await locker.query('ROLLBACK');
@@ -2043,10 +2148,8 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     const pool = await openPool();
     const guildId = '5'.repeat(18);
     const key = randomUUID();
-    const filenames = [
-      '027_atomic_quota_reservations.sql',
-      '20261002232142_managed_guild_policies.sql'
-    ];
+    const managedPolicy = '20261002232142_managed_guild_policies.sql';
+    const filenames = ['027_atomic_quota_reservations.sql', managedPolicy];
     const adapter = new PostgresAdapter(localConnectionString(), {
       maxConnections: 2,
       ssl: false
@@ -2066,51 +2169,58 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         "INSERT INTO app_private.guild_persona_policies (guild_id, policy, revision) VALUES ($1, $2, 'replay-fixture')",
         [guildId, { safeguardsEnabled: false }]
       );
-      const snapshot = async () => {
-        const quota = await pool.query(
+      const snapshot = async (client: Pick<Pool, 'query'> = pool) => {
+        const quota = await client.query(
           'SELECT to_jsonb(r) AS state FROM public.quota_usage_reservations r WHERE idempotency_key = $1',
           [key]
         );
-        const policy = await pool.query(
+        const policy = await client.query(
           'SELECT to_jsonb(p) AS state FROM app_private.guild_persona_policies p WHERE guild_id = $1',
           [guildId]
         );
-        const pricing = await pool.query(
+        const pricing = await client.query(
           "SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY to_jsonb(p)::text), '[]'::jsonb) AS state FROM public.provider_pricing p"
         );
         return [quota.rows, policy.rows, pricing.rows];
       };
       const before = await snapshot();
-      for (const filename of filenames) {
-        const sql = readFileSync(
-          new URL(`../../../../../supabase/migrations/${filename}`, import.meta.url),
-          'utf8'
-        );
-        await pool.query(sql);
-        await pool.query(sql);
+      const legacyReplay = await pool.connect();
+      try {
+        await legacyReplay.query('BEGIN');
+        for (const filename of filenames) {
+          const sql = readFileSync(
+            new URL(`../../../../../supabase/migrations/${filename}`, import.meta.url),
+            'utf8'
+          );
+          await legacyReplay.query(sql);
+          await legacyReplay.query(sql);
+        }
+        expect(await snapshot(legacyReplay)).toEqual(before);
+      } finally {
+        await legacyReplay.query('ROLLBACK');
+        legacyReplay.release();
       }
-      expect(await snapshot()).toEqual(before);
-      // Simulate schema applied out of band before its migration ledger entry.
+      // This independently replayable schema can be applied before its ledger entry.
       const history = await pool.query(
         'SELECT to_jsonb(m) AS row FROM public.schema_migrations m WHERE filename = ANY($1::text[])',
-        [filenames]
+        [[managedPolicy]]
       );
       await pool.query('DELETE FROM public.schema_migrations WHERE filename = ANY($1::text[])', [
-        filenames
+        [managedPolicy]
       ]);
       await adapter.connect();
       expect(
         (
           await pool.query(
             'SELECT filename FROM public.schema_migrations WHERE filename = ANY($1::text[])',
-            [filenames]
+            [[managedPolicy]]
           )
         ).rowCount
-      ).toBe(2);
+      ).toBe(1);
       expect(await snapshot()).toEqual(before);
       // Restore the fixture's original ledger timestamps and any runner metadata.
       await pool.query('DELETE FROM public.schema_migrations WHERE filename = ANY($1::text[])', [
-        filenames
+        [managedPolicy]
       ]);
       await pool.query(
         'INSERT INTO public.schema_migrations SELECT * FROM jsonb_populate_recordset(NULL::public.schema_migrations, $1::jsonb)',

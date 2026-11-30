@@ -195,6 +195,14 @@ export class ThreadCommand implements Command {
     }
 
     signal.throwIfAborted();
+    if (
+      !interaction.channel
+        .permissionsFor(interaction.user.id)
+        ?.has(PermissionFlagsBits.CreatePublicThreads)
+    ) {
+      await interaction.editReply('You need permission to create public threads in this channel.');
+      return;
+    }
     // Create thread
     const thread = await interaction.channel.threads.create({
       name: threadName,

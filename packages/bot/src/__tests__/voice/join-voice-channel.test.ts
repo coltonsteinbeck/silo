@@ -14,11 +14,11 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
     const guildId = '1';
     const channelId = '2';
     const destroyAdapter = mock(() => {});
-    const socket = Object.assign(new EventEmitter(), { destroy: mock(() => {}) });
+    const makeSocket = () => Object.assign(new EventEmitter(), { destroy: mock(() => {}) });
     const openSocket = spyOn(
-      Networking.prototype as unknown as { createWebSocket: () => typeof socket },
+      Networking.prototype as unknown as { createWebSocket: typeof makeSocket },
       'createWebSocket'
-    ).mockReturnValue(socket);
+    ).mockImplementation(makeSocket);
     let adapter: DiscordGatewayAdapterLibraryMethods | undefined;
     const connection = joinSiloVoiceChannel({
       guildId,
@@ -194,8 +194,23 @@ test.each(['server-first', 'state-first', 'replacement-server-first'])(
         throw new Error('Expected a completed handshake');
       connection.state = { ...lastConnectionState, status: VoiceConnectionStatus.Ready };
       expect(isVoiceReadyInChannel(connection, '8')).toBe(true);
-      stateUpdate('state-first-session', null);
+
+      stateUpdate('unsolicited-move', '9');
+      expect(connection.state.status).toBe(VoiceConnectionStatus.Ready);
+      expect(connection.joinConfig.channelId).toBe('9');
       expect(isVoiceReadyInChannel(connection, '8')).toBe(false);
+      expect(isVoiceReadyInChannel(connection, '9')).toBe(false);
+
+      serverUpdate('unsolicited-move.example.invalid');
+      const newTransport = getVoiceConnection(guildId)?.state;
+      if (newTransport?.status !== VoiceConnectionStatus.Connecting)
+        throw new Error('Expected a move handshake');
+      expect(isVoiceReadyInChannel(connection, '9')).toBe(false);
+      connection.state = { ...newTransport, status: VoiceConnectionStatus.Ready };
+      expect(isVoiceReadyInChannel(connection, '9')).toBe(true);
+
+      stateUpdate('unsolicited-move', null);
+      expect(isVoiceReadyInChannel(connection, '9')).toBe(false);
     } finally {
       openSocket.mockRestore();
       connection.destroy();

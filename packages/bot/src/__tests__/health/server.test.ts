@@ -20,7 +20,8 @@ function buildHealth(status: 'healthy' | 'unhealthy') {
 
 function createHealthServer(
   statuses: Array<'healthy' | 'unhealthy'>,
-  discordNotificationsEnabled = true
+  discordNotificationsEnabled = true,
+  shutdownSignal?: AbortSignal
 ) {
   let index = 0;
   const client = {
@@ -38,7 +39,9 @@ function createHealthServer(
     undefined,
     undefined,
     undefined,
-    discordNotificationsEnabled
+    discordNotificationsEnabled,
+    undefined,
+    shutdownSignal
   );
   const notifyDiscordChannels = mock(async () => {});
 
@@ -142,7 +145,7 @@ describe('HealthServer Discord health notifications', () => {
     await runDiscordCheck(server);
 
     expect(notifyDiscordChannels).toHaveBeenCalledTimes(1);
-    expect(notifyDiscordChannels).toHaveBeenCalledWith('unhealthy');
+    expect(notifyDiscordChannels).toHaveBeenCalledWith('unhealthy', undefined);
   });
 
   test('notifies recovery only after an outage alert was sent', async () => {
@@ -167,8 +170,66 @@ describe('HealthServer Discord health notifications', () => {
     await runDiscordCheck(server);
 
     expect(notifyDiscordChannels).toHaveBeenCalledTimes(2);
-    expect(notifyDiscordChannels).toHaveBeenNthCalledWith(1, 'unhealthy');
-    expect(notifyDiscordChannels).toHaveBeenNthCalledWith(2, 'healthy');
+    expect(notifyDiscordChannels).toHaveBeenNthCalledWith(1, 'unhealthy', undefined);
+    expect(notifyDiscordChannels).toHaveBeenNthCalledWith(2, 'healthy', undefined);
+  });
+
+  test('suppresses an in-flight outage check when shutdown begins', async () => {
+    const shutdown = new AbortController();
+    const { server, notifyDiscordChannels } = createHealthServer(
+      ['unhealthy', 'unhealthy'],
+      true,
+      shutdown.signal
+    );
+    await runDiscordCheck(server);
+    await runDiscordCheck(server);
+
+    const probe = Promise.withResolvers<ReturnType<typeof buildHealth>>();
+    const probeStarted = Promise.withResolvers<void>();
+    const state = server as unknown as {
+      getHealthStatus: () => Promise<ReturnType<typeof buildHealth>>;
+      discordConsecutiveUnhealthyChecks: number;
+    };
+    state.getHealthStatus = () => {
+      probeStarted.resolve();
+      return probe.promise;
+    };
+    const checking = runDiscordCheck(server);
+    await probeStarted.promise;
+    shutdown.abort();
+    probe.resolve(buildHealth('unhealthy'));
+    await checking;
+
+    expect(state.discordConsecutiveUnhealthyChecks).toBe(2);
+    expect(notifyDiscordChannels).not.toHaveBeenCalled();
+  });
+
+  test('does not fetch or send a periodic alert after shutdown interrupts its channel lookup', async () => {
+    const shutdown = new AbortController();
+    const channelLookup = Promise.withResolvers<string>();
+    const lookupStarted = Promise.withResolvers<void>();
+    const fetch = mock(async () => null);
+    const client = {
+      isReady: () => true,
+      guilds: { cache: new Map([['guild', { channels: { fetch } }]]) }
+    };
+    const server = new HealthServer(client as never, { pool: {} } as never);
+    const methods = server as unknown as {
+      adminDb: { getAlertsChannel: () => Promise<string> };
+      notifyDiscordChannels: (status: 'unhealthy', signal: AbortSignal) => Promise<void>;
+    };
+    methods.adminDb.getAlertsChannel = () => {
+      lookupStarted.resolve();
+      return channelLookup.promise;
+    };
+
+    const notifying = methods.notifyDiscordChannels('unhealthy', shutdown.signal);
+    await lookupStarted.promise;
+    shutdown.abort();
+    channelLookup.resolve('alerts');
+    await notifying;
+
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   test.each([true, false])('honors the Discord shutdown notification policy: %s', async enabled => {

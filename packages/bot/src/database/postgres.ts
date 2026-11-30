@@ -14,6 +14,14 @@ import {
 } from '@silo/core';
 
 const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
+  '027_atomic_quota_reservations.sql': [
+    '20261129235900_confirm_quota_recovery.sql',
+    '20261130130000_lock_quota_guild_before_user.sql',
+    '20261130160100_lock_quota_guild_before_attempt.sql'
+  ],
+  '20261127082110_recover_voice_quota_starts.sql': [
+    '20261130145800_preserve_quota_recovery_lock_order.sql'
+  ],
   '20261125234019_settle_rejected_image_reservations.sql': [
     '20261130145800_preserve_quota_recovery_lock_order.sql'
   ],
@@ -25,7 +33,15 @@ const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
   '20261129235900_confirm_quota_recovery.sql': [
     '20261130120000_preserve_quota_reservation_scope.sql',
     '20261130145900_scope_quota_receipt_visibility.sql'
+  ],
+  '20261130123000_grant_backend_provider_quota_recovery.sql': [
+    '20261130160200_record_quota_acl_provenance.sql'
   ]
+};
+
+const QUOTA_ACL_CAPTURE_PHASE: Readonly<Record<string, string>> = {
+  '20261129235900_confirm_quota_recovery.sql': 'schema',
+  '20261130123000_grant_backend_provider_quota_recovery.sql': 'provider'
 };
 
 function isHostedPostgres(host: string): boolean {
@@ -563,10 +579,29 @@ export class PostgresAdapter implements DatabaseAdapter {
         }
         const filePath = join(migrationsDir, file);
         const sql = readFileSync(filePath, 'utf-8');
+        const capturePhase = QUOTA_ACL_CAPTURE_PHASE[file];
+        const captureSql = capturePhase
+          ? readFileSync(
+              join(migrationsDir, '20261130160200_record_quota_acl_provenance.sql'),
+              'utf-8'
+            )
+          : undefined;
 
         await client.query('BEGIN');
         try {
+          if (captureSql) {
+            await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
+              `${capturePhase}-before`
+            ]);
+            await client.query(captureSql);
+          }
           await client.query(sql);
+          if (captureSql) {
+            await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
+              `${capturePhase}-after`
+            ]);
+            await client.query(captureSql);
+          }
           if (file === '20261129192000_allow_backend_quota_identity_read.sql') {
             // Retire the historical table-wide policies before this ACL replay commits.
             const scopeRepair = join(

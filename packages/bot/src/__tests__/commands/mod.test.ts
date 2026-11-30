@@ -86,7 +86,10 @@ describe('ModCommand', () => {
           {
             guild: {
               ownerId,
-              members: { fetch: async () => ({ id, roles: { highest: {} }, timeout }) }
+              members: {
+                cache: { get: () => member },
+                fetch: async () => ({ id, roles: { highest: {} }, timeout })
+              }
             }
           }
         );
@@ -101,7 +104,42 @@ describe('ModCommand', () => {
       }
     );
 
-    test.each(['requester denied', 'bot missing', 'bot denied', 'allowed'])(
+    test('denies a timeout if the requester loses permission while the target loads', async () => {
+      mockPermissions.canModerate = mock(async () => true);
+      const timeout = mock();
+      const member = Object.create(GuildMember.prototype, {
+        id: { value: 'requester' },
+        permissions: { value: { has: () => true } }
+      });
+      let requester = member;
+      const interaction = Object.assign(
+        createMockInteraction({
+          member,
+          options: { subcommand: 'timeout', user: { id: 'target' } }
+        }),
+        {
+          guild: {
+            ownerId: 'owner',
+            members: {
+              cache: { get: () => requester },
+              fetch: async () => {
+                requester = undefined;
+                return { id: 'target', timeout };
+              }
+            }
+          }
+        }
+      );
+
+      await command.execute(interaction as never);
+
+      expect(timeout).not.toHaveBeenCalled();
+      expect(interaction._getReplies()[0]).toMatchObject({
+        content: 'You need the Discord Timeout Members permission.'
+      });
+    });
+
+    test.each(['requester denied', 'bot missing', 'bot denied', 'allowed', 'requester revoked'])(
       'checks both Discord permissions before purging: %s',
       async outcome => {
         mockPermissions.canModerate = mock(async () => true);
@@ -109,14 +147,20 @@ describe('ModCommand', () => {
         mockAdminDb.logAction = mock();
         const member = Object.create(GuildMember.prototype);
         const messages = [{ id: 'message-1' }, { id: 'message-2' }];
-        const fetch = mock(async () => messages);
+        let requesterAllowed = outcome !== 'requester denied';
+        const fetch = mock(async () => {
+          if (outcome === 'requester revoked') requesterAllowed = false;
+          return messages;
+        });
         const bulkDelete = mock(async () => ({ size: 2 }));
         const channel = Object.create(TextChannel.prototype, {
           id: { value: 'channel' },
           permissionsFor: {
             value: (subject: unknown) => ({
               has: () =>
-                subject === member ? outcome !== 'requester denied' : outcome === 'allowed'
+                subject === member || typeof subject === 'string'
+                  ? requesterAllowed
+                  : outcome === 'allowed' || outcome === 'requester revoked'
             })
           },
           messages: { value: { fetch } },
@@ -134,6 +178,14 @@ describe('ModCommand', () => {
           expect(mockAdminDb.logModAction).toHaveBeenCalledWith(
             expect.objectContaining({ actionType: 'purge', messageCount: 2 })
           );
+          return;
+        }
+        if (outcome === 'requester revoked') {
+          expect(fetch).toHaveBeenCalled();
+          expect(bulkDelete).not.toHaveBeenCalled();
+          expect(interaction.editReply).toHaveBeenCalledWith({
+            content: 'You need permission to manage messages in this channel.'
+          });
           return;
         }
         expect(interaction._getReplies()[0]).toMatchObject({

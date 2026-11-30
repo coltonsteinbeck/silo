@@ -392,6 +392,17 @@ export class VoiceSessionManager {
     if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
   }
 
+  handleRequesterVoiceState(guildId: string, userId: string, channelId: string | null): void {
+    const sessionInfo = this.sessions.get(guildId);
+    if (!sessionInfo || sessionInfo.channelId === channelId) return;
+    const speaker = sessionInfo.activeSpeakers.get(userId);
+    if (speaker) {
+      void this.stopSpeaking(guildId, userId, speaker.session).catch(error => {
+        logger.error('[Voice] Could not end the departing speaker session', error);
+      });
+    }
+  }
+
   /**
    * Stop a user's speaking session
    */
