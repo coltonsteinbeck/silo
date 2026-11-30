@@ -927,77 +927,75 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
   );
 
   test.each([
-    ['voice_minutes', false, true],
-    ['images', false, true],
-    ['text_tokens', true, true],
-    ['text_tokens', false, false]
-  ] as const)(
-    'abandoned %s release with journal authorization %s',
-    async (resource, journaled, eligible) => {
-      const pool = await openPool();
-      const guildId = randomUUID();
-      const key = randomUUID();
-      const measured = randomUUID();
-      const release = async (target: string) =>
-        (
-          await pool.query('SELECT app_private.release_abandoned_quota_usage($1) AS released', [
-            target
-          ])
-        ).rows[0]?.released;
-      try {
-        await installFixture(pool, guildId, generousLimits);
-        for (const reservationKey of [key, measured]) {
-          await reserve(pool, {
-            key: reservationKey,
-            guildId,
-            userId: 'fixture',
-            resource,
-            requested: 10,
-            minimum: 1
-          });
-          if (journaled) {
-            await pool.query('SELECT public.mark_journaled_provider_quota_attempted($1)', [
-              reservationKey
-            ]);
-          } else {
-            await lifecycle(pool, 'mark_quota_usage_attempted', reservationKey);
-          }
+    ['accepts voice', 'voice_minutes', false, true],
+    ['accepts images', 'images', false, true],
+    ['accepts journaled text', 'text_tokens', true, true],
+    ['refuses legacy text', 'text_tokens', false, false]
+  ] as const)('abandoned quota release %s', async (_scenario, resource, journaled, eligible) => {
+    const pool = await openPool();
+    const guildId = randomUUID();
+    const key = randomUUID();
+    const measured = randomUUID();
+    const release = async (target: string) =>
+      (
+        await pool.query('SELECT app_private.release_abandoned_quota_usage($1) AS released', [
+          target
+        ])
+      ).rows[0]?.released;
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      for (const reservationKey of [key, measured]) {
+        const admission = await reserve(pool, {
+          key: reservationKey,
+          guildId,
+          userId: 'fixture',
+          resource,
+          requested: 3,
+          minimum: 3
+        });
+        expect(admission.allowed).toBe(true);
+        if (journaled) {
+          await pool.query('SELECT public.mark_journaled_provider_quota_attempted($1)', [
+            reservationKey
+          ]);
+        } else {
+          await lifecycle(pool, 'mark_quota_usage_attempted', reservationKey);
         }
-        expect(await release(key)).toBe(false);
-        await pool.query('SELECT public.record_quota_usage_actual($1, 2)', [measured]);
-        await pool.query(
-          `UPDATE public.quota_usage_reservations
+      }
+      expect(await release(key)).toBe(false);
+      await pool.query('SELECT public.record_quota_usage_actual($1, 2)', [measured]);
+      await pool.query(
+        `UPDATE public.quota_usage_reservations
          SET created_at = NOW() - interval '2 hours', expires_at = NOW() - interval '1 hour'
          WHERE idempotency_key = ANY($1::text[])`,
-          [[key, measured]]
-        );
-        expect(await release(measured)).toBe(false);
-        expect(await release(key)).toBe(eligible);
-        expect(await release(key)).toBe(eligible);
-        const { rows } = await pool.query(
-          `SELECT r.status, r.reason, r.actual_amount, to_jsonb(d) -> ($2::text) AS guild_usage
+        [[key, measured]]
+      );
+      expect(await release(measured)).toBe(false);
+      expect(await release(key)).toBe(eligible);
+      expect(await release(key)).toBe(eligible);
+      const { rows } = await pool.query(
+        `SELECT r.status, r.reason, r.actual_amount, to_jsonb(d) -> ($2::text) AS guild_usage
          FROM public.quota_usage_reservations r JOIN public.guild_daily_usage d USING (guild_id, usage_date)
          WHERE r.idempotency_key = $1`,
-          [key, `total_${resource}`]
-        );
-        expect(rows[0]).toMatchObject({
-          status: eligible ? 'released' : 'attempted',
-          reason: eligible ? 'confirmed_abandoned_unmeasured' : null,
-          actual_amount: null,
-          guild_usage: 0
-        });
-        const permissions = await pool.query(`
+        [key, `total_${resource}`]
+      );
+      expect(rows[0]).toMatchObject({
+        status: eligible ? 'released' : 'attempted',
+        reason: eligible ? 'confirmed_abandoned_unmeasured' : null,
+        actual_amount: null,
+        guild_usage: 0
+      });
+      const permissions = await pool.query(`
         SELECT rolname FROM pg_roles
         WHERE rolname IN ('anon', 'authenticated', 'authenticator', 'service_role')
           AND has_function_privilege(oid, 'app_private.release_abandoned_quota_usage(text)', 'EXECUTE')
       `);
-        expect(permissions.rows).toEqual([]);
-      } finally {
-        await cleanupFixtures(pool, [guildId]);
-        await pool.end();
-      }
+      expect(permissions.rows).toEqual([]);
+    } finally {
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
     }
-  );
+  });
 
   test('replays guard migrations without weakening expiry or losing CHECK validation', async () => {
     const pool = await openPool();
