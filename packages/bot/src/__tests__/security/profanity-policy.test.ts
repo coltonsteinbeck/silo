@@ -27,6 +27,16 @@ describe('profanity-policy', () => {
     });
   });
 
+  test.each(['https://example.com', 'https://example.org/updates/(hell)'])(
+    'stops URL preservation at the Markdown link boundary for %s',
+    url => {
+      const link = `[status](${url})`;
+      const result = sanitizeAssistantProfanity(`See ${link}—damn.`, { preserveUrls: true });
+      expect(result.sanitized).toBe(`See ${link}—***.`);
+      expect(result.matchedTerms).toEqual(['damn']);
+    }
+  );
+
   test('replaces all repeated occurrences and tracks each detection', () => {
     const detected = detectMildProfanity('fuck fuck');
     const result = sanitizeAssistantProfanity('fuck fuck');

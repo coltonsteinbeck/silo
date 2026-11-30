@@ -58,7 +58,7 @@ export function sanitizeAssistantProfanity(
   };
   const sanitized = options?.preserveUrls
     ? content
-        .split(/(https?:\/\/[^\s<>"'`]+)/gi)
+        .split(/(https?:\/\/(?:[^\s<>"'`()]|\([^\s<>"'`()]*\))+)/gi)
         .map((part, index) => (index % 2 ? part : scrub(part)))
         .join('')
     : scrub(content);
