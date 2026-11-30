@@ -73,7 +73,7 @@ import { evaluateExactFinalDeliveryText } from './services/final-delivery-safety
 import { deliverAssistantReply } from './services/assistant-delivery';
 import { hashPrompt } from './security/prompt-policy';
 import { sanitizeAssistantOutput, sanitizeDiscordMassMentions } from './security/output-sanitizer';
-import { QuotaMiddleware } from './middleware/quota';
+import { IMAGE_QUOTA_SETTLEMENT_PENDING, QuotaMiddleware } from './middleware/quota';
 import { QuotaReservationReconciler } from './middleware/quota-reconciler';
 import { settleVoiceQuotaOnLeaseLoss, VoiceQuotaJournal } from './voice/quota-journal';
 import { voiceSessionManager } from './voice';
@@ -81,7 +81,7 @@ import { CostAggregator } from './services/cost-aggregator';
 import { selectMemoryContext } from './services/memory-selector';
 import {
   createCurrentStatusSearch,
-  currentStatusSearchQuery,
+  isCurrentStatusSearchRequest,
   isCurrentStatusFollowup,
   ownPriorUserTexts
 } from './services/current-status-search';
@@ -1217,7 +1217,8 @@ export async function startBot(): Promise<void> {
       return;
     const botUserId = client.user?.id;
     if (!botUserId) return;
-    if (!(await shouldHandleAssistantMessage(message, botUserId))) return;
+    if (!(await shouldHandleAssistantMessage(message, botUserId)) || !admitsEvent(message.guildId))
+      return;
 
     try {
       const admitted = await db.claimAssistantMessage({
@@ -1278,6 +1279,7 @@ export async function startBot(): Promise<void> {
         tags: buildLangfuseTags(rootTraceMetadataInput)
       },
       async (messageTrace, langfuseTraceId) => {
+        let imageRejectionSettlementPending = false;
         try {
           const requestStart = Date.now();
           void message.channel.sendTyping().catch(error => {
@@ -2017,8 +2019,10 @@ export async function startBot(): Promise<void> {
             !lowContextHistoryDisabled;
           const historyForPrompt = includeConversationHistory ? prunedHistoryForPrompt : [];
           const priorOwnUserTexts = ownPriorUserTexts(historyForPrompt, message.author.id);
-          const currentStatusQuestion =
-            currentStatusSearchQuery(processedContent, priorOwnUserTexts) !== null;
+          const currentStatusQuestion = isCurrentStatusSearchRequest(
+            processedContent,
+            priorOwnUserTexts
+          );
           const currentStatusSearchResult =
             currentImageUrls.length === 0 &&
             inputSafetyDecision?.action === 'allow' &&
@@ -2506,6 +2510,9 @@ export async function startBot(): Promise<void> {
                   registry: providers,
                   signal: textRoute.options.signal,
                   preferredProviderName: textProvider.name,
+                  onImageRejectionSettlement: pending => {
+                    imageRejectionSettlementPending = pending;
+                  },
                   onImageUsage: (provider, model, usage) => {
                     void adminDb.logEvent({
                       guildId,
@@ -3770,7 +3777,9 @@ export async function startBot(): Promise<void> {
           logger.error('Error handling message:', error);
           if (commandShutdown.signal.aborted) return;
           await message.reply({
-            content: 'Sorry, I encountered an error processing your request.',
+            content: imageRejectionSettlementPending
+              ? IMAGE_QUOTA_SETTLEMENT_PENDING
+              : 'Sorry, I encountered an error processing your request.',
             allowedMentions: { repliedUser: false, parse: [] }
           });
         }

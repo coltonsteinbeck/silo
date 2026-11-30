@@ -709,6 +709,7 @@ describe('QuotaMiddleware', () => {
         acknowledge: mock(() => {})
       };
       const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
+      const receiptState = mock((_pending: boolean) => {});
       const rejection = new ImageModelRejectedBeforeGenerationError({
         provider: 'openai',
         status: 400,
@@ -723,6 +724,7 @@ describe('QuotaMiddleware', () => {
           member: { id: 'user1' } as any,
           usageType: 'images',
           requestedAmount: 1,
+          onImageRejectionSettlement: receiptState,
           execute: async () => {
             throw rejection;
           },
@@ -735,6 +737,7 @@ describe('QuotaMiddleware', () => {
         'user1',
         rejection.evidence
       );
+      expect(receiptState.mock.calls).toEqual([[true], [false]]);
       expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
       expect(mockAdminDb.releaseQuotaUsage).not.toHaveBeenCalled();
       expect(journal.recordRejected).toHaveBeenCalledTimes(1);
@@ -757,6 +760,7 @@ describe('QuotaMiddleware', () => {
         acknowledge: mock(() => {})
       };
       const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions, journal);
+      const receiptState = mock((_pending: boolean) => {});
       const rejection = new ImageModelRejectedBeforeGenerationError({
         provider: 'openai',
         status: 404,
@@ -771,12 +775,14 @@ describe('QuotaMiddleware', () => {
           member: { id: 'user1' } as never,
           usageType: 'images',
           requestedAmount: 1,
+          onImageRejectionSettlement: receiptState,
           execute: async () => {
             throw rejection;
           },
           getActualAmount: () => 1
         })
       ).rejects.toThrow('Image credit settlement needs review');
+      expect(receiptState.mock.calls).toEqual([[true]]);
       expect(mockAdminDb.commitQuotaUsage).not.toHaveBeenCalled();
       expect(mockAdminDb.releaseQuotaUsage).not.toHaveBeenCalled();
       expect(journal.recordRejected).toHaveBeenCalledTimes(1);

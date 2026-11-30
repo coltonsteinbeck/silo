@@ -61,6 +61,9 @@ describe('development command sync scope', () => {
       resolveCommandSyncMode(undefined, 'production', 'production', undefined, 'production')
     ).toBe('legacy');
     expect(
+      resolveCommandSyncMode('legacy', 'production', 'production', undefined, 'production')
+    ).toBe('legacy');
+    expect(
       resolveCommandSyncMode('none', 'development', 'development', guildId, 'development')
     ).toBe('none');
     expect(

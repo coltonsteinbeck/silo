@@ -16,7 +16,8 @@ export async function executeCommandMedia<T>(
   amount: number,
   signal: AbortSignal,
   execute: () => Promise<T>,
-  prepare?: () => Promise<() => Promise<T>>
+  prepare?: () => Promise<() => Promise<T>>,
+  onResult?: (value: T) => void
 ): Promise<T> {
   signal.throwIfAborted();
   if (
@@ -45,7 +46,9 @@ export async function executeCommandMedia<T>(
     },
     execute: async () => {
       signal.throwIfAborted();
-      return dispatch();
+      const value = await dispatch();
+      onResult?.(value);
+      return value;
     },
     getActualAmount: () => amount
   });

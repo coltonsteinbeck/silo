@@ -127,12 +127,14 @@ export class SpeakCommand implements Command {
         !bot.voice.selfDeaf
       );
     };
+    const channelAccessMessage =
+      'Join the selected voice channel with View Channel, Connect, and Speak permissions first.';
     const requireChannelAccess = () => {
-      if (!hasChannelAccess()) throw new Error('The requester lost access to the voice channel.');
+      if (!hasChannelAccess()) throw new VoiceParticipationError(channelAccessMessage);
     };
     if (!hasChannelAccess()) {
       await interaction.editReply({
-        content: 'Join the voice channel with View Channel, Connect, and Speak permissions first.'
+        content: channelAccessMessage
       });
       return;
     }

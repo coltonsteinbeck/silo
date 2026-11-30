@@ -72,6 +72,7 @@ describe('conversation-context', () => {
       isCurrentStatusQuestion('Could you please write a headline using "Available now"?')
     ).toBe(false);
     expect(isCurrentStatusQuestion('Is Product X available now?')).toBe(true);
+    expect(isCurrentStatusQuestion('Is Adobe After Effects available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 available?')).toBe(true);
     expect(isCurrentStatusQuestion('Is ExampleOS 5 still supported?')).toBe(true);
     expect(isCurrentStatusQuestion('Is this device supported?')).toBe(true);

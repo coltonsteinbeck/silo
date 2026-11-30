@@ -1059,164 +1059,201 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
-  test('an authorized backend role can read the singleton identity without granting API access', async () => {
-    const pool = await openPool();
-    const client = await pool.connect();
-    const migration = readFileSync(
-      new URL(
-        '../../../../../supabase/migrations/20261129192000_allow_backend_quota_identity_read.sql',
-        import.meta.url
-      ),
-      'utf8'
-    );
-    try {
-      await client.query('BEGIN');
-      const connection = client as unknown as Pool;
-      const guildId = `backend-quota-${randomUUID()}`;
-      const key = randomUUID();
-      const otherGuild = randomUUID();
-      const otherKey = randomUUID();
-      await installFixture(connection, guildId, generousLimits);
-      await reserve(connection, {
-        key,
-        guildId,
-        userId: `user-${randomUUID()}`,
-        resource: 'text_tokens',
-        requested: 1,
-        minimum: 1
-      });
-      await installFixture(connection, otherGuild, generousLimits);
-      await reserve(connection, {
-        key: otherKey,
-        guildId: otherGuild,
-        userId: 'other-member',
-        resource: 'text_tokens',
-        requested: 1,
-        minimum: 1
-      });
-      await client.query("SELECT set_config('silo.fixture_guild', $1, TRUE)", [guildId]);
-      const sql = 'SELECT database_id FROM public.voice_quota_database_identity WHERE singleton';
-      const expected = (await client.query(sql)).rows;
-      await client.query(`
+  // The disposable CI database runs this fixture with a cluster administrator.
+  test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
+    'an authorized backend role can read the singleton identity without granting API access',
+    async () => {
+      const pool = await openPool();
+      const client = await pool.connect();
+      const migration = readFileSync(
+        new URL(
+          '../../../../../supabase/migrations/20261129192000_allow_backend_quota_identity_read.sql',
+          import.meta.url
+        ),
+        'utf8'
+      );
+      try {
+        await client.query('BEGIN');
+        const connection = client as unknown as Pool;
+        const guildId = `backend-quota-${randomUUID()}`;
+        const key = randomUUID();
+        const otherGuild = randomUUID();
+        const otherKey = randomUUID();
+        const recoverKey = randomUUID();
+        await installFixture(connection, guildId, generousLimits);
+        await reserve(connection, {
+          key,
+          guildId,
+          userId: `user-${randomUUID()}`,
+          resource: 'text_tokens',
+          requested: 1,
+          minimum: 1
+        });
+        await reserve(connection, {
+          key: recoverKey,
+          guildId,
+          userId: 'recovery-member',
+          resource: 'text_tokens',
+          requested: 1,
+          minimum: 1
+        });
+        await installFixture(connection, otherGuild, generousLimits);
+        await reserve(connection, {
+          key: otherKey,
+          guildId: otherGuild,
+          userId: 'other-member',
+          resource: 'text_tokens',
+          requested: 1,
+          minimum: 1
+        });
+        await client.query("SELECT set_config('silo.fixture_guild', $1, TRUE)", [guildId]);
+        const sql = 'SELECT database_id FROM public.voice_quota_database_identity WHERE singleton';
+        const expected = (await client.query(sql)).rows;
+        await client.query(`
         CREATE ROLE silo_quota_backend_fixture NOLOGIN;
         CREATE ROLE silo_quota_monitor_fixture NOLOGIN;
         GRANT pg_read_all_data TO silo_quota_monitor_fixture;
         GRANT USAGE ON SCHEMA public TO silo_quota_backend_fixture;
         GRANT SELECT, UPDATE ON public.quota_usage_reservations TO silo_quota_backend_fixture;
-        GRANT EXECUTE ON FUNCTION public.commit_quota_usage(text, integer) TO silo_quota_backend_fixture;
+        GRANT EXECUTE ON FUNCTION
+          public.commit_quota_usage(text, integer),
+          public.mark_quota_usage_attempted(text),
+          public.release_quota_usage(text, text) TO silo_quota_backend_fixture;
         GRANT SELECT, UPDATE, INSERT ON public.guild_daily_usage, public.usage_tracking TO silo_quota_backend_fixture;
         CREATE POLICY fixture_reservation_scope ON public.quota_usage_reservations
           TO silo_quota_backend_fixture USING (guild_id = current_setting('silo.fixture_guild'));
         CREATE POLICY fixture_usage ON public.guild_daily_usage TO silo_quota_backend_fixture USING (TRUE);
         CREATE POLICY fixture_usage ON public.usage_tracking TO silo_quota_backend_fixture USING (TRUE);
       `);
-      await client.query(migration);
-      await client.query(
-        readFileSync(
+        await client.query(migration);
+        await client.query(
+          readFileSync(
+            new URL(
+              '../../../../../supabase/migrations/20261130120000_preserve_quota_reservation_scope.sql',
+              import.meta.url
+            ),
+            'utf8'
+          )
+        );
+        const providerRecoveryMigration = readFileSync(
           new URL(
-            '../../../../../supabase/migrations/20261130120000_preserve_quota_reservation_scope.sql',
+            '../../../../../supabase/migrations/20261130123000_grant_backend_provider_quota_recovery.sql',
             import.meta.url
           ),
           'utf8'
-        )
-      );
-      await client.query('SET LOCAL ROLE silo_quota_backend_fixture');
-      expect((await client.query(sql)).rows).toEqual(expected);
-      expect(
-        (
-          await client.query(
-            'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
-            [key]
-          )
-        ).rows
-      ).toEqual([{ status: 'reserved' }]);
-      expect(
-        (
-          await client.query(
-            'SELECT idempotency_key FROM public.quota_usage_reservations WHERE idempotency_key = ANY($1)',
-            [[key, otherKey]]
-          )
-        ).rows
-      ).toEqual([{ idempotency_key: key }]);
-      await client.query(
-        "UPDATE public.quota_usage_reservations SET status = 'attempted', attempted_at = NOW() WHERE idempotency_key = $1",
-        [key]
-      );
-      expect(
-        (await client.query('SELECT status FROM public.commit_quota_usage($1, 1)', [key])).rows
-      ).toEqual([{ status: 'committed' }]);
-      const recovery = await client.query(`
+        );
+        await client.query(providerRecoveryMigration);
+        await client.query(providerRecoveryMigration);
+        await client.query('SET LOCAL ROLE silo_quota_backend_fixture');
+        expect((await client.query(sql)).rows).toEqual(expected);
+        expect(
+          (
+            await client.query(
+              'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+              [key]
+            )
+          ).rows
+        ).toEqual([{ status: 'reserved' }]);
+        expect(
+          (
+            await client.query(
+              'SELECT idempotency_key FROM public.quota_usage_reservations WHERE idempotency_key = ANY($1)',
+              [[key, otherKey]]
+            )
+          ).rows
+        ).toEqual([{ idempotency_key: key }]);
+        expect(
+          (
+            await client.query(
+              'SELECT status FROM public.mark_journaled_provider_quota_attempted($1)',
+              [key]
+            )
+          ).rows
+        ).toEqual([{ status: 'attempted' }]);
+        expect(
+          (
+            await client.query('SELECT public.recover_unstarted_provider_quota($1) AS recovered', [
+              recoverKey
+            ])
+          ).rows
+        ).toEqual([{ recovered: true }]);
+        expect(
+          (await client.query('SELECT status FROM public.commit_quota_usage($1, 1)', [key])).rows
+        ).toEqual([{ status: 'committed' }]);
+        const recovery = await client.query(`
         SELECT has_function_privilege(current_user,
           'public.recover_voice_quota_start(text, integer)', 'EXECUTE') AS allowed
       `);
-      expect(recovery.rows).toEqual([{ allowed: true }]);
-      await client.query('RESET ROLE');
-      expect(
-        (
-          await client.query(`
+        expect(recovery.rows).toEqual([{ allowed: true }]);
+        await client.query('RESET ROLE');
+        expect(
+          (
+            await client.query(`
         SELECT privilege_name FROM app_private.voice_quota_acl_receipts
         WHERE role_id = 'silo_quota_backend_fixture'::regrole
         ORDER BY privilege_name
       `)
-        ).rows
-      ).toEqual([{ privilege_name: 'identity_select' }, { privilege_name: 'recovery_execute' }]);
-      await client.query('SET LOCAL ROLE silo_quota_monitor_fixture');
-      expect((await client.query(sql)).rows).toEqual([]);
-      expect(
-        (
-          await client.query(
-            'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
-            [key]
-          )
-        ).rows
-      ).toEqual([]);
-      await client.query('RESET ROLE');
-      const api = await client.query(
-        `SELECT has_table_privilege('anon', 'public.voice_quota_database_identity', 'SELECT') AS can_read`
-      );
-      expect(api.rows).toEqual([{ can_read: false }]);
-      await client.query(`
+          ).rows
+        ).toEqual([{ privilege_name: 'identity_select' }, { privilege_name: 'recovery_execute' }]);
+        await client.query('SET LOCAL ROLE silo_quota_monitor_fixture');
+        expect((await client.query(sql)).rows).toEqual([]);
+        expect(
+          (
+            await client.query(
+              'SELECT status FROM public.quota_usage_reservations WHERE idempotency_key = $1',
+              [key]
+            )
+          ).rows
+        ).toEqual([]);
+        await client.query('RESET ROLE');
+        const api = await client.query(
+          `SELECT has_table_privilege('anon', 'public.voice_quota_database_identity', 'SELECT') AS can_read,
+          has_function_privilege('anon', 'public.recover_unstarted_provider_quota(text)', 'EXECUTE') AS can_recover`
+        );
+        expect(api.rows).toEqual([{ can_read: false, can_recover: false }]);
+        await client.query(`
         CREATE ROLE silo_quota_backend_late_fixture NOLOGIN INHERIT;
         GRANT silo_quota_backend_fixture TO silo_quota_backend_late_fixture;
         SET LOCAL ROLE silo_quota_backend_late_fixture;
       `);
-      expect((await client.query(sql)).rows).toEqual(expected);
-      expect(
-        (
-          await client.query(`
+        expect((await client.query(sql)).rows).toEqual(expected);
+        expect(
+          (
+            await client.query(`
         SELECT has_function_privilege(current_user,
           'public.recover_voice_quota_start(text, integer)', 'EXECUTE') AS allowed
       `)
-        ).rows
-      ).toEqual([{ allowed: true }]);
-      await client.query('RESET ROLE');
+          ).rows
+        ).toEqual([{ allowed: true }]);
+        await client.query('RESET ROLE');
 
-      const authenticator = await client.query(
-        "SELECT 1 FROM pg_roles WHERE rolname = 'authenticator'"
-      );
-      if (authenticator.rowCount === 0) await client.query('CREATE ROLE authenticator NOLOGIN');
-      await client.query(
-        'GRANT SELECT (database_id) ON public.voice_quota_database_identity TO authenticator'
-      );
-      await client.query('SAVEPOINT pre_existing_acl');
-      await expect(client.query(migration)).rejects.toThrow(
-        'Unexpected API access to the quota journal identity'
-      );
-      await client.query('ROLLBACK TO SAVEPOINT pre_existing_acl');
-      expect(
-        (
-          await client.query(`
+        const authenticator = await client.query(
+          "SELECT 1 FROM pg_roles WHERE rolname = 'authenticator'"
+        );
+        if (authenticator.rowCount === 0) await client.query('CREATE ROLE authenticator NOLOGIN');
+        await client.query(
+          'GRANT SELECT (database_id) ON public.voice_quota_database_identity TO authenticator'
+        );
+        await client.query('SAVEPOINT pre_existing_acl');
+        await expect(client.query(migration)).rejects.toThrow(
+          'Unexpected API access to the quota journal identity'
+        );
+        await client.query('ROLLBACK TO SAVEPOINT pre_existing_acl');
+        expect(
+          (
+            await client.query(`
         SELECT has_column_privilege('authenticator',
           'public.voice_quota_database_identity', 'database_id', 'SELECT') AS preserved
       `)
-        ).rows
-      ).toEqual([{ preserved: true }]);
-    } finally {
-      await client.query('ROLLBACK');
-      client.release();
-      await pool.end();
+          ).rows
+        ).toEqual([{ preserved: true }]);
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+        await pool.end();
+      }
     }
-  });
+  );
 
   test('replays successful image usage exactly once after expiry', async () => {
     const pool = await openPool();

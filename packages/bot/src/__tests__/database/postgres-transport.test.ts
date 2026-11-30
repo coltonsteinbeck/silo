@@ -129,6 +129,13 @@ test('keeps encoded values and a literal trailing query value space', () => {
 
 test('keeps local allow mode plaintext and upgrades a required TLS connection', () => {
   const environment = { PGSSLMODE: 'allow' };
+  const uriTransport = resolvePostgresTransport(
+    'postgresql://db.example.test/silo?sslmode=allow',
+    false,
+    environment
+  );
+  expect(uriTransport.ssl).toEqual({ rejectUnauthorized: true });
+  expect(new URL(uriTransport.connectionString).searchParams.get('sslmode')).toBe('verify-full');
   expect(
     new Client(resolvePostgresTransport('postgresql://db.example.test/silo', false, environment))
       .ssl

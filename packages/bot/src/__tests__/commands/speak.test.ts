@@ -340,6 +340,10 @@ describe('SpeakCommand', () => {
           expect(activity).toEqual(['journal', 'reserve']);
           expect(releaseUnattemptedQuota).toHaveBeenCalledTimes(1);
           expect(record).not.toHaveBeenCalled();
+          expect(interaction._getReplies()).toContainEqual({
+            content:
+              'Join the selected voice channel with View Channel, Connect, and Speak permissions first.'
+          });
           return;
         }
         if (access === 'left during connection') {

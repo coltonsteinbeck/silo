@@ -4,6 +4,7 @@ import { RateLimiter } from '@silo/core';
 import {
   createCurrentStatusSearch,
   currentStatusSearchQuery,
+  isCurrentStatusSearchRequest,
   ownPriorUserTexts
 } from '../../services/current-status-search';
 
@@ -113,6 +114,13 @@ describe('bounded current-status search', () => {
       `Prior topic: ${topic}\nFollow-up: Is it available yet?`
     );
     expect(currentStatusSearchQuery('Is it available yet?', [])).toBeNull();
+    const versions = 'What is the latest version of Product X?';
+    expect(currentStatusSearchQuery('Is that the latest version?', [versions])).toBe(
+      `Prior topic: ${versions}\nFollow-up: Is that the latest version?`
+    );
+    const tooLong = `What is the latest version of Product X? ${'context '.repeat(225)}`;
+    expect(isCurrentStatusSearchRequest(tooLong, [])).toBe(true);
+    expect(currentStatusSearchQuery(tooLong, [])).toBeNull();
     expect(currentStatusSearchQuery('Is this available now?', [])).toBeNull();
     for (const followup of [
       'Has this been released yet?',

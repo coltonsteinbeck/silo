@@ -12,9 +12,11 @@ export type UsageType =
   'text_tokens' | 'images' | 'voice_minutes' | 'vision_tokens' | 'video_tokens';
 export type RoleTier = 'admin' | 'moderator' | 'trusted' | 'member' | 'restricted';
 
+export const IMAGE_QUOTA_SETTLEMENT_PENDING = 'Image credit settlement needs review';
+
 export class ImageQuotaSettlementPendingError extends Error {
   constructor(cause: ImageModelRejectedBeforeGenerationError) {
-    super('Image credit settlement needs review', { cause });
+    super(IMAGE_QUOTA_SETTLEMENT_PENDING, { cause });
     this.name = 'ImageQuotaSettlementPendingError';
   }
 }
@@ -334,6 +336,7 @@ export class QuotaMiddleware {
   async executeReserved<T>(
     params: QuotaReservationRequest & {
       beforeAttempt?: () => void | Promise<void>;
+      onImageRejectionSettlement?: (pending: boolean) => void;
       signal?: AbortSignal;
       execute: (reservedAmount: number) => Promise<T>;
       getActualAmount: (value: T) => number;
@@ -354,6 +357,7 @@ export class QuotaMiddleware {
   private async runReserved<T>(
     params: QuotaReservationRequest & {
       beforeAttempt?: () => void | Promise<void>;
+      onImageRejectionSettlement?: (pending: boolean) => void;
       signal?: AbortSignal;
       execute: (reservedAmount: number) => Promise<T>;
       getActualAmount: (value: T) => number;
@@ -421,6 +425,7 @@ export class QuotaMiddleware {
         params.usageType === 'images' &&
         error instanceof ImageModelRejectedBeforeGenerationError
       ) {
+        params.onImageRejectionSettlement?.(true);
         try {
           journal?.recordRejected(
             reservation.idempotencyKey,
@@ -443,6 +448,7 @@ export class QuotaMiddleware {
           if (transition.status !== 'released') {
             throw new Error('Unexpected rejected image status', { cause: error });
           }
+          params.onImageRejectionSettlement?.(false);
           logger.info('Rejected image reservation settled without usage', {
             event: 'image_model_rejection_released',
             guildId: params.guildId,

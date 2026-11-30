@@ -38,6 +38,7 @@ const child = Bun.spawn(
     env: {
       PATH: process.env.PATH,
       RUN_QUOTA_DB_TESTS: 'true',
+      RUN_QUOTA_ADMIN_FIXTURES: 'true',
       RUN_INGRESS_DB_TESTS: 'true',
       QUOTA_TEST_DATABASE_URL: input,
       RUN_POOL_REUSE_DB_TESTS: 'true',

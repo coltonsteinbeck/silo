@@ -44,6 +44,9 @@ When provisioning a login after the identity migration, grant the following priv
 ```sql
 GRANT SELECT ON TABLE public.voice_quota_database_identity TO quota_backend;
 GRANT EXECUTE ON FUNCTION public.recover_voice_quota_start(text, integer) TO quota_backend;
+GRANT EXECUTE ON FUNCTION public.mark_journaled_provider_quota_attempted(text) TO quota_backend;
+GRANT EXECUTE ON FUNCTION public.recover_unstarted_provider_quota(text) TO quota_backend;
+GRANT EXECUTE ON FUNCTION public.recover_unstarted_image_quota(text) TO quota_backend;
 GRANT EXECUTE ON FUNCTION public.release_unconfirmed_quota_admission(text) TO quota_backend;
 GRANT EXECUTE ON FUNCTION public.cancel_undispatched_quota_usage(text) TO quota_backend;
 GRANT USAGE ON SCHEMA app_private TO quota_backend;

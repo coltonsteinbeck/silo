@@ -1055,6 +1055,7 @@ export class RadioManager {
     const hasControlAccess = () =>
       !queue.stopRequested &&
       queue.connection.joinConfig.channelId === queue.voiceChannel.id &&
+      !queue.voiceChannel.guild.members.cache.get(interaction.user.id)?.isCommunicationDisabled() &&
       queue.voiceChannel
         .permissionsFor(interaction.user)
         ?.has([

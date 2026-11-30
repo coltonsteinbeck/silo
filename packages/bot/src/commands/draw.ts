@@ -474,7 +474,21 @@ export class DrawCommand implements Command {
           quotaCost,
           signal,
           () => provider.generateImage(session.prompt, options),
-          provider.prepareImage?.bind(provider, session.prompt, options)
+          provider.prepareImage?.bind(provider, session.prompt, options),
+          image => {
+            if (interaction.guildId && this.urlSecurity?.adminDb) {
+              void this.urlSecurity.adminDb.logEvent({
+                guildId: interaction.guildId,
+                userId: interaction.user.id,
+                eventType: 'provider_usage',
+                command: 'draw',
+                provider: provider.name,
+                model: image.model || requestedModel,
+                success: true,
+                ...image.imageUsage
+              });
+            }
+          }
         );
 
         generation?.update({
@@ -494,19 +508,6 @@ export class DrawCommand implements Command {
         return providerResult;
       }
     );
-
-    if (interaction.guildId && this.urlSecurity?.adminDb) {
-      void this.urlSecurity.adminDb.logEvent({
-        guildId: interaction.guildId,
-        userId: interaction.user.id,
-        eventType: 'provider_usage',
-        command: 'draw',
-        provider: provider.name,
-        model: result.model || requestedModel,
-        success: true,
-        ...result.imageUsage
-      });
-    }
 
     const mediaReply = await buildMediaReplyPayload(
       {

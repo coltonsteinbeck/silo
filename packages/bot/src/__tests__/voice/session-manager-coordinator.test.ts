@@ -23,6 +23,27 @@ describe('VoiceSessionManager guild voice coordination', () => {
   beforeEach(() => guildVoiceCoordinator.clear());
   afterEach(() => guildVoiceCoordinator.clear());
 
+  test('releases the join reservation when the initial connection is destroyed', async () => {
+    const pending = connection();
+    pending.state.status = VoiceConnectionStatus.Connecting;
+    const waiting = Promise.withResolvers<void>();
+    const manager = new VoiceSessionManager({
+      joinVoice: mock(() => pending) as never,
+      waitForState: (_connection, _status, _timeout, signal) =>
+        new Promise((_resolve, reject) => {
+          signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+          waiting.resolve();
+        })
+    });
+    const joined = manager.joinChannel(channel as never);
+    await waiting.promise;
+    pending.state.status = VoiceConnectionStatus.Destroyed;
+    pending.emit('stateChange', { status: VoiceConnectionStatus.Connecting }, pending.state);
+    await expect(joined).rejects.toThrow('Failed to connect');
+    expect(guildVoiceCoordinator.getActiveActivity('guild')).toBeNull();
+    expect(pending.listenerCount('stateChange')).toBe(1);
+  });
+
   test('active radio prevents speech from joining voice', async () => {
     const radio = guildVoiceCoordinator.reserveExclusive('guild', 'radio', 'music');
     if (!radio.acquired) throw new Error('reservation failed');

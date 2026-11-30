@@ -9,7 +9,7 @@ export function resolveCommandSyncMode(
   expectedGuildId: string | undefined,
   deploymentEnvironment: string
 ): CommandSyncMode {
-  if (rawMode === undefined || rawMode === '') return 'legacy';
+  if (rawMode === undefined || rawMode === '' || rawMode === 'legacy') return 'legacy';
   if (rawMode !== 'none' && rawMode !== 'guild-only') {
     throw new Error('Invalid Discord command sync mode');
   }

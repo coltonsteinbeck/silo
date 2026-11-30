@@ -30,6 +30,7 @@ export interface AgentToolExecutionContext {
     model: string | undefined,
     usage: ImageGenerationResponse['imageUsage']
   ) => void;
+  onImageRejectionSettlement?: (pending: boolean) => void;
   referenceImages?: string[];
   signal?: AbortSignal;
   quota?: {
@@ -262,6 +263,7 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         usageType: request.name === 'image_generation' ? 'images' : 'video_tokens',
         requestedAmount: cost,
         signal: context.signal,
+        onImageRejectionSettlement: context.onImageRejectionSettlement,
         beforeAttempt: async () => {
           context.signal?.throwIfAborted();
           if (request.name === 'image_generation') preparedImage = await prepareImage(request);
@@ -275,7 +277,11 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         ? result.value
         : { name: request.name, status: 'error', message: result.reason };
     } catch (error) {
-      if (!(error instanceof ImageQuotaSettlementPendingError)) context.signal?.throwIfAborted();
+      if (error instanceof ImageQuotaSettlementPendingError) {
+        context.onImageRejectionSettlement?.(true);
+      } else {
+        context.signal?.throwIfAborted();
+      }
       return {
         name: request.name,
         status: 'error',

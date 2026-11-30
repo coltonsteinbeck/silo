@@ -31,7 +31,8 @@ export interface VoiceSessionRuntimeDependencies {
   waitForState: (
     connection: VoiceConnection,
     status: VoiceConnectionStatus,
-    timeoutMs: number
+    timeoutMs: number,
+    signal?: AbortSignal
   ) => Promise<VoiceConnection>;
   createRealtimeSession?: (
     ...args: ConstructorParameters<typeof RealtimeSession>
@@ -40,7 +41,8 @@ export interface VoiceSessionRuntimeDependencies {
 
 const defaultRuntime: VoiceSessionRuntimeDependencies = {
   joinVoice: joinSiloVoiceChannel,
-  waitForState: (connection, status, timeoutMs) => entersState(connection, status, timeoutMs)
+  waitForState: (connection, status, timeoutMs, signal) =>
+    entersState(connection, status, signal ?? timeoutMs)
 };
 
 export class VoiceSessionConflictError extends Error {}
@@ -155,18 +157,21 @@ export class VoiceSessionManager {
       logger.error('[VoiceSessionManager] Connection error:', error);
     });
 
-    // Wait for connection to be ready
+    const destroyed = new AbortController();
+    const abortDestroyed = () =>
+      destroyed.abort(new Error('Discord voice connection was destroyed'));
+    const onJoinStateChange = () => {
+      if (connection.state.status === VoiceConnectionStatus.Destroyed) abortDestroyed();
+    };
+    connection.on('stateChange', onJoinStateChange);
+    const signal = AbortSignal.any([destroyed.signal, AbortSignal.timeout(30_000)]);
     try {
-      const deadline = performance.now() + 30_000;
-      await this.runtime.waitForState(connection, VoiceConnectionStatus.Ready, 30_000);
-      if (!isVoiceReadyInChannel(connection, channel.id)) {
-        const signal = AbortSignal.timeout(Math.max(0, Math.ceil(deadline - performance.now())));
-        while (!isVoiceReadyInChannel(connection, channel.id)) {
-          if (connection.state.status === VoiceConnectionStatus.Destroyed) {
-            throw new Error('Discord voice connection was destroyed');
-          }
-          await once(connection, 'stateChange', { signal });
-        }
+      onJoinStateChange();
+      signal.throwIfAborted();
+      await this.runtime.waitForState(connection, VoiceConnectionStatus.Ready, 30_000, signal);
+      while (!isVoiceReadyInChannel(connection, channel.id)) {
+        signal.throwIfAborted();
+        await once(connection, 'stateChange', { signal });
       }
       logger.info('[VoiceSessionManager] Discord voice ready');
     } catch (error) {
@@ -175,6 +180,8 @@ export class VoiceSessionManager {
       });
       abandon();
       throw new Error('Failed to connect to Discord voice before the timeout.', { cause: error });
+    } finally {
+      connection.off('stateChange', onJoinStateChange);
     }
 
     if (this.shuttingDown || !isVoiceReadyInChannel(connection, channel.id)) {

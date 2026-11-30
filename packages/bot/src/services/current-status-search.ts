@@ -18,7 +18,7 @@ const EMBEDDED_CLAUSE =
   /^(?:(?:is|was) it (?:(?:really|actually) )?(?:true|correct|confirmed|possible|the case)|has it been (?:confirmed|reported|announced)) that\s+(?=\S)/i;
 const TOPIC_PRONOUN = /^(it|they|that|this|those|these)\b\s*/i;
 const STATUS_PREDICATE =
-  /^(?:(?:is|are|was|were|has|have|will|can|be|been|being|not|no longer|still|already|currently|right now|now|apparently|actually|definitely|really|ever)\s+)*(?:available|releas(?:e|ed)|out|come out|live|launch(?:ed)?|delayed|coming|supported)\b/i;
+  /^(?:(?:is|are|was|were|has|have|will|can|be|been|being|not|no longer|still|already|currently|right now|now|apparently|actually|definitely|really|ever)\s+)*(?:available|releas(?:e|ed)|out|come out|live|launch(?:ed)?|delayed|coming|supported|(?:the\s+)?(?:latest|current)\s+version)\b/i;
 const UNVERIFIED = 'I can’t verify that current status from fresh sources right now.';
 const RESPONSE_INTRO = 'Here is what the cited sources report; check their publication dates:\n\n';
 
@@ -59,12 +59,9 @@ export function isCurrentStatusFollowup(text: string): boolean {
   );
 }
 
-export function currentStatusSearchQuery(
-  currentText: string,
-  priorUserTexts: string[]
-): string | null {
+function resolveStatusTopic(currentText: string, priorUserTexts: string[]): string | null {
   const current = currentText.replace(/\s+/g, ' ').trim();
-  if (!current || current.length > 1800) return null;
+  if (!current) return null;
   if (!isCurrentStatusFollowup(current)) return isCurrentStatusQuestion(current) ? current : null;
   const priorTexts = priorUserTexts.map(text => text.replace(/\s+/g, ' ').trim());
   const priorTopic = selectLatestTaskDefiningUserText(
@@ -75,10 +72,24 @@ export function currentStatusSearchQuery(
     .slice(priorTexts.lastIndexOf(priorTopic) + 1)
     .filter(text => !RECHECK.test(text) && isCurrentStatusFollowup(text));
   if (!RECHECK.test(current)) followups.push(current);
-  const query = followups.length
+  return followups.length
     ? [`Prior topic: ${priorTopic}`, ...followups.map(text => `Follow-up: ${text}`)].join('\n')
     : priorTopic;
-  return query.length <= 1800 ? query : null;
+}
+
+export function isCurrentStatusSearchRequest(
+  currentText: string,
+  priorUserTexts: string[]
+): boolean {
+  return resolveStatusTopic(currentText, priorUserTexts) !== null;
+}
+
+export function currentStatusSearchQuery(
+  currentText: string,
+  priorUserTexts: string[]
+): string | null {
+  const query = resolveStatusTopic(currentText, priorUserTexts);
+  return query && query.length <= 1800 ? query : null;
 }
 
 export interface CurrentStatusSearchInput {

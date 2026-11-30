@@ -114,7 +114,11 @@ function createHarness({
   const channel = {
     id: 'voice',
     name: 'Music',
-    guild: { id: 'guild', voiceAdapterCreator: {} },
+    guild: {
+      id: 'guild',
+      voiceAdapterCreator: {},
+      members: { cache: new Map<string, { isCommunicationDisabled: () => boolean }>() }
+    },
     permissionsFor: mock(() => ({ has: (): boolean => true })),
     members: {
       some: (predicate: (member: { user: { bot: boolean } }) => boolean) =>
@@ -477,6 +481,31 @@ describe('RadioManager', () => {
       expect.objectContaining({ content: expect.stringContaining('stale') })
     );
     expect(harness.player.pause).not.toHaveBeenCalled();
+  });
+
+  test('rejects a member timed out while a repeat control waits', async () => {
+    const harness = createHarness();
+    await harness.manager.play(
+      harness.makeInteraction() as never,
+      'first',
+      harness.channel as never
+    );
+    const queue = harness.manager.getQueue('guild')!;
+    const advance = Promise.withResolvers<void>();
+    queue.advanceCompletion = advance.promise;
+    const repeat = harness.makeButton('radio:repeat');
+    const effect = harness.manager.handleButtonInteraction(repeat as never);
+    await Bun.sleep(0);
+    expect(repeat.deferUpdate).toHaveBeenCalledTimes(1);
+    harness.channel.guild.members.cache.set(repeat.user.id, {
+      isCommunicationDisabled: () => true
+    });
+    advance.resolve();
+    await effect;
+    expect(queue.repeatMode).toBe(0);
+    expect(repeat.followUp).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining('need access') })
+    );
   });
 
   test('cycles repeat controls and pauses the current player', async () => {
