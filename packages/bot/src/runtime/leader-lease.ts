@@ -38,6 +38,12 @@ export class RuntimeLeaderLease {
     const lease = new RuntimeLeaderLease(client, applicationId, onLost);
     try {
       await client.connect();
+      // Let PostgreSQL release the lock if the dedicated session stops sending heartbeats.
+      const sessionTimeoutQuery = {
+        text: "SET idle_session_timeout = '30s'",
+        query_timeout: QUERY_TIMEOUT_MS
+      };
+      await client.query(sessionTimeoutQuery);
       const query = {
         text: 'SELECT pg_try_advisory_lock($1::bigint) AS acquired',
         values: [lease.key],
