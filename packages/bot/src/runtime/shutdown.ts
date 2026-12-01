@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import type { Client } from 'discord.js';
 import type { logger as coreLogger } from '@silo/core';
 import type { PostgresAdapter } from '../database/postgres';
@@ -18,11 +19,13 @@ export async function shutdownApplication({
   releaseRuntimeLease,
   shutdownTracing,
   stopRadio,
+  drainQuota,
   log,
   exit = process.exit,
-  tracingShutdownTimeoutMs = 1000
+  tracingShutdownTimeoutMs = 1000,
+  quotaShutdownTimeoutMs = 5_000
 }: {
-  signal: 'SIGTERM' | 'SIGINT';
+  signal: 'SIGTERM' | 'SIGINT' | 'guild scope change';
   client: Client;
   db: PostgresAdapter;
   healthServer: HealthServer;
@@ -30,9 +33,11 @@ export async function shutdownApplication({
   releaseRuntimeLease?: () => Promise<void>;
   shutdownTracing: () => Promise<void>;
   stopRadio?: () => Promise<void>;
+  drainQuota?: (signal: AbortSignal, deadlineMs: number) => Promise<void>;
   log: Logger;
   exit?: (code?: number) => never;
   tracingShutdownTimeoutMs?: number;
+  quotaShutdownTimeoutMs?: number;
 }): Promise<void> {
   if (shutdownInProgress) {
     return;
@@ -67,6 +72,26 @@ export async function shutdownApplication({
     log.error('Failed to stop radio playback during shutdown:', error);
   }
 
+  const quotaDeadlineMs = performance.now() + quotaShutdownTimeoutMs;
+  const quotaDeadline = AbortSignal.timeout(quotaShutdownTimeoutMs);
+  const quotaTimedOut = new Promise<void>(resolve =>
+    quotaDeadline.addEventListener('abort', () => resolve(), { once: true })
+  );
+  try {
+    if (drainQuota) await Promise.race([drainQuota(quotaDeadline, quotaDeadlineMs), quotaTimedOut]);
+  } catch (error) {
+    log.error('Failed to drain quota during shutdown:', error);
+  }
+
+  const alertDeadline = AbortSignal.timeout(1_000);
+  const alert = Promise.race([
+    healthServer.notifyShutdown(alertDeadline),
+    new Promise<void>(resolve =>
+      alertDeadline.addEventListener('abort', () => resolve(), { once: true })
+    )
+  ]).catch(error => log.warn('Shutdown health notification failed', error));
+
+  await alert;
   try {
     await client.destroy();
   } catch (error) {
@@ -74,7 +99,10 @@ export async function shutdownApplication({
   }
 
   try {
-    await db.disconnect();
+    // pool.end() stops new work but waits for checked-out clients. It cannot
+    // extend the quota deadline. Unconfirmed outcomes remain in the journals.
+    await Promise.race([db.disconnect(), quotaTimedOut]);
+    if (quotaDeadline.aborted) log.warn('Quota drain or database close timed out during shutdown');
   } catch (error) {
     log.error('Failed to disconnect database:', error);
   }
@@ -91,7 +119,7 @@ export async function shutdownApplication({
     log.warn('Failed to release process lock during shutdown', error);
   }
 
-  exit(0);
+  exit(signal === 'guild scope change' ? 1 : 0);
 }
 
 export function resetShutdownStateForTests(): void {

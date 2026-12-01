@@ -1,3 +1,4 @@
+import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
 import {
   ChatInputCommandInteraction,
@@ -45,10 +46,7 @@ export class DigestCommand implements Command {
   ) {}
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
-    const signal = AbortSignal.any([
-      AbortSignal.timeout(60_000),
-      ...(this.shutdownSignal ? [this.shutdownSignal] : [])
-    ]);
+    const signal = createTimedAbortSignal(60_000, this.shutdownSignal);
     signal.throwIfAborted();
     // A requester may read channels that other members of the invocation channel cannot.
     await interaction.deferReply({ ephemeral: true });

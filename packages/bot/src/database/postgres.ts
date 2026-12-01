@@ -1,4 +1,4 @@
-import { Pool, PoolClient } from 'pg';
+import { escapeIdentifier, Pool, PoolClient, type Client, type ClientConfig } from 'pg';
 import { readFileSync, readdirSync, existsSync, statSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import {
@@ -12,6 +12,176 @@ import {
   PromptContextResult,
   logger
 } from '@silo/core';
+
+const QUOTA_SKIP_LOCKED = '20261130220500_skip_locked_quota_reservations.sql';
+const QUOTA_GRANTORS = '20261130221000_record_voice_provider_quota_grantors.sql';
+const IMAGE_GRANTORS = '20261130231100_record_image_rejection_grantors.sql';
+const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
+  '027_atomic_quota_reservations.sql': [
+    '20261129235900_confirm_quota_recovery.sql',
+    '20261130130000_lock_quota_guild_before_user.sql',
+    '20261130160100_lock_quota_guild_before_attempt.sql',
+    QUOTA_SKIP_LOCKED
+  ],
+  '20261127082110_recover_voice_quota_starts.sql': [
+    '20261130145800_preserve_quota_recovery_lock_order.sql',
+    '20261130185500_reconcile_only_measured_voice_quota.sql'
+  ],
+  '20261125234019_settle_rejected_image_reservations.sql': [
+    '20261130145800_preserve_quota_recovery_lock_order.sql',
+    QUOTA_SKIP_LOCKED
+  ],
+  '20261126202219_preserve_measured_voice_quota.sql': [QUOTA_SKIP_LOCKED],
+  '20261129164803_guard_journaled_provider_quota_attempts.sql': [
+    '20261129235900_confirm_quota_recovery.sql',
+    '20261130120000_preserve_quota_reservation_scope.sql',
+    '20261130125900_confirm_journaled_provider_release.sql',
+    '20261130170500_page_quota_expiry_reconciliation.sql',
+    '20261130195500_resolve_abandoned_quota_without_estimates.sql',
+    QUOTA_SKIP_LOCKED
+  ],
+  '20261129235900_confirm_quota_recovery.sql': [
+    '20261130120000_preserve_quota_reservation_scope.sql',
+    '20261130145900_scope_quota_receipt_visibility.sql',
+    QUOTA_SKIP_LOCKED
+  ],
+  '20261130120000_preserve_quota_reservation_scope.sql': [QUOTA_SKIP_LOCKED],
+  '20261130170500_page_quota_expiry_reconciliation.sql': [QUOTA_SKIP_LOCKED],
+  '20261130123000_grant_backend_provider_quota_recovery.sql': [
+    '20261130160200_record_quota_acl_provenance.sql'
+  ]
+};
+
+const QUOTA_ACL_CAPTURES: Readonly<Record<string, { phase: string; script: string }>> = {
+  '20261129192000_allow_backend_quota_identity_read.sql': {
+    phase: 'voice',
+    script: '20261130170600_record_voice_quota_acl_roles.sql'
+  },
+  '20261129235900_confirm_quota_recovery.sql': {
+    phase: 'schema',
+    script: '20261130190000_record_quota_acl_grantors.sql'
+  },
+  '20261130123000_grant_backend_provider_quota_recovery.sql': {
+    phase: 'provider',
+    script: '20261130160200_record_quota_acl_provenance.sql'
+  },
+  '20261130160000_grant_backend_image_rejection_recovery.sql': {
+    phase: 'image',
+    script: QUOTA_GRANTORS
+  },
+  '20261130145900_scope_quota_receipt_visibility.sql': {
+    phase: 'receipt',
+    script: '20261130190000_record_quota_acl_grantors.sql'
+  }
+};
+
+const LEGACY_IMAGE_REWRITE = '20261129180106_validate_image_rejection_evidence.sql';
+const LEGACY_IMAGE_RETRY = '20261129235900_confirm_quota_recovery.sql';
+const IMAGE_RECEIPT_SCOPE = '20261130145900_scope_quota_receipt_visibility.sql';
+const QUOTA_MIGRATION_COMPANIONS: Readonly<Record<string, readonly string[]>> = {
+  [LEGACY_IMAGE_REWRITE]: [LEGACY_IMAGE_RETRY, IMAGE_RECEIPT_SCOPE],
+  [LEGACY_IMAGE_RETRY]: [IMAGE_RECEIPT_SCOPE]
+};
+
+function isHostedPostgres(host: string): boolean {
+  return Boolean(
+    host && !host.startsWith('/') && /\.(?:supabase\.co|pooler\.supabase\.com)\.?$/i.test(host)
+  );
+}
+
+export function assertSessionLeaseTarget({ host, port }: Pick<Client, 'host' | 'port'>): void {
+  if (isHostedPostgres(host) && port === 6543) {
+    throw new Error('Runtime leader lease requires a direct connection or session-mode pooler');
+  }
+}
+
+export function getPostgresClientTarget(client: Client) {
+  const { host, port, user, password, database, ssl } = client;
+  const transport = ssl as ClientConfig['ssl'];
+  // node-postgres hides the TLS key from object enumeration.
+  const workerSsl =
+    transport && typeof transport === 'object' ? { ...transport, key: transport.key } : transport;
+  const options = (
+    client as Client & {
+      connectionParameters?: Pick<ClientConfig, 'options'>;
+    }
+  ).connectionParameters?.options;
+  return { host, port, user, password, database, ssl: workerSsl, options };
+}
+
+export function resolvePostgresTransport(
+  connectionString: string,
+  ssl?: boolean,
+  environment: { PGHOST?: string; PGSSLMODE?: string; NODE_TLS_REJECT_UNAUTHORIZED?: string } = {
+    PGHOST: process.env.PGHOST,
+    PGSSLMODE: process.env.PGSSLMODE,
+    NODE_TLS_REJECT_UNAUTHORIZED: process.env.NODE_TLS_REJECT_UNAUTHORIZED
+  }
+) {
+  // Protect literal spaces before WHATWG parsing without re-encoding valid escapes.
+  const encoded = connectionString.replace(/%(?![\da-f]{2})| /gi, value =>
+    encodeURIComponent(value)
+  );
+  // node-postgres accepts credentials with an empty authority host.
+  const hostlessWithCredentials = /^(postgres(?:ql)?:\/\/[^/?#]*@)\//i;
+  const hostless = hostlessWithCredentials.test(encoded);
+  let url: URL;
+  try {
+    url = new URL(hostless ? encoded.replace(hostlessWithCredentials, '$1silo.invalid/') : encoded);
+  } catch {
+    throw new Error('Invalid PostgreSQL connection URL');
+  }
+  const stringify = () => {
+    const connection = url.toString();
+    return hostless ? connection.replace('@silo.invalid/', '@/') : connection;
+  };
+  const host =
+    url.searchParams.getAll('host').at(-1) || (hostless ? '' : decodeURIComponent(url.hostname));
+  if (url.protocol !== 'socket:' && !host && environment.PGHOST) {
+    url.searchParams.set('host', environment.PGHOST);
+  }
+  const hostedSupabase =
+    url.protocol !== 'socket:' && isHostedPostgres(host || environment.PGHOST || '');
+  const unixSocket =
+    url.protocol === 'socket:' || (host || environment.PGHOST || '').startsWith('/');
+  const urlMode = url.searchParams.getAll('sslmode').at(-1);
+  const urlSsl = url.searchParams.getAll('ssl').at(-1);
+  const mode = urlMode || (ssl || urlSsl ? undefined : environment.PGSSLMODE);
+  const urlSslDisabled = urlSsl === '0' || urlSsl?.toLowerCase() === 'false';
+  const tlsDisabled = mode === 'disable' || urlSslDisabled;
+  const hasCertificate = ['sslcert', 'sslkey', 'sslrootcert'].some(name =>
+    Boolean(url.searchParams.getAll(name).at(-1))
+  );
+  if (mode === 'no-verify' || urlSsl === 'no-verify') {
+    throw new Error('Database TLS requires server certificate verification.');
+  }
+  if (tlsDisabled && hasCertificate) {
+    throw new Error('Database TLS certificate settings conflict with disabled TLS.');
+  }
+  if (
+    hostedSupabase ||
+    ssl ||
+    (!unixSocket && urlMode === 'allow') ||
+    (mode && mode !== 'disable' && mode !== 'allow' && !(unixSocket && mode === 'prefer')) ||
+    hasCertificate ||
+    (urlSsl && !urlSslDisabled)
+  ) {
+    if (tlsDisabled || environment.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
+      throw new Error('Database TLS requires server certificate verification.');
+    }
+    url.searchParams.set('sslmode', 'verify-full');
+    // The socket URI parser returns raw SSL options before processing sslmode.
+    if (url.protocol === 'socket:') url.searchParams.delete('ssl');
+    return { connectionString: stringify(), ssl: { rejectUnauthorized: true } };
+  }
+  if (urlSslDisabled) {
+    url.searchParams.delete('ssl');
+    url.searchParams.set('sslmode', 'disable');
+  }
+  if ((mode === 'allow' || (unixSocket && mode === 'prefer')) && !tlsDisabled)
+    url.searchParams.set('sslmode', 'disable');
+  return { connectionString: stringify(), ssl: false };
+}
 
 // Type for database rows returned from queries
 interface UserMemoryRow {
@@ -218,11 +388,13 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   constructor(connectionUrl: string, options?: { ssl?: boolean; maxConnections?: number }) {
     this.pool = new Pool({
-      connectionString: connectionUrl,
+      ...resolvePostgresTransport(connectionUrl, options?.ssl),
       connectionTimeoutMillis: 10000,
-      idleTimeoutMillis: 30000,
-      max: options?.maxConnections ?? 10,
-      ...(options?.ssl ? { ssl: { rejectUnauthorized: false } } : {})
+      // The 60-second health heartbeat should reuse an application connection.
+      // Idle clients still close after two minutes; the leader lease uses its own session.
+      idleTimeoutMillis: 120000,
+      maxLifetimeSeconds: 3600,
+      max: options?.maxConnections ?? 10
     });
 
     // Ensure search_path includes public schema on every new connection
@@ -238,7 +410,11 @@ export class PostgresAdapter implements DatabaseAdapter {
     // Handle unexpected pool errors (e.g. idle client disconnections)
     // Without this handler, pool errors become uncaught exceptions that crash the process
     this.pool.on('error', err => {
-      logger.error('Unexpected database pool error:', err);
+      // pg-pool attaches the client and its connection details to idle errors.
+      const code = 'code' in err ? err.code : undefined;
+      logger.error('Unexpected database pool error', {
+        sqlState: typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : undefined
+      });
     });
   }
 
@@ -362,8 +538,99 @@ export class PostgresAdapter implements DatabaseAdapter {
     return canAlter;
   }
 
+  private async readAppliedMigrationKeys(
+    client: PoolClient,
+    schema: 'public' | 'supabase_migrations'
+  ): Promise<Set<string>> {
+    const columns = await client.query<{
+      table_schema: string;
+      table_name: string;
+      column_name: string;
+      readable: boolean;
+    }>(
+      `SELECT ns.nspname AS table_schema, ledger.relname AS table_name,
+              column_info.attname AS column_name,
+              has_schema_privilege(ns.oid, 'USAGE') AND
+                has_column_privilege(ledger.oid, column_info.attnum, 'SELECT') AS readable
+       FROM pg_namespace ns
+       JOIN pg_class ledger ON ledger.relnamespace = ns.oid
+       JOIN pg_attribute column_info ON column_info.attrelid = ledger.oid
+       WHERE ns.nspname = $1
+         AND (ledger.relname = 'schema_migrations'
+           OR ($1 = 'supabase_migrations' AND ledger.relname = 'migrations'))
+         AND ledger.relkind IN ('r', 'p', 'v', 'm', 'f')
+         AND NOT column_info.attisdropped
+         AND column_info.attname IN ('filename', 'version', 'name')`,
+      [schema]
+    );
+    if (!columns.rows.length) return new Set();
+    if (columns.rows.some(column => !column.readable)) {
+      throw new Error(
+        `Cannot read the ${schema} migration ledger while resolving pending migrations`
+      );
+    }
+    const reads = columns.rows.map(({ table_schema, table_name, column_name }) => {
+      const column = escapeIdentifier(column_name);
+      const table = `${escapeIdentifier(table_schema)}.${escapeIdentifier(table_name)}`;
+      return `SELECT ${column}::text AS migration_key FROM ${table} WHERE ${column} IS NOT NULL`;
+    });
+    const result = await client.query<{ migration_key: string }>(
+      `SELECT migration_key FROM (${reads.join(' UNION ')}) AS ledgers WHERE btrim(migration_key) <> ''`
+    );
+    return new Set(result.rows.map(row => row.migration_key));
+  }
+
   // New migrations must be replay-safe: schema can exist before its ledger row.
   // Any other SQL failure rolls back and must never be recorded as applied.
+  private async applyMigrationSql(
+    client: PoolClient,
+    migrationsDir: string,
+    file: string
+  ): Promise<void> {
+    const capture = QUOTA_ACL_CAPTURES[file];
+    const captureScripts = capture
+      ? [
+          capture.script,
+          ...(capture.phase === 'image' ? [IMAGE_GRANTORS] : []),
+          ...(capture.phase === 'voice' || capture.phase === 'provider' ? [QUOTA_GRANTORS] : [])
+        ]
+      : [];
+    const captureSql = captureScripts.map(script =>
+      readFileSync(join(migrationsDir, script), 'utf-8')
+    );
+    if (capture) {
+      await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
+        `${capture.phase}-before`
+      ]);
+      for (const sql of captureSql) await client.query(sql);
+    }
+    const source = readFileSync(join(migrationsDir, file), 'utf-8');
+    // Preserve the applied file while making historical replay independent of column order.
+    const migrationSql =
+      file === LEGACY_IMAGE_REWRITE
+        ? source.replace(
+            /^INSERT INTO app_private\.image_rejection_reason_rewrite_receipts$/m,
+            '$& (idempotency_key, reservation_created_at)'
+          )
+        : source;
+    await client.query(migrationSql);
+    if (capture) {
+      await client.query("SELECT set_config('silo.quota_acl_capture', $1, TRUE)", [
+        `${capture.phase}-after`
+      ]);
+      for (const sql of captureSql) await client.query(sql);
+    }
+    if (file === '20261129192000_allow_backend_quota_identity_read.sql') {
+      // Retire the historical table-wide policies before this ACL replay commits.
+      const scopeRepair = join(
+        migrationsDir,
+        '20261130125800_keep_quota_reservations_guild_scoped.sql'
+      );
+      await client.query(readFileSync(scopeRepair, 'utf-8'));
+    }
+    await client.query('INSERT INTO public.schema_migrations (filename) VALUES ($1)', [file]);
+  }
+
   private async runMigrations(): Promise<void> {
     let client: PoolClient | undefined;
 
@@ -394,14 +661,34 @@ export class PostgresAdapter implements DatabaseAdapter {
 
       const canAlterTracker = await this.prepareMigrationTracker(client);
 
-      const appliedResult = await client.query<{ filename: string }>(
-        'SELECT filename FROM public.schema_migrations'
-      );
-      const appliedMigrations = new Set(appliedResult.rows.map(row => row.filename));
+      const appliedKeys = await this.readAppliedMigrationKeys(client, 'public');
+      const isApplied = (file: string) => {
+        const stem = file.slice(0, -'.sql'.length);
+        const version = stem.split('_', 1)[0]!;
+        return appliedKeys.has(file) || appliedKeys.has(stem) || appliedKeys.has(version);
+      };
+      if (migrationFiles.some(file => !isApplied(file))) {
+        for (const key of await this.readAppliedMigrationKeys(client, 'supabase_migrations')) {
+          appliedKeys.add(key);
+        }
+      }
+      const appliedMigrations = new Set(migrationFiles.filter(isApplied));
+      const initiallyPending = migrationFiles.filter(file => !appliedMigrations.has(file));
+      const assertReplaySafe = (pending: string) => {
+        const trackedSuccessor = QUOTA_REPLAY_SUCCESSORS[pending]?.find(successor =>
+          appliedMigrations.has(successor)
+        );
+        if (trackedSuccessor) {
+          throw new Error(
+            `Cannot replay quota migration ${pending} while ${trackedSuccessor} is still tracked`
+          );
+        }
+      };
 
-      if (!canAlterTracker && migrationFiles.some(file => !appliedMigrations.has(file))) {
+      if (!canAlterTracker && initiallyPending.length) {
         throw new Error('Database has pending migrations that must be applied by the schema owner');
       }
+      for (const pending of initiallyPending) assertReplaySafe(pending);
 
       let appliedCount = 0;
       let skippedCount = 0;
@@ -431,24 +718,32 @@ export class PostgresAdapter implements DatabaseAdapter {
         }
       }
 
+      const appliedInRun = new Set<string>();
       for (const file of migrationFiles) {
+        if (appliedInRun.has(file)) continue;
         if (appliedMigrations.has(file)) {
           skippedCount += 1;
           logger.info(`↷ Migration already tracked, skipping: ${file}`);
           continue;
         }
 
-        const filePath = join(migrationsDir, file);
-        const sql = readFileSync(filePath, 'utf-8');
+        // Backfilled rejection reasons and their scoped retry exception must
+        // become visible together, including their migration tracker rows.
+        const batch = [file, ...(QUOTA_MIGRATION_COMPANIONS[file] ?? [])].filter(
+          pending => !appliedMigrations.has(pending)
+        );
+        for (const pending of batch) assertReplaySafe(pending);
 
         await client.query('BEGIN');
         try {
-          await client.query(sql);
-          await client.query('INSERT INTO public.schema_migrations (filename) VALUES ($1)', [file]);
+          for (const pending of batch) await this.applyMigrationSql(client, migrationsDir, pending);
           await client.query('COMMIT');
-          appliedMigrations.add(file);
-          appliedCount += 1;
-          logger.info(`✓ Migration applied and tracked: ${file}`);
+          for (const pending of batch) {
+            appliedMigrations.add(pending);
+            appliedInRun.add(pending);
+            appliedCount += 1;
+            logger.info(`✓ Migration applied and tracked: ${pending}`);
+          }
         } catch (error) {
           try {
             await client.query('ROLLBACK');
@@ -497,7 +792,7 @@ export class PostgresAdapter implements DatabaseAdapter {
           logger.warn('Failed to release migration advisory lock', unlockError);
         }
 
-        client.release();
+        client.release(true);
       }
     }
   }

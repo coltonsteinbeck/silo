@@ -16,6 +16,28 @@ describe('profanity-policy', () => {
     expect(result.matchedTerms).toContain('shit');
   });
 
+  test('preserves status citation URLs while scrubbing adjacent prose', () => {
+    const url = 'https://example.org/hell-let-loose/update';
+    expect(
+      sanitizeAssistantProfanity(`What the hell.\n\nSources:\n${url}`, { preserveUrls: true })
+    ).toEqual({
+      sanitized: `What the ***.\n\nSources:\n${url}`,
+      changed: true,
+      matchedTerms: ['hell']
+    });
+  });
+
+  test.each([
+    'https://example.com',
+    'https://example.org/updates/(release-(hell))',
+    "https://example.test/why-it's-so-damn-hot"
+  ])('stops URL preservation at the Markdown link boundary for %s', url => {
+    const link = `[status](${url})`;
+    const result = sanitizeAssistantProfanity(`See ${link}—damn.`, { preserveUrls: true });
+    expect(result.sanitized).toBe(`See ${link}—***.`);
+    expect(result.matchedTerms).toEqual(['damn']);
+  });
+
   test('replaces all repeated occurrences and tracks each detection', () => {
     const detected = detectMildProfanity('fuck fuck');
     const result = sanitizeAssistantProfanity('fuck fuck');

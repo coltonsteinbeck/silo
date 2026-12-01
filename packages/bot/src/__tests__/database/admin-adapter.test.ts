@@ -112,6 +112,7 @@ describe('AdminAdapter cost helpers', () => {
     const cost = await adapter.calculateEventCost({
       provider: 'openai',
       model: 'gpt-4o',
+      occurredAt: new Date('2026-10-21T23:30:00-04:00'),
       inputTokens: 1000,
       outputTokens: 500,
       images: 2,
@@ -119,7 +120,7 @@ describe('AdminAdapter cost helpers', () => {
     });
 
     expect(pool.query).toHaveBeenCalledTimes(1);
-    expect(pool.query.mock.calls[0]?.[1]).toEqual(['openai', 'gpt-4o']);
+    expect(pool.query.mock.calls[0]?.[1]).toEqual(['openai', 'gpt-4o', '2026-10-22']);
     expect(cost).toBeCloseTo(0.37); // 0.01 + 0.01 + 0.2 + 0.15
   });
 
@@ -166,6 +167,81 @@ describe('AdminAdapter cost helpers', () => {
     expect(insertCall?.[7]).toBe(2000); // outputTokens
     expect(insertCall?.[10]).toBe(120000); // duration_ms
     expect(insertCall?.[13]).toBeCloseTo(0.11); // estimated_cost_usd (0.002 + 0.008 + 0.1)
+  });
+
+  test('missing rates stay unknown while explicit zero rates remain zero', async () => {
+    pool._setQueryResults([
+      { rows: [], rowCount: 0 },
+      { rows: [{ input_cost_per_1k: 0, output_cost_per_1k: 0 }], rowCount: 1 }
+    ]);
+    const usage = { provider: 'provider', model: 'model', inputTokens: 10 };
+    expect(await adapter.calculateEventCost(usage)).toBeNull();
+    expect(await adapter.calculateEventCost(usage)).toBe(0);
+  });
+
+  test('prices direct image usage by input modality and keeps missing usage unknown', async () => {
+    const row = {
+      input_cost_per_1k: '0.005',
+      image_input_cost_per_1k: '0.008',
+      output_cost_per_1k: '0.030',
+      image_cost: null
+    };
+    pool._setQueryResults([
+      { rows: [row], rowCount: 1 },
+      { rows: [row], rowCount: 1 }
+    ]);
+    const request = { provider: 'openai', model: 'gpt-image-2.5-flare', images: 1 };
+    expect(
+      await adapter.calculateEventCost({
+        ...request,
+        inputTokens: 1100,
+        imageInputTokens: 1000,
+        outputTokens: 2000
+      })
+    ).toBeCloseTo(0.0685, 6);
+    expect(await adapter.calculateEventCost(request)).toBeNull();
+  });
+
+  test('keeps image analytics when pricing fails and narrows metadata counts on read', async () => {
+    pool.query.mockRejectedValueOnce(new Error('pricing unavailable'));
+    await adapter.logEvent({
+      guildId: 'guild-1',
+      userId: 'user-1',
+      eventType: 'provider_usage',
+      command: 'image_generation',
+      provider: 'openai',
+      imageInputTokens: 0,
+      success: true
+    });
+    expect(pool.query.mock.calls[1]?.[1]?.[13]).toBeNull();
+    expect(JSON.parse(String(pool.query.mock.calls[1]?.[1]?.[12]))).toEqual({
+      imageInputTokens: 0
+    });
+    const created_at = new Date().toISOString();
+    pool.query.mockResolvedValueOnce({
+      rowCount: 2,
+      rows: [
+        { metadata: { imageInputTokens: 'invalid' }, estimated_cost_usd: null, created_at },
+        { metadata: { imageInputTokens: 0 }, estimated_cost_usd: '0.000000', created_at }
+      ]
+    });
+    const events = await adapter.getAnalytics('guild-1', new Date());
+    expect(events.map(event => event.imageInputTokens)).toEqual([undefined, 0]);
+    expect(events.map(event => event.estimatedCostUsd)).toEqual([undefined, 0]);
+  });
+
+  test('stores an unknown cost when current-status search usage is unavailable', async () => {
+    await adapter.logEvent({
+      guildId: 'guild-1',
+      userId: 'user-1',
+      eventType: 'provider_usage',
+      command: 'current-status-search',
+      provider: 'openai',
+      model: 'fixture-model',
+      success: true
+    });
+    expect(pool.query.mock.calls).toHaveLength(1);
+    expect(pool.query.mock.calls[0]?.[1]?.[13]).toBeNull();
   });
 
   test('getGuildCostAggregate uses duration_ms for voice minute aggregation', async () => {
@@ -227,4 +303,100 @@ describe('AdminAdapter cost helpers', () => {
       enabled: false
     });
   });
+});
+
+test('a timed-out quota checkout releases a late pool client without issuing SQL', async () => {
+  const checkout = Promise.withResolvers<{ release: () => void; query: () => void }>();
+  const calls: string[] = [];
+  const client = { release: () => calls.push('release'), query: () => calls.push('query') };
+  const admin = new AdminAdapter({ connect: () => checkout.promise } as never);
+  await expect(admin.commitQuotaUsage('reservation', 2, 1000, 15)).rejects.toThrow(
+    'Quota connection timed out'
+  );
+  checkout.resolve(client);
+  await checkout.promise;
+  expect(calls).toEqual(['release']);
+});
+
+test('discards an ambiguous admission connection before releasing its new reservation', async () => {
+  const actions: string[] = [];
+  const lostReply = new Error('quota commit reply lost');
+  const client = {
+    release: (discard: boolean) => {
+      actions.push('discard:' + discard);
+    },
+    query: async ({ text }: { text: string }) => {
+      if (text.includes('reserve_quota_usage')) {
+        return { rows: [{ status: 'reserved', allowed: true, idempotency_key: 'reservation' }] };
+      }
+      if (text === 'COMMIT') throw lostReply;
+      if (text === 'ROLLBACK') actions.push('rollback');
+      return { rows: [] };
+    }
+  };
+  const recovery = {
+    release: () => {},
+    query: async ({ values }: { values: string[] }) => {
+      actions.push(values.join(' '));
+      return { rows: [{ released: true }] };
+    }
+  };
+  let checkouts = 0;
+  const adapter = new AdminAdapter({
+    connect: async () => (checkouts++ ? recovery : client)
+  } as never);
+  await expect(
+    adapter.reserveQuotaUsage({
+      idempotencyKey: 'reservation',
+      guildId: 'guild',
+      userId: 'user',
+      roleTier: 'member',
+      resource: 'images',
+      requestedAmount: 1,
+      minimumAmount: 1
+    })
+  ).rejects.toBe(lostReply);
+  expect(actions).toEqual(['discard:true', 'reservation']);
+});
+
+test('shutdown during a voice reservation rolls back before commit', async () => {
+  const shutdown = new AbortController();
+  const statements: string[] = [];
+  const adapter = new AdminAdapter({
+    connect: async () => ({
+      release: () => {},
+      query: async ({ text }: { text: string }) => {
+        statements.push(text);
+        if (text.includes('reserve_quota_usage')) shutdown.abort();
+        return { rows: [] };
+      }
+    })
+  } as never);
+  const request = adapter.reserveQuotaUsage({
+    idempotencyKey: 'voice-reservation',
+    guildId: 'guild',
+    userId: 'user',
+    roleTier: 'member',
+    resource: 'voice_minutes',
+    requestedAmount: 10,
+    minimumAmount: 1,
+    signal: shutdown.signal
+  });
+  await expect(request).rejects.toThrow('aborted');
+  expect(statements).toContain('ROLLBACK');
+  expect(statements).not.toContain('COMMIT');
+});
+
+test('shutdown during the previous prompt read skips the save and audit write', async () => {
+  const shutdown = new AbortController();
+  const pool = createMockPool();
+  pool.query.mockImplementationOnce(async () => {
+    shutdown.abort();
+    return { rows: [] } as never;
+  });
+  const adapter = new AdminAdapter(pool as never);
+  await expect(
+    adapter.setSystemPrompt('guild', 'synthetic prompt', { signal: shutdown.signal })
+  ).rejects.toThrow('aborted');
+  expect(pool.query).toHaveBeenCalledTimes(1);
 });

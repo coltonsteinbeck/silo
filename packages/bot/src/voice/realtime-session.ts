@@ -7,7 +7,7 @@ import {
   StreamType,
   EndBehaviorType
 } from '@discordjs/voice';
-import type { VoiceConnection } from '@discordjs/voice';
+import type { AudioResource, VoiceConnection } from '@discordjs/voice';
 import { Readable } from 'stream';
 import { randomUUID } from 'node:crypto';
 import { OpusEncoder } from 'mediaplex';
@@ -22,6 +22,7 @@ import { withLangfuseRootTrace, type TraceMetadata } from '../telemetry/langfuse
 
 const REALTIME_API_URL = 'wss://api.openai.com/v1/realtime';
 const INPUT_SILENCE_MS = 500;
+const DISCORD_OPUS_SILENCE = Buffer.from([0xf8, 0xff, 0xfe]);
 
 interface RealtimeSessionOptions {
   guildId?: string;
@@ -57,7 +58,13 @@ export class RealtimeSession {
   private startTime: number | null = null;
   private outputGate: VoiceOutputGate;
   private turnVersion = 0;
+  private sentUserAudio = false;
   private pendingResponseToken: string | null = null;
+  private greetingResponseToken: string | null = null;
+  private greetingResponseId: string | null = null;
+  private greetingInputItemId: string | null = null;
+  private greetingPlayback?: AudioResource;
+  private playingGreeting = false;
   private latestInputItemId: string | null = null;
   private lastTranscriptItemId: string | null = null;
   private playbackItem: { id: string; startedAt: number; durationMs: number } | null = null;
@@ -104,16 +111,27 @@ export class RealtimeSession {
    * Setup the audio player for playing responses
    */
   private setupAudioPlayer(): void {
-    this.audioPlayer.on(AudioPlayerStatus.Playing, () => this.traceStage('playback_started'));
-    this.audioPlayer.on(AudioPlayerStatus.Idle, () => {
+    const advancePlayback = () => {
+      if (this.playingGreeting) {
+        this.completeGreetingPlayback();
+        try {
+          this.discardGreetingInput();
+        } catch (error) {
+          logger.debug('Could not discard an unplayed voice greeting', {
+            errorType: error instanceof Error ? error.name : 'unknown'
+          });
+        }
+      }
       this.isPlaying = false;
       this.playNextInQueue();
-    });
+      if (!this.isPlaying) this.playingGreeting = false;
+    };
+    this.audioPlayer.on(AudioPlayerStatus.Playing, () => this.traceStage('playback_started'));
+    this.audioPlayer.on(AudioPlayerStatus.Idle, advancePlayback);
 
     this.audioPlayer.on('error', (error: Error) => {
       logger.error('[RealtimeSession] Audio player error:', error);
-      this.isPlaying = false;
-      this.playNextInQueue();
+      advancePlayback();
     });
   }
 
@@ -239,6 +257,9 @@ export class RealtimeSession {
           ) {
             this.send({ type: 'response.cancel', response_id: message.response?.id });
           } else {
+            if (this.pendingResponseToken === this.greetingResponseToken) {
+              this.greetingResponseId = message.response.id;
+            }
             this.outputGate.start(message.response.id);
           }
           break;
@@ -314,7 +335,16 @@ export class RealtimeSession {
    * Send audio data to the API (from user's microphone)
    * Audio should be PCM16, 24kHz, mono
    */
-  sendAudio(audio: Buffer): void {
+  sendAudio(audio: Buffer, hasSpeech = true): void {
+    if (
+      hasSpeech &&
+      !this.sentUserAudio &&
+      (this.playingGreeting ||
+        (this.greetingResponseToken && this.greetingResponseToken === this.pendingResponseToken))
+    ) {
+      this.interruptPlayback();
+    }
+    if (hasSpeech) this.sentUserAudio = true;
     const base64Audio = audio.toString('base64');
     this.send({
       type: 'input_audio_buffer.append',
@@ -334,9 +364,9 @@ export class RealtimeSession {
   /**
    * Send a text message for the AI to respond to (with voice)
    */
-  sendText(text: string): void {
-    this.sendTextGuarded(text).catch(error => {
-      this.handleVoiceSafetyError('Failed to send guarded voice text', error);
+  sendText(text: string, isGreeting = false): void {
+    this.sendTextGuarded(text, isGreeting).catch(error => {
+      this.handleVoiceSafetyError('Failed to send guarded voice text', error, !isGreeting);
     });
   }
 
@@ -345,14 +375,18 @@ export class RealtimeSession {
    * Used when the bot first joins a voice channel
    */
   sendGreeting(greeting?: string): void {
+    // The requester can begin speaking while Discord confirms /speak.
+    if (this.sentUserAudio || this.turnVersion > 0) return;
     this.sendText(
       greeting ||
-        'Introduce yourself briefly and explain that you can answer questions. Keep it under 15 seconds.'
+        'Introduce yourself briefly and explain that you can answer questions. Keep it under 15 seconds.',
+      true
     );
   }
 
-  private requestResponse(): void {
+  private requestResponse(isGreeting = false): void {
     this.pendingResponseToken = String(++this.turnVersion);
+    this.greetingResponseToken = isGreeting ? this.pendingResponseToken : null;
     this.traceStage('response_requested');
     this.send({
       type: 'response.create',
@@ -376,6 +410,16 @@ export class RealtimeSession {
     const completed =
       response.status === 'completed' && items.every(item => item.type === 'message');
     const approved = await this.outputGate.finish(response.id, completed ? transcript : '');
+    if (response.id === this.greetingResponseId) {
+      this.greetingResponseId = null;
+      this.greetingResponseToken = null;
+      if (approved) {
+        this.playingGreeting = this.isPlaying;
+        const state = this.audioPlayer.state;
+        this.greetingPlayback = 'resource' in state ? state.resource : undefined;
+        if (!this.playingGreeting) this.discardGreetingInput();
+      } else this.discardGreetingInput();
+    }
     this.traceStage('output_checked', { approved });
     if (!approved) {
       for (const item of items)
@@ -389,7 +433,7 @@ export class RealtimeSession {
     }
   }
 
-  private async sendTextGuarded(text: string): Promise<void> {
+  private async sendTextGuarded(text: string, isGreeting: boolean): Promise<void> {
     this.interruptPlayback();
     const version = this.turnVersion;
     let safetyResult;
@@ -402,22 +446,28 @@ export class RealtimeSession {
         userId: this.userId
       });
     } catch (error) {
-      if (version === this.turnVersion)
-        this.handleVoiceSafetyError('Voice text guardrail evaluation failed', error);
+      if (version === this.turnVersion && !(isGreeting && this.sentUserAudio))
+        this.handleVoiceSafetyError('Voice text guardrail evaluation failed', error, !isGreeting);
       return;
     }
 
-    if (version !== this.turnVersion || !this.isConnected()) return;
+    if (version !== this.turnVersion || !this.isConnected() || (isGreeting && this.sentUserAudio))
+      return;
     if (!safetyResult.allowed) {
-      this.emitVoiceSafetyFallback(safetyResult.reasons, safetyResult.moderationCategories);
+      if (!isGreeting)
+        this.emitVoiceSafetyFallback(safetyResult.reasons, safetyResult.moderationCategories);
       return;
     }
 
     this.refreshManagedInstructions(safetyResult.safeguardsEnabled !== false);
 
+    const greetingItemId = isGreeting
+      ? `item_${randomUUID().replace(/-/g, '').slice(0, 24)}`
+      : null;
     this.send({
       type: 'conversation.item.create',
       item: {
+        ...(greetingItemId ? { id: greetingItemId } : {}),
         type: 'message',
         role: 'user',
         content: [
@@ -429,7 +479,17 @@ export class RealtimeSession {
       }
     });
 
-    this.requestResponse();
+    this.greetingInputItemId = greetingItemId;
+    try {
+      this.requestResponse(isGreeting);
+    } catch (error) {
+      if (greetingItemId) {
+        this.greetingResponseToken = null;
+        this.pendingResponseToken = null;
+        this.discardGreetingInput();
+      }
+      throw error;
+    }
   }
 
   private async handleVoiceTranscript(transcript: string, itemId: string): Promise<void> {
@@ -490,12 +550,12 @@ export class RealtimeSession {
     this.send({ ...update });
   }
 
-  private handleVoiceSafetyError(context: string, error: unknown): void {
+  private handleVoiceSafetyError(context: string, error: unknown, speakFallback = true): void {
     logger.error(`[RealtimeSession] ${context}`, {
       userId: this.userId,
       error
     });
-    this.emitVoiceSafetyFallback([], []);
+    if (speakFallback) this.emitVoiceSafetyFallback([], []);
   }
 
   private emitVoiceSafetyFallback(reasons: string[], moderationCategories: string[]): void {
@@ -594,6 +654,9 @@ export class RealtimeSession {
   private interruptPlayback(): void {
     this.turnVersion++;
     this.pendingResponseToken = null;
+    this.greetingResponseToken = null;
+    this.greetingResponseId = null;
+    this.completeGreetingPlayback();
     this.outputGate.cancel();
     if (this.playbackItem && this.isPlaying) {
       this.send({
@@ -614,9 +677,23 @@ export class RealtimeSession {
     }
 
     // Tell the API to cancel current response
-    this.send({
-      type: 'response.cancel'
-    });
+    try {
+      this.send({ type: 'response.cancel' });
+    } finally {
+      this.discardGreetingInput();
+    }
+  }
+
+  private discardGreetingInput(): void {
+    const itemId = this.greetingInputItemId;
+    this.greetingInputItemId = null;
+    if (itemId) this.send({ type: 'conversation.item.delete', item_id: itemId });
+  }
+
+  private completeGreetingPlayback(): void {
+    if (this.greetingPlayback?.playbackDuration) this.greetingInputItemId = null;
+    this.greetingPlayback = undefined;
+    this.playingGreeting = false;
   }
 
   /**
@@ -697,7 +774,9 @@ export class RealtimeSession {
             if (convertedData && convertedData.length > 0) {
               if (capturedBytes === 0) this.traceStage('audio_received');
               capturedBytes += convertedData.length;
-              this.sendAudio(convertedData);
+              const hasSpeech =
+                !opusPacket.equals(DISCORD_OPUS_SILENCE) && convertedData.some(byte => byte !== 0);
+              this.sendAudio(convertedData, hasSpeech);
             }
           }
         } catch (error) {
@@ -715,7 +794,7 @@ export class RealtimeSession {
         // bounded silence tail so server VAD can commit without another utterance.
         // Do not also commit manually: server VAD owns the input item boundary.
         if (capturedBytes > 0 && this.isConnected()) {
-          this.sendAudio(Buffer.alloc(48 * (INPUT_SILENCE_MS + 100)));
+          this.sendAudio(Buffer.alloc(48 * (INPUT_SILENCE_MS + 100)), false);
         }
         this.traceStage('capture_ended', {
           audioMs: capturedBytes / 48,

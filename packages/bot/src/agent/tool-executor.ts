@@ -1,14 +1,16 @@
 import { calculateVideoQuotaCost } from '../services/media-quota';
 import type { GuildMember } from 'discord.js';
-import type { QuotaMiddleware } from '../middleware/quota';
+import { ImageQuotaSettlementPendingError, type QuotaMiddleware } from '../middleware/quota';
 import {
   ImageGenerationResponse,
+  type ImageGenerationOptions,
   TextGenerationResponse,
   VideoGenerationResponse,
   WebSearchResponse
 } from '@silo/core';
 import { ProviderRegistry } from '../providers/registry';
 import { sanitizeDiscordMassMentions } from '../security/output-sanitizer';
+import { ImageModelRejectedBeforeGenerationError } from '../providers/image-rejection';
 import type { AgentToolRequest, AgentToolResult } from './types';
 
 export interface AgentMediaResult {
@@ -23,6 +25,12 @@ export interface AgentMediaResult {
 export interface AgentToolExecutionContext {
   registry: ProviderRegistry;
   preferredProviderName: string;
+  onImageUsage?: (
+    provider: string,
+    model: string | undefined,
+    usage: ImageGenerationResponse['imageUsage']
+  ) => void;
+  onImageRejectionSettlement?: (pending: boolean) => void;
   referenceImages?: string[];
   signal?: AbortSignal;
   quota?: {
@@ -74,7 +82,35 @@ function numberInput(value: unknown, fallback: number): number {
 }
 
 export function createProviderToolExecutor(context: AgentToolExecutionContext): AgentToolExecutor {
-  const execute: AgentToolExecutor = async request => {
+  const prepareImage = async (request: AgentToolRequest) => {
+    const provider =
+      context.registry.getImageProvider(context.preferredProviderName) ||
+      context.registry.getImageProvider();
+    const prompt = sanitizeDiscordMassMentions(stringInput(request.input?.prompt, ''));
+    if (!prompt) throw new Error('Image generation requires a non-empty prompt.');
+    const referenceImages = context.referenceImages ?? [];
+    const action =
+      request.input?.action === 'edit' || referenceImages.length > 0 ? 'edit' : 'generate';
+    const model =
+      stringInput(request.input?.model, '') ||
+      context.registry.getConfiguredImageModel(provider.name);
+    const options: ImageGenerationOptions = {
+      model: model || undefined,
+      referenceImages,
+      action,
+      signal: context.signal
+    };
+    const dispatch = provider.prepareImage
+      ? await provider.prepareImage(prompt, options)
+      : () => provider.generateImage(prompt, options);
+    return { dispatch, prompt, model, provider: provider.name };
+  };
+  type PreparedImage = Awaited<ReturnType<typeof prepareImage>>;
+
+  const execute = async (
+    request: AgentToolRequest,
+    preparedImage?: PreparedImage
+  ): Promise<AgentToolExecutionResult> => {
     try {
       context.signal?.throwIfAborted();
       if (request.name === 'web_search') {
@@ -86,32 +122,10 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
       }
 
       if (request.name === 'image_generation') {
-        const provider =
-          context.registry.getImageProvider(context.preferredProviderName) ||
-          context.registry.getImageProvider();
-        const prompt = sanitizeDiscordMassMentions(stringInput(request.input?.prompt, ''));
-        if (!prompt) {
-          return {
-            name: request.name,
-            status: 'error',
-            message: 'Image generation requires a non-empty prompt.'
-          };
-        }
-
-        const action =
-          request.input?.action === 'edit' || (context.referenceImages || []).length > 0
-            ? 'edit'
-            : 'generate';
-        const model =
-          stringInput(request.input?.model, '') ||
-          context.registry.getConfiguredImageModel(provider.name);
-        const result = await provider.generateImage(prompt, {
-          model: model || undefined,
-          referenceImages: context.referenceImages || [],
-          action,
-          inputFidelity: action === 'edit' ? 'high' : 'low',
-          signal: context.signal
-        });
+        const { dispatch, prompt, model, provider } =
+          preparedImage ?? (await prepareImage(request));
+        const result = await dispatch();
+        context.onImageUsage?.(provider, result.model || model || undefined, result.imageUsage);
         context.signal?.throwIfAborted();
 
         if (result.moderationPassed === false) {
@@ -204,6 +218,7 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         message: `Tool ${request.name} is not supported by the selected provider/model.`
       };
     } catch (error) {
+      if (preparedImage && error instanceof ImageModelRejectedBeforeGenerationError) throw error;
       return {
         name: request.name,
         status: 'error',
@@ -238,20 +253,40 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
     } catch (error) {
       return { name: request.name, status: 'error', message: (error as Error).message };
     }
-    const result = await quota.middleware.executeReserved({
-      operationKey: `${quota.operationKey}:${request.name}`,
-      guildId: quota.guildId,
-      userId: quota.userId,
-      member: quota.member,
-      usageType: request.name === 'image_generation' ? 'images' : 'video_tokens',
-      requestedAmount: cost,
-      beforeAttempt: () => context.signal?.throwIfAborted(),
-      execute: () => execute(request),
-      // A returned error may follow billable work; retain the fixed reservation.
-      getActualAmount: () => cost
-    });
-    return result.allowed
-      ? result.value
-      : { name: request.name, status: 'error', message: result.reason };
+    let preparedImage: PreparedImage | undefined;
+    try {
+      const result = await quota.middleware.executeReserved({
+        operationKey: `${quota.operationKey}:${request.name}`,
+        guildId: quota.guildId,
+        userId: quota.userId,
+        member: quota.member,
+        usageType: request.name === 'image_generation' ? 'images' : 'video_tokens',
+        requestedAmount: cost,
+        signal: context.signal,
+        onImageRejectionSettlement: context.onImageRejectionSettlement,
+        beforeAttempt: async () => {
+          context.signal?.throwIfAborted();
+          if (request.name === 'image_generation') preparedImage = await prepareImage(request);
+          context.signal?.throwIfAborted();
+        },
+        execute: () => execute(request, preparedImage),
+        // A returned error may follow billable work; retain the fixed reservation.
+        getActualAmount: () => cost
+      });
+      return result.allowed
+        ? result.value
+        : { name: request.name, status: 'error', message: result.reason };
+    } catch (error) {
+      if (error instanceof ImageQuotaSettlementPendingError) {
+        context.onImageRejectionSettlement?.(true);
+      } else {
+        context.signal?.throwIfAborted();
+      }
+      return {
+        name: request.name,
+        status: 'error',
+        message: error instanceof Error ? error.message : 'Tool execution failed.'
+      };
+    }
   };
 }

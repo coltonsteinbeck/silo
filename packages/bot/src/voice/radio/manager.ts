@@ -3,7 +3,7 @@ import {
   VoiceConnectionStatus,
   createAudioPlayer,
   entersState,
-  joinVoiceChannel,
+  type joinVoiceChannel,
   type AudioPlayer,
   type DiscordGatewayAdapterCreator,
   type VoiceConnection
@@ -12,6 +12,7 @@ import { logger } from '@silo/core';
 import {
   EmbedBuilder,
   MessageFlags,
+  PermissionFlagsBits,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
   type Message,
@@ -23,6 +24,11 @@ import {
   type GuildVoiceCoordinator,
   type GuildVoiceLeaseToken
 } from '../guild-voice-coordinator';
+import {
+  getConfirmedVoiceChannelId,
+  isVoiceReadyInChannel,
+  joinSiloVoiceChannel
+} from '../join-voice-channel';
 import { withLangfuseSpan } from '../../telemetry/langfuse-client';
 import {
   MAX_RADIO_QUEUE_TRACKS,
@@ -56,7 +62,7 @@ const EMPTY_VOICE_CHANNEL_MESSAGE =
 const AUDIO_PIPELINE_FAILURE_MESSAGE =
   '❌ The radio playback pipeline is unavailable. Restart Silo with its pinned runtime and run `bun run radio:validate`.';
 const VOICE_CONNECTION_FAILURE_MESSAGE =
-  '❌ I could not connect to that Discord voice channel. Confirm I have View Channel, Connect, and Speak permissions, then try again.';
+  '❌ I could not connect to that Discord voice channel. Try again in a moment.';
 const PLAYER_START_FAILURE_MESSAGE =
   '❌ I connected to voice, but radio playback did not start. Please try the command again.';
 
@@ -82,7 +88,7 @@ interface RegisteredAppend {
 
 const defaultRuntime: RadioRuntimeDependencies = {
   createPlayer: createAudioPlayer,
-  joinVoice: joinVoiceChannel,
+  joinVoice: joinSiloVoiceChannel,
   waitForState: (target, status, timeoutMs) =>
     entersState(target as never, status as never, timeoutMs)
 };
@@ -246,6 +252,12 @@ export class RadioManager {
       }
 
       if (existing) {
+        if (existing.voiceChannel.id !== channel.id) {
+          throw new RadioError(
+            'VOICE_ACTIVITY_CONFLICT',
+            'Radio is already playing in another voice channel.'
+          );
+        }
         await this.appendToQueue(interaction, existing, resolution);
         return;
       }
@@ -348,7 +360,7 @@ export class RadioManager {
           });
           phase = 'audio_resource';
           const resource = this.source.createAudioResource(prepared, firstTrack);
-          this.assertStartupOwner(guildId, pending);
+          this.assertStartupCurrent(guildId, pending);
           if (!hasHumanListeners(channel)) {
             throw new RadioError('EMPTY_VOICE_CHANNEL', EMPTY_VOICE_CHANNEL_MESSAGE);
           }
@@ -424,7 +436,7 @@ export class RadioManager {
             pending.controller.signal,
             'VOICE_CONNECTION_READY_TIMEOUT'
           );
-          this.assertStartupOwner(guildId, pending);
+          this.assertStartupCurrent(guildId, pending, queue);
           if (!hasHumanListeners(channel)) {
             throw new RadioError('EMPTY_VOICE_CHANNEL', EMPTY_VOICE_CHANNEL_MESSAGE);
           }
@@ -449,7 +461,7 @@ export class RadioManager {
             pending.controller.signal,
             'PLAYER_START_TIMEOUT'
           );
-          this.assertStartupOwner(guildId, pending);
+          this.assertStartupCurrent(guildId, pending, queue);
           if (!hasHumanListeners(channel)) {
             throw new RadioError('EMPTY_VOICE_CHANNEL', EMPTY_VOICE_CHANNEL_MESSAGE);
           }
@@ -469,8 +481,9 @@ export class RadioManager {
           logger.info('[RadioManager] Radio session ready', { queuedTracks: queue.songs.length });
           return queue;
         } catch (error) {
+          const connectionState = connection?.state.status;
           observation?.update({
-            output: { status: 'failed', phase, code: stableFailureCode(error) },
+            output: { status: 'failed', phase, code: stableFailureCode(error), connectionState },
             level: 'ERROR'
           });
           if (queue && this.queues.get(guildId) === queue) this.queues.delete(guildId);
@@ -489,7 +502,8 @@ export class RadioManager {
           }
           logger.error('[RadioManager] Radio startup failed', {
             phase,
-            code: stableFailureCode(error)
+            code: stableFailureCode(error),
+            connectionState
           });
           throw error;
         } finally {
@@ -501,9 +515,12 @@ export class RadioManager {
     );
   }
 
-  private assertStartupOwner(guildId: string, pending: PendingStartup): void {
+  private assertStartupCurrent(guildId: string, pending: PendingStartup, queue?: RadioQueue): void {
     if (pending.controller.signal.aborted || this.pendingStartups.get(guildId) !== pending) {
       throw new RadioError('PLAYBACK_CANCELLED', 'Radio startup was superseded.');
+    }
+    if (queue && !isVoiceReadyInChannel(queue.connection, queue.voiceChannel.id)) {
+      throw new RadioError('VOICE_CONNECTION_FAILED', 'The voice channel changed during startup.');
     }
   }
 
@@ -865,7 +882,7 @@ export class RadioManager {
     try {
       const action = await this.serialize(queue.guildId, () => {
         if (this.queues.get(queue.guildId) !== queue || queue.stopRequested) return null;
-        if (!this.ensureHumanListeners(queue)) return null;
+        if (!this.ensurePlaybackChannel(queue)) return null;
         queue.mutationGeneration += 1;
 
         const pendingIndex = queue.pendingTrackIndex;
@@ -906,7 +923,7 @@ export class RadioManager {
 
   private async playTrackAt(queue: RadioQueue, index: number): Promise<void> {
     if (this.queues.get(queue.guildId) !== queue || queue.stopRequested) return;
-    if (!this.ensureHumanListeners(queue)) return;
+    if (!this.ensurePlaybackChannel(queue)) return;
     if (index < 0 || index >= queue.songs.length) {
       queue.isFinished = true;
       await this.refreshPersistentMessage(queue);
@@ -989,7 +1006,11 @@ export class RadioManager {
     }
   }
 
-  private ensureHumanListeners(queue: RadioQueue): boolean {
+  private ensurePlaybackChannel(queue: RadioQueue): boolean {
+    if (getConfirmedVoiceChannelId(queue.connection) !== queue.voiceChannel.id) {
+      void this.stopQueue(queue.guildId, 'voice_channel_changed', queue);
+      return false;
+    }
     if (hasHumanListeners(queue.voiceChannel)) return true;
     void this.stopQueue(queue.guildId, 'no_human_listeners', queue);
     return false;
@@ -1035,6 +1056,27 @@ export class RadioManager {
       return true;
     }
 
+    const hasControlAccess = () =>
+      !queue.stopRequested &&
+      getConfirmedVoiceChannelId(queue.connection) === queue.voiceChannel.id &&
+      !queue.voiceChannel.guild.members.cache.get(interaction.user.id)?.isCommunicationDisabled() &&
+      queue.voiceChannel
+        .permissionsFor(interaction.user)
+        ?.has([
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.Connect,
+          PermissionFlagsBits.Speak
+        ]);
+    const accessDenied = {
+      content: 'You need access to the active voice channel to use its radio controls.',
+      flags: MessageFlags.Ephemeral,
+      allowedMentions: noMentions
+    } as const;
+    if (!hasControlAccess()) {
+      await interaction.reply(accessDenied);
+      return true;
+    }
+
     return withLangfuseSpan(
       {
         name: 'radio.control',
@@ -1076,6 +1118,10 @@ export class RadioManager {
 
         await interaction.deferUpdate();
         if (queue.advanceCompletion) await queue.advanceCompletion;
+        if (!hasControlAccess()) {
+          await interaction.followUp(accessDenied);
+          return true;
+        }
         if (action === 'stop') {
           const stopped = await this.stopQueue(guildId, 'button', queue);
           await interaction.editReply(
@@ -1089,6 +1135,7 @@ export class RadioManager {
           if (this.queues.get(guildId) !== queue || queue.stopRequested || queue.isFinished) {
             return null;
           }
+          if (!hasControlAccess()) return 'access-denied' as const;
           switch (action) {
             case 'pause': {
               queue.mutationGeneration += 1;
@@ -1126,6 +1173,10 @@ export class RadioManager {
           }
         });
 
+        if (payload === 'access-denied') {
+          await interaction.followUp(accessDenied);
+          return true;
+        }
         if (payload === 'no-next') {
           await interaction.followUp({
             content: 'No more songs in the queue!',
@@ -1162,7 +1213,7 @@ export class RadioManager {
     if (!queue) return false;
     const channelId = queue.voiceChannel.id;
     if (oldState.channelId !== channelId && newState.channelId !== channelId) return true;
-    return this.ensureHumanListeners(queue);
+    return this.ensurePlaybackChannel(queue);
   }
 
   private async stopQueue(

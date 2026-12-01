@@ -1,13 +1,26 @@
+import { createHash } from 'node:crypto';
 import type { GuildMember } from 'discord.js';
 import type { AdminAdapter } from '../database/admin-adapter';
 import type { PermissionManager } from '../permissions/manager';
 import type { UserRole } from '@silo/core';
 import { logger } from '@silo/core';
 import type { QuotaReservationLifecycleRow, QuotaReservationRow } from '../database/admin-adapter';
+import { ImageModelRejectedBeforeGenerationError } from '../providers/image-rejection';
+import type { ProviderQuotaJournal } from './provider-quota-journal';
+import { throwIfDispatchExpired } from '../runtime/abort-signals';
 
 export type UsageType =
   'text_tokens' | 'images' | 'voice_minutes' | 'vision_tokens' | 'video_tokens';
 export type RoleTier = 'admin' | 'moderator' | 'trusted' | 'member' | 'restricted';
+
+export const IMAGE_QUOTA_SETTLEMENT_PENDING = 'Image credit settlement needs review';
+
+export class ImageQuotaSettlementPendingError extends Error {
+  constructor(cause: ImageModelRejectedBeforeGenerationError) {
+    super(IMAGE_QUOTA_SETTLEMENT_PENDING, { cause });
+    this.name = 'ImageQuotaSettlementPendingError';
+  }
+}
 
 interface QuotaCheckResult {
   allowed: boolean;
@@ -36,6 +49,7 @@ export interface QuotaReservationRequest {
   usageType: UsageType;
   requestedAmount: number;
   minimumAmount?: number;
+  signal?: AbortSignal;
 }
 
 export type QuotaReservationDecision =
@@ -80,7 +94,21 @@ export class QuotaMiddleware {
   // Cache for estimate multiplier (recalculated from 7-day data)
   private estimateMultiplierCache: { value: number; timestamp: number } | null = null;
 
-  constructor(adminDb: AdminAdapter, permissions: PermissionManager) {
+  constructor(
+    adminDb: AdminAdapter,
+    permissions: PermissionManager,
+    private providerQuotaJournal?: Pick<
+      ProviderQuotaJournal,
+      | 'prepare'
+      | 'beginStart'
+      | 'authorizeStart'
+      | 'cancelStart'
+      | 'finish'
+      | 'recordRejected'
+      | 'recordActual'
+      | 'acknowledge'
+    >
+  ) {
     this.adminDb = adminDb;
     this.permissions = permissions;
   }
@@ -159,14 +187,20 @@ export class QuotaMiddleware {
         roleTier,
         resource: request.usageType,
         requestedAmount,
-        minimumAmount
+        minimumAmount,
+        ...(request.signal ? { signal: request.signal } : {})
       });
 
       if (!reservation.allowed || reservation.status !== 'reserved') {
         const denialCode = reservation.reason || `reservation_${reservation.status}`;
         return {
           allowed: false,
-          reason: this.formatReservationDenial(request.usageType, denialCode),
+          reason: this.formatReservationDenial(request.usageType, denialCode, {
+            requestedAmount,
+            remaining: reservation.remaining,
+            userLimit: reservation.userLimit,
+            guildLimit: reservation.guildLimit
+          }),
           denialCode,
           remaining: Math.max(0, reservation.remaining),
           max: Math.max(0, Math.min(reservation.userLimit, reservation.guildLimit))
@@ -205,8 +239,10 @@ export class QuotaMiddleware {
     }
   }
 
-  async markQuotaAttempted(reservation: QuotaReservationRow): Promise<void> {
-    const transition = await this.adminDb.markQuotaUsageAttempted(reservation.idempotencyKey);
+  async markQuotaAttempted(reservation: QuotaReservationRow, journaled = false): Promise<void> {
+    const transition = journaled
+      ? await this.adminDb.markQuotaUsageAttempted(reservation.idempotencyKey, true)
+      : await this.adminDb.markQuotaUsageAttempted(reservation.idempotencyKey);
     if (transition.status !== 'attempted') {
       throw new Error(`Unexpected quota attempt status: ${transition.status}`);
     }
@@ -304,19 +340,43 @@ export class QuotaMiddleware {
   async executeReserved<T>(
     params: QuotaReservationRequest & {
       beforeAttempt?: () => void | Promise<void>;
+      onImageRejectionSettlement?: (pending: boolean) => void;
+      signal?: AbortSignal;
       execute: (reservedAmount: number) => Promise<T>;
       getActualAmount: (value: T) => number;
     }
   ): Promise<ReservedQuotaExecution<T>> {
+    throwIfDispatchExpired(params.signal);
     const decision = await this.reserveQuota(params);
     if (!decision.allowed) {
       return decision;
     }
 
     const { reservation } = decision;
-    if (params.beforeAttempt) {
+    const journal = params.usageType === 'voice_minutes' ? undefined : this.providerQuotaJournal;
+    return this.runReserved(params, reservation, journal).finally(() =>
+      journal?.finish(reservation.idempotencyKey)
+    );
+  }
+
+  private async runReserved<T>(
+    params: QuotaReservationRequest & {
+      beforeAttempt?: () => void | Promise<void>;
+      onImageRejectionSettlement?: (pending: boolean) => void;
+      signal?: AbortSignal;
+      execute: (reservedAmount: number) => Promise<T>;
+      getActualAmount: (value: T) => number;
+    },
+    reservation: QuotaReservationRow,
+    journal: QuotaMiddleware['providerQuotaJournal']
+  ): Promise<ReservedQuotaExecution<T>> {
+    if (params.beforeAttempt || journal || params.signal) {
       try {
-        await params.beforeAttempt();
+        throwIfDispatchExpired(params.signal);
+        await params.beforeAttempt?.();
+        await journal?.prepare();
+        throwIfDispatchExpired(params.signal);
+        journal?.beginStart(reservation.idempotencyKey);
       } catch (error) {
         try {
           await this.releaseUnattemptedQuota(reservation, 'pre_attempt_check_failed');
@@ -332,10 +392,29 @@ export class QuotaMiddleware {
       }
     }
     try {
-      await this.markQuotaAttempted(reservation);
+      await this.markQuotaAttempted(reservation, Boolean(journal) && params.usageType !== 'images');
+      throwIfDispatchExpired(params.signal);
+      journal?.authorizeStart(reservation.idempotencyKey);
+      // SQLite may have blocked the event loop past the timer's deadline.
+      throwIfDispatchExpired(params.signal);
     } catch (error) {
+      if (journal) {
+        try {
+          journal.cancelStart(reservation.idempotencyKey);
+        } catch {
+          logger.warn('Could not restore the undispatched provider journal entry');
+        }
+      }
       try {
-        await this.releaseUnattemptedQuota(reservation, 'attempt_transition_failed');
+        await this.retryQuotaTransition('cancel_undispatched', async () => {
+          if (!journal) {
+            await this.adminDb.cancelUndispatchedQuotaUsage(reservation.idempotencyKey);
+          } else if (
+            !(await this.adminDb.recoverUnstartedProviderQuota(reservation.idempotencyKey))
+          ) {
+            throw new Error('Could not recover undispatched provider quota');
+          }
+        });
       } catch (releaseError) {
         logger.error('Failed to release quota after attempt transition error', {
           guildId: params.guildId,
@@ -343,6 +422,14 @@ export class QuotaMiddleware {
           type: params.usageType,
           errorType: releaseError instanceof Error ? releaseError.name : 'unknown'
         });
+        throw error;
+      }
+      if (journal) {
+        try {
+          journal.acknowledge(reservation.idempotencyKey, 'unstarted', false);
+        } catch {
+          logger.warn('Released provider quota journal record remains queued');
+        }
       }
       throw error;
     }
@@ -351,6 +438,61 @@ export class QuotaMiddleware {
     try {
       value = await params.execute(reservation.reservedAmount);
     } catch (error) {
+      if (
+        params.usageType === 'images' &&
+        error instanceof ImageModelRejectedBeforeGenerationError
+      ) {
+        params.onImageRejectionSettlement?.(true);
+        try {
+          journal?.recordRejected(
+            reservation.idempotencyKey,
+            params.guildId,
+            params.userId,
+            error.evidence
+          );
+        } catch {
+          logger.warn('Rejected image quota could not be journaled');
+        }
+        try {
+          const transition = await this.retryQuotaTransition('release_rejected_image', () =>
+            this.adminDb.releaseRejectedImageQuotaUsage(
+              reservation.idempotencyKey,
+              params.guildId,
+              params.userId,
+              error.evidence
+            )
+          );
+          if (transition.status !== 'released') {
+            throw new Error('Unexpected rejected image status', { cause: error });
+          }
+          params.onImageRejectionSettlement?.(false);
+          logger.info('Rejected image reservation settled without usage', {
+            event: 'image_model_rejection_released',
+            guildId: params.guildId,
+            type: params.usageType,
+            providerStatus: error.evidence.status,
+            providerCode: error.evidence.code
+          });
+        } catch (settlementError) {
+          logger.error('Rejected image reservation settlement failed', {
+            event: 'image_model_rejection_settlement_failed',
+            reservationDigest: createHash('sha256')
+              .update(reservation.idempotencyKey)
+              .digest('hex'),
+            providerStatus: error.evidence.status,
+            providerCode: error.evidence.code,
+            providerRequestId: error.evidence.requestId,
+            errorType: settlementError instanceof Error ? settlementError.name : 'unknown'
+          });
+          throw new ImageQuotaSettlementPendingError(error);
+        }
+        try {
+          journal?.acknowledge(reservation.idempotencyKey, 'rejected');
+        } catch {
+          logger.warn('Released image quota journal record remains queued');
+        }
+        throw error;
+      }
       logger.warn(
         'Paid provider call failed with an attempted reservation pending reconciliation',
         {
@@ -387,13 +529,21 @@ export class QuotaMiddleware {
       });
     }
 
-    // Persist the exact provider usage before attempting the counter update.
-    // Failed recording or settlement must not discard an already-paid response.
-    // The reconciler uses durable actual usage, or the reserved amount if absent.
+    // Keep measured usage replayable if either PostgreSQL write fails.
     try {
       actualAmount = this.normalizeActualQuotaAmount(reservation, actualAmount);
+      try {
+        journal?.recordActual(reservation.idempotencyKey, actualAmount);
+      } catch {
+        logger.warn('Successful provider quota could not be journaled');
+      }
       await this.recordActualQuotaUsage(reservation, actualAmount);
       const commit = await this.finalizeQuotaCommit(reservation, actualAmount);
+      try {
+        journal?.acknowledge(reservation.idempotencyKey, 'actual');
+      } catch {
+        logger.warn('Settled provider quota journal record remains queued');
+      }
       return {
         allowed: true,
         value,
@@ -871,12 +1021,34 @@ export class QuotaMiddleware {
         return 0;
     }
   }
-  private formatReservationDenial(usageType: UsageType, denialCode: string): string {
+  private formatReservationDenial(
+    usageType: UsageType,
+    denialCode: string,
+    detail?: { requestedAmount: number; remaining: number; userLimit: number; guildLimit: number }
+  ): string {
     if (denialCode === 'guild_limit') {
       return `Server has reached its daily ${this.formatUsageType(usageType)} limit.`;
     }
     if (usageType === 'voice_minutes' && denialCode === 'role_disabled') {
       return 'Voice features require Trusted role or higher. Ask an admin for access.';
+    }
+    if (
+      usageType === 'images' &&
+      (denialCode === 'role_disabled' ||
+        (denialCode === 'insufficient_quota' && detail?.userLimit === 0))
+    ) {
+      return 'Image generation is unavailable for your role. Ask a server admin for access.';
+    }
+    if (usageType === 'images' && denialCode === 'insufficient_quota' && detail) {
+      const required = detail.requestedAmount;
+      const remaining = Math.max(0, detail.remaining);
+      if (detail.guildLimit < detail.userLimit && required > detail.guildLimit) {
+        return `This image needs ${required} image credits, but the server's full daily allowance is ${detail.guildLimit}. Choose a lower-cost option if available or ask a server admin to review limits.`;
+      }
+      if (detail.userLimit > 0 && required > detail.userLimit) {
+        return `This image needs ${required} image credits, but your full daily allowance is ${detail.userLimit}. Choose a lower-cost option if available or ask a server admin to review limits.`;
+      }
+      return `This image needs ${required} image credits; only ${remaining} remain under the daily limits. Choose a lower-cost option if available or ask a server admin to review limits.`;
     }
     if (
       denialCode === 'insufficient_quota' ||

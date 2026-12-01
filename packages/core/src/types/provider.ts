@@ -53,6 +53,11 @@ export interface ImageGenerationResponse {
   revisedPrompt?: string;
   model?: string;
   moderationPassed?: boolean;
+  imageUsage?: {
+    inputTokens: number;
+    imageInputTokens: number;
+    outputTokens: number;
+  };
 }
 
 export interface VideoGenerationOptions {
@@ -130,6 +135,10 @@ export interface TextProvider extends BaseProvider {
 
 export interface ImageProvider extends BaseProvider {
   generateImage(prompt: string, options?: ImageGenerationOptions): Promise<ImageGenerationResponse>;
+  prepareImage?(
+    prompt: string,
+    options?: ImageGenerationOptions
+  ): Promise<() => Promise<ImageGenerationResponse>>;
   analyzeImage?(
     imageUrl: string,
     prompt: string,

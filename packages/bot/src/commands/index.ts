@@ -19,11 +19,12 @@ import { FeedbackCommand } from './feedback';
 import { HelpCommand } from './help';
 import { SearchCommand } from './search';
 import { createAgentGraphRuntimeConfig } from '../agent/config';
-import { DatabaseAdapter, Config } from '@silo/core';
+import { DatabaseAdapter, Config, type RateLimiter } from '@silo/core';
 import { ProviderRegistry } from '../providers/registry';
 import { AdminAdapter } from '../database/admin-adapter';
 import { PermissionManager } from '../permissions/manager';
 import { QuotaMiddleware } from '../middleware/quota';
+import type { VoiceQuotaJournal } from '../voice/quota-journal';
 
 export function createCommands(
   db: DatabaseAdapter,
@@ -33,7 +34,9 @@ export function createCommands(
   permissions: PermissionManager,
   quotaMiddleware?: QuotaMiddleware,
   shutdownSignal?: AbortSignal,
-  resolvePromptHash?: (guildId: string) => Promise<string>
+  resolvePromptHash?: (guildId: string) => Promise<string>,
+  voiceQuotaJournal?: VoiceQuotaJournal,
+  searchLimiter?: RateLimiter
 ): Collection<string, Command> {
   const commands = new Collection<string, Command>();
 
@@ -87,9 +90,9 @@ export function createCommands(
   commands.set(analytics.data.name, analytics);
 
   // Voice commands
-  const speak = new SpeakCommand(adminDb, quotaMiddleware);
+  const speak = new SpeakCommand(adminDb, quotaMiddleware, voiceQuotaJournal, shutdownSignal);
   commands.set(speak.data.name, speak);
-  const stopSpeaking = new StopSpeakingCommand(quotaMiddleware);
+  const stopSpeaking = new StopSpeakingCommand();
   commands.set(stopSpeaking.data.name, stopSpeaking);
   const radio = new RadioCommand();
   commands.set(radio.data.name, radio);
@@ -103,7 +106,13 @@ export function createCommands(
     createAgentGraphRuntimeConfig().searchEnabled &&
     (registry.getWebSearchProvider('openai') || registry.getWebSearchProvider('xai'))
   ) {
-    const search = new SearchCommand(registry, quotaMiddleware, permissions, shutdownSignal);
+    const search = new SearchCommand(
+      registry,
+      quotaMiddleware,
+      permissions,
+      shutdownSignal,
+      searchLimiter
+    );
     commands.set(search.data.name, search);
   }
 

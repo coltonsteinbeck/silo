@@ -1,9 +1,11 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { RealtimeSession } from '../../voice/realtime-session';
 import { VoiceOutputGate } from '../../voice/output-gate';
+import * as promptSafety from '../../security/prompt-safety';
 import { PassThrough } from 'node:stream';
 import { EventEmitter, once } from 'node:events';
 import { OpusEncoder } from 'mediaplex';
+import { AudioPlayerStatus, createAudioResource, StreamType } from '@discordjs/voice';
 
 function setup(approve = async () => true) {
   const delivered = mock(() => {});
@@ -23,6 +25,255 @@ function setup(approve = async () => true) {
 }
 
 describe('Realtime GA session', () => {
+  test('starts a greeting while the session has no user turn', async () => {
+    const session = new RealtimeSession('test', 'user');
+    const sendText = mock();
+    session.sendText = sendText;
+    session.sendGreeting('Hello');
+    expect(sendText).toHaveBeenCalledWith('Hello', true);
+    await session.disconnect();
+  });
+
+  test('keeps the first answer when the command confirmation arrives later', async () => {
+    const { session, internal, sent, event } = setup();
+    internal.turnVersion = 0;
+    session.sendAudio(Buffer.alloc(2));
+    const messagesAfterAudio = sent.length;
+    session.sendGreeting();
+    expect(sent).toHaveLength(messagesAfterAudio);
+
+    event({ type: 'input_audio_buffer.speech_started', item_id: 'first-utterance' });
+    internal.requestResponse();
+    const pendingToken = internal.pendingResponseToken;
+    const messagesAfterResponse = sent.length;
+    session.sendGreeting();
+    expect(sent).toHaveLength(messagesAfterResponse);
+    expect(internal.pendingResponseToken).toBe(pendingToken);
+    await session.disconnect();
+  });
+
+  test('suppresses a greeting if user audio arrives during its safety check', async () => {
+    const { session, internal, sent } = setup();
+    internal.turnVersion = 0;
+    const check =
+      Promise.withResolvers<Awaited<ReturnType<typeof promptSafety.evaluatePromptSafety>>>();
+    const safety = spyOn(promptSafety, 'evaluatePromptSafety').mockReturnValue(check.promise);
+    try {
+      session.sendGreeting();
+      expect(safety).toHaveBeenCalledTimes(1);
+      session.sendAudio(Buffer.alloc(2));
+      const afterAudio = sent.length;
+      check.resolve({ allowed: true } as Awaited<typeof check.promise>);
+      await check.promise;
+      expect(sent).toHaveLength(afterAudio);
+    } finally {
+      safety.mockRestore();
+      await session.disconnect();
+    }
+  });
+
+  test.each(['rejected', 'evaluation failed'])(
+    'a startup greeting stays silent when safety is %s',
+    async outcome => {
+      const { session, internal, sent } = setup();
+      const safety = spyOn(promptSafety, 'evaluatePromptSafety');
+      if (outcome === 'rejected') {
+        safety.mockResolvedValue({
+          allowed: false,
+          reasons: [],
+          moderationCategories: []
+        } as never);
+      } else {
+        safety.mockRejectedValue(new Error('temporary safety service error'));
+      }
+      try {
+        const before = sent.length;
+        await internal.sendTextGuarded('Hello', true);
+        expect(sent.slice(before).some(message => message.type === 'response.create')).toBe(false);
+        expect(
+          sent.slice(before).some(message => message.type === 'conversation.item.create')
+        ).toBe(false);
+        await internal.sendTextGuarded('User request', false);
+        expect(
+          sent.slice(before).some(message => message.type === 'conversation.item.create')
+        ).toBe(true);
+      } finally {
+        safety.mockRestore();
+        await session.disconnect();
+      }
+    }
+  );
+
+  test('a failed greeting request clears its synthetic item before the next text turn', async () => {
+    const { session, internal, sent } = setup();
+    const safety = spyOn(promptSafety, 'evaluatePromptSafety').mockResolvedValue({
+      allowed: true
+    } as never);
+    const sendFailure = new Error('WebSocket write failed');
+    const socketSend = spyOn(internal.ws as { send: (value: string) => void }, 'send');
+    socketSend.mockImplementation(value => {
+      const message = JSON.parse(value);
+      if (message.type === 'response.create') throw sendFailure;
+      sent.push(message);
+    });
+    try {
+      await expect(internal.sendTextGuarded('Hello', true)).rejects.toThrow(sendFailure.message);
+      const greeting = sent.find(message => message.type === 'conversation.item.create');
+      expect(greeting.item.id).toMatch(/^item_/);
+      expect(sent).toContainEqual({ type: 'conversation.item.delete', item_id: greeting.item.id });
+      expect(internal.pendingResponseToken).toBeNull();
+
+      socketSend.mockRestore();
+      const beforeText = sent.length;
+      await internal.sendTextGuarded('User request', false);
+      const text = sent
+        .slice(beforeText)
+        .find(message => message.type === 'conversation.item.create');
+      expect(text.item).not.toHaveProperty('id');
+    } finally {
+      socketSend.mockRestore();
+      safety.mockRestore();
+      await session.disconnect();
+    }
+  });
+
+  test('requester audio cancels a greeting awaiting output approval', async () => {
+    const decision = Promise.withResolvers<boolean>();
+    const approve = mock(() => decision.promise);
+    const { session, internal, sent, event, delivered } = setup(approve);
+    internal.requestResponse(true);
+    const turnId = internal.pendingResponseToken;
+    event({
+      type: 'response.created',
+      response: { id: 'greeting', metadata: { turn_id: turnId } }
+    });
+    event({
+      type: 'response.output_audio.delta',
+      response_id: 'greeting',
+      delta: Buffer.alloc(2).toString('base64')
+    });
+    const finished = internal.finishVoiceResponse({
+      id: 'greeting',
+      status: 'completed',
+      output: [{ id: 'greeting-item', type: 'message', content: [{ transcript: 'Hello' }] }]
+    });
+    expect(approve).toHaveBeenCalledTimes(1);
+    session.sendAudio(Buffer.alloc(2));
+    expect(sent.slice(-2).map(message => message.type)).toEqual([
+      'response.cancel',
+      'input_audio_buffer.append'
+    ]);
+    decision.resolve(true);
+    await finished;
+    expect(delivered).not.toHaveBeenCalled();
+    await session.disconnect();
+  });
+
+  test('Discord silence leaves the greeting pending and real audio removes its prompt', async () => {
+    const { session, internal, sent } = setup();
+    const safety = spyOn(promptSafety, 'evaluatePromptSafety').mockResolvedValue({
+      allowed: true
+    } as never);
+    try {
+      await internal.sendTextGuarded('Startup fixture', true);
+      const item = sent.find(message => message.type === 'conversation.item.create')?.item;
+      expect(item?.id).toMatch(/^item_/);
+      const stream = new PassThrough();
+      internal.connection = { receiver: { subscribe: () => stream } };
+      internal.startRecording();
+      const afterRequest = sent.length;
+      stream.write(Buffer.from([0xf8, 0xff, 0xfe]));
+      expect(sent.slice(afterRequest).map(message => message.type)).toEqual([
+        'input_audio_buffer.append'
+      ]);
+      expect(internal.sentUserAudio).toBe(false);
+
+      const encoder = new OpusEncoder(48000, 2);
+      const pcm = Buffer.alloc(3840);
+      for (let offset = 0; offset < pcm.length; offset += 2)
+        pcm.writeInt16LE(Math.round(8000 * Math.sin(offset / 20)), offset);
+      stream.write(encoder.encode(pcm));
+      expect(sent).toContainEqual({ type: 'conversation.item.delete', item_id: item.id });
+      expect(internal.sentUserAudio).toBe(true);
+      stream.destroy();
+    } finally {
+      safety.mockRestore();
+      await session.disconnect();
+    }
+  });
+
+  test.each([true, false])(
+    'first user speech interrupts an approved greeting only while it plays (%s)',
+    async playing => {
+      const { session, internal, sent, event } = setup();
+      internal.requestResponse(true);
+      event({
+        type: 'response.created',
+        response: { id: 'approved-greeting', metadata: { turn_id: internal.pendingResponseToken } }
+      });
+      event({
+        type: 'response.output_audio.delta',
+        response_id: 'approved-greeting',
+        delta: Buffer.alloc(2).toString('base64')
+      });
+      internal.isPlaying = true;
+      await internal.finishVoiceResponse({
+        id: 'approved-greeting',
+        status: 'completed',
+        output: [{ id: 'greeting-output', type: 'message', content: [{ transcript: 'Hello' }] }]
+      });
+      if (!playing) internal.audioPlayer.emit(AudioPlayerStatus.Idle);
+      const before = sent.length;
+      session.sendAudio(Buffer.alloc(2), false);
+      expect(sent.slice(before).map(message => message.type)).toEqual([
+        'input_audio_buffer.append'
+      ]);
+      session.sendAudio(Buffer.from([1, 0]));
+      expect(sent.slice(before).some(message => message.type === 'response.cancel')).toBe(playing);
+      await session.disconnect();
+    }
+  );
+
+  test.each([false, true])(
+    'preserves a greeting input only after audio starts (%s)',
+    async played => {
+      const { session, internal, sent, event } = setup();
+      const stream = new PassThrough();
+      const resource = createAudioResource(stream, { inputType: StreamType.Opus });
+      internal.greetingInputItemId = 'greeting-input';
+      internal.requestResponse(true);
+      event({
+        type: 'response.created',
+        response: { id: 'greeting', metadata: { turn_id: internal.pendingResponseToken } }
+      });
+      event({
+        type: 'response.output_audio.delta',
+        response_id: 'greeting',
+        delta: Buffer.alloc(2).toString('base64')
+      });
+      internal.audioPlayer.play(resource);
+      internal.isPlaying = true;
+      try {
+        await internal.finishVoiceResponse({
+          id: 'greeting',
+          status: 'completed',
+          output: [{ type: 'message', id: 'greeting-output', content: [{ transcript: 'Hello' }] }]
+        });
+        if (played) resource.playbackDuration = 20;
+        session.sendAudio(Buffer.from([1, 0]));
+        expect(
+          sent.some(
+            message =>
+              message.type === 'conversation.item.delete' && message.item_id === 'greeting-input'
+          )
+        ).toBe(!played);
+      } finally {
+        stream.destroy();
+        await session.disconnect();
+      }
+    }
+  );
+
   test.each(['stale', 'empty'])('deletes %s unapproved input from provider history', async kind => {
     const { session, internal, sent, event } = setup();
     internal.latestInputItemId = 'current';

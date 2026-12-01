@@ -150,6 +150,14 @@ export class ModCommand implements Command {
         }
 
         case 'timeout': {
+          const permissionDenied = 'You need the Discord Timeout Members permission.';
+          if (!member.permissions.has(PermissionFlagsBits.ModerateMembers)) {
+            await interaction.reply({
+              content: permissionDenied,
+              ephemeral: true
+            });
+            return;
+          }
           const targetUser = interaction.options.getUser('user', true);
           const duration = interaction.options.getInteger('duration', true);
           const reason = interaction.options.getString('reason', true);
@@ -158,6 +166,24 @@ export class ModCommand implements Command {
           if (!targetMember) {
             await interaction.reply({
               content: 'Could not find that user in this server.',
+              ephemeral: true
+            });
+            return;
+          }
+
+          const requester = interaction.guild.members.cache.get(interaction.user.id);
+          if (!requester?.permissions.has(PermissionFlagsBits.ModerateMembers)) {
+            await interaction.reply({ content: permissionDenied, ephemeral: true });
+            return;
+          }
+          if (
+            targetMember.id === requester.id ||
+            targetMember.id === interaction.guild.ownerId ||
+            (requester.id !== interaction.guild.ownerId &&
+              requester.roles.highest.comparePositionTo(targetMember.roles.highest) <= 0)
+          ) {
+            await interaction.reply({
+              content: 'Your Discord role cannot time out this member.',
               ephemeral: true
             });
             return;
@@ -211,6 +237,10 @@ export class ModCommand implements Command {
         case 'purge': {
           const count = interaction.options.getInteger('count', true);
           const targetUser = interaction.options.getUser('user');
+          const purgePermissions = [
+            PermissionFlagsBits.ViewChannel,
+            PermissionFlagsBits.ManageMessages
+          ];
 
           if (!(interaction.channel instanceof TextChannel)) {
             await interaction.reply({
@@ -220,12 +250,16 @@ export class ModCommand implements Command {
             return;
           }
 
-          // Check if bot has permission
-          if (
-            !interaction.channel
-              .permissionsFor(interaction.guild.members.me!)
-              ?.has(PermissionFlagsBits.ManageMessages)
-          ) {
+          if (!interaction.channel.permissionsFor(member)?.has(purgePermissions)) {
+            await interaction.reply({
+              content: 'You need permission to manage messages in this channel.',
+              ephemeral: true
+            });
+            return;
+          }
+
+          const bot = interaction.guild.members.me;
+          if (!bot || !interaction.channel.permissionsFor(bot)?.has(purgePermissions)) {
             await interaction.reply({
               content: 'I do not have permission to manage messages in this channel.',
               ephemeral: true
@@ -241,7 +275,12 @@ export class ModCommand implements Command {
             ? messages.filter(msg => msg.author.id === targetUser.id)
             : messages;
 
-          // Delete messages
+          if (!interaction.channel.permissionsFor(interaction.user.id)?.has(purgePermissions)) {
+            await interaction.editReply({
+              content: 'You need permission to manage messages in this channel.'
+            });
+            return;
+          }
           const deleted = await interaction.channel.bulkDelete(messagesToDelete, true);
 
           await this.adminDb.logModAction({

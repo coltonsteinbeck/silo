@@ -1,8 +1,11 @@
+import { performance } from 'node:perf_hooks';
 import {
   ChatInputCommandInteraction,
   SlashCommandBuilder,
   GuildMember,
   ChannelType,
+  MessageFlags,
+  PermissionFlagsBits,
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
@@ -16,6 +19,26 @@ import { logger } from '@silo/core';
 // Maximum system prompt length (characters)
 const MAX_SYSTEM_PROMPT_LENGTH = 4000;
 const PROMPT_MODAL_PREFILL_TIMEOUT_MS = 1200;
+const PROMPT_MODAL_PREPARATION_MS = 2500;
+
+async function withinPromptBudget<T>(
+  work: () => Promise<T>,
+  remainingMs: number,
+  fallback: T
+): Promise<T> {
+  if (remainingMs <= 0) return fallback;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work(),
+      new Promise<T>(resolve => {
+        timeout = setTimeout(() => resolve(fallback), remainingMs);
+      })
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 export class ConfigCommand implements Command {
   public readonly data;
@@ -114,29 +137,47 @@ export class ConfigCommand implements Command {
       return;
     }
 
-    const member = interaction.member;
-    if (!(member instanceof GuildMember)) {
-      await interaction.reply({
-        content: 'Could not verify permissions.',
-        ephemeral: true
-      });
-      return;
-    }
-
-    const isAdmin = await this.permissions.isAdmin(
-      interaction.guildId,
-      interaction.user.id,
-      member
-    );
-    if (!isAdmin) {
-      await interaction.reply({
-        content: 'You need admin permissions to use this command.',
-        ephemeral: true
-      });
-      return;
-    }
-
     const subcommand = interaction.options.getSubcommand();
+    const promptAction =
+      subcommand === 'system-prompt' ? interaction.options.getString('action', true) : null;
+    const editingPrompt = promptAction === 'edit';
+    const interactionAgeMs = Number.isFinite(interaction.createdTimestamp)
+      ? Math.max(0, Date.now() - interaction.createdTimestamp)
+      : 0;
+    // Leave time to send the modal or denial before Discord's first-response deadline.
+    const modalDeadline = performance.now() + PROMPT_MODAL_PREPARATION_MS - interactionAgeMs;
+    const modalRemaining = () => modalDeadline - performance.now();
+
+    const deferPrompt = Boolean(promptAction && !editingPrompt);
+    if (deferPrompt) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const respond = (content: string) =>
+      deferPrompt
+        ? interaction.editReply({ content })
+        : interaction.reply({ content, ephemeral: true });
+
+    const guild = interaction.guild;
+    const guildId = interaction.guildId;
+    const requesterId = interaction.user.id;
+    const fetchPromptMember = async () =>
+      (await guild?.members.fetch({ user: requesterId, force: true }).catch(() => null)) ?? null;
+    const member = editingPrompt
+      ? await withinPromptBudget(fetchPromptMember, modalRemaining(), null)
+      : promptAction
+        ? await fetchPromptMember()
+        : interaction.member;
+    if (!(member instanceof GuildMember)) {
+      await respond('Could not verify permissions.');
+      return;
+    }
+
+    const checkAdmin = () => this.permissions.isAdmin(guildId, requesterId, member);
+    const isAdmin = editingPrompt
+      ? await withinPromptBudget(checkAdmin, modalRemaining(), false)
+      : await checkAdmin();
+    if (!isAdmin) {
+      await respond('You need admin permissions to use this command.');
+      return;
+    }
 
     try {
       switch (subcommand) {
@@ -234,10 +275,26 @@ export class ConfigCommand implements Command {
         }
 
         case 'system-prompt': {
-          const action = interaction.options.getString('action', true);
+          const action = promptAction;
           const promptType = interaction.options.getString('type') || 'text';
           const forVoice = promptType === 'voice';
           const typeLabel = forVoice ? 'voice' : 'text';
+
+          const currentMember = () => guild?.members.cache.get(requesterId);
+          const denyPromptAccess = () =>
+            respond(
+              action === 'view'
+                ? 'Could not verify permissions.'
+                : `You need Discord Administrator permission to ${action} the system prompt.`
+            );
+          const canChangePrompt = (requester: GuildMember | null | undefined) =>
+            requester?.permissions.has(PermissionFlagsBits.Administrator);
+          const requester =
+            action === 'view' || action === 'edit' ? currentMember() : await fetchPromptMember();
+          if (!requester || (action !== 'view' && !canChangePrompt(requester))) {
+            await denyPromptAccess();
+            return;
+          }
 
           switch (action) {
             case 'view': {
@@ -245,12 +302,15 @@ export class ConfigCommand implements Command {
                 interaction.guildId,
                 forVoice
               );
+              if (!currentMember()) {
+                await denyPromptAccess();
+                return;
+              }
 
               if (!prompt) {
-                await interaction.reply({
-                  content: `📝 No custom ${typeLabel} system prompt is set.\n\nUse \`/config system-prompt action:Set/Edit\` to add one.`,
-                  ephemeral: true
-                });
+                await respond(
+                  `📝 No custom ${typeLabel} system prompt is set.\n\nUse \`/config system-prompt action:Set/Edit\` to add one.`
+                );
                 return;
               }
 
@@ -258,33 +318,27 @@ export class ConfigCommand implements Command {
               const truncatedPrompt =
                 prompt.length > 1500 ? prompt.substring(0, 1500) + '...\n*(truncated)*' : prompt;
 
-              await interaction.reply({
-                content: `**${typeLabel.charAt(0).toUpperCase() + typeLabel.slice(1)} System Prompt** (${status})\n\`\`\`\n${truncatedPrompt}\n\`\`\`\n*Length: ${prompt.length} characters*`,
-                ephemeral: true
-              });
+              await respond(
+                `**${typeLabel.charAt(0).toUpperCase() + typeLabel.slice(1)} System Prompt** (${status})\n\`\`\`\n${truncatedPrompt}\n\`\`\`\n*Length: ${prompt.length} characters*`
+              );
               break;
             }
 
             case 'edit': {
-              // Show modal quickly to avoid interaction timeout; prompt prefill is best-effort.
-              const promptLookupPromise = this.adminDb
-                .getSystemPrompt(interaction.guildId, forVoice)
-                .then(result => result.prompt)
-                .catch(error => {
-                  logger.warn('Failed to preload system prompt for modal', {
-                    guildId: interaction.guildId,
-                    forVoice,
-                    error
-                  });
-                  return null;
-                });
-
-              const prompt = await Promise.race<string | null>([
-                promptLookupPromise,
-                new Promise(resolve => {
-                  setTimeout(() => resolve(null), PROMPT_MODAL_PREFILL_TIMEOUT_MS);
-                })
-              ]);
+              const loadPrompt = () =>
+                this.adminDb
+                  .getSystemPrompt(guildId, forVoice)
+                  .then(result => result.prompt)
+                  .catch(() => null);
+              const prompt = await withinPromptBudget(
+                loadPrompt,
+                Math.min(PROMPT_MODAL_PREFILL_TIMEOUT_MS, modalRemaining()),
+                null
+              );
+              if (!canChangePrompt(currentMember())) {
+                await denyPromptAccess();
+                return;
+              }
 
               const modal = new ModalBuilder()
                 .setCustomId(`system_prompt_modal_${forVoice ? 'voice' : 'text'}`)
@@ -317,10 +371,7 @@ export class ConfigCommand implements Command {
                 actorUserId: interaction.user.id,
                 promptType: forVoice ? 'voice' : 'text'
               });
-              await interaction.reply({
-                content: `✅ ${typeLabel.charAt(0).toUpperCase() + typeLabel.slice(1)} system prompt **enabled**`,
-                ephemeral: true
-              });
+              await respond('✅ Custom text and voice system prompts **enabled**');
               break;
             }
 
@@ -329,10 +380,9 @@ export class ConfigCommand implements Command {
                 actorUserId: interaction.user.id,
                 promptType: forVoice ? 'voice' : 'text'
               });
-              await interaction.reply({
-                content: `⏸️ ${typeLabel.charAt(0).toUpperCase() + typeLabel.slice(1)} system prompt **disabled** (prompt preserved)`,
-                ephemeral: true
-              });
+              await respond(
+                '⏸️ Custom text and voice system prompts **disabled** (prompts preserved)'
+              );
               break;
             }
 
@@ -341,10 +391,9 @@ export class ConfigCommand implements Command {
                 forVoice,
                 actorUserId: interaction.user.id
               });
-              await interaction.reply({
-                content: `🗑️ ${typeLabel.charAt(0).toUpperCase() + typeLabel.slice(1)} system prompt **cleared**`,
-                ephemeral: true
-              });
+              await respond(
+                `🗑️ ${typeLabel.charAt(0).toUpperCase() + typeLabel.slice(1)} system prompt **cleared**`
+              );
               break;
             }
           }
@@ -396,10 +445,7 @@ export class ConfigCommand implements Command {
       }
     } catch (error) {
       logger.error('Error in config command:', error);
-      await interaction.reply({
-        content: 'An error occurred while updating configuration.',
-        ephemeral: true
-      });
+      await respond('An error occurred while updating configuration.');
     }
   }
 }

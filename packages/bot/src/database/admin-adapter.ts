@@ -2,6 +2,7 @@ import { isManagedGuildCustomPromptDisabled } from '../security/guild-persona-po
 import { Pool } from 'pg';
 import { redactUrlForTelemetry, redactUrlSecurityMetadata } from '../security/url-telemetry';
 import { createHash } from 'crypto';
+import { performance } from 'node:perf_hooks';
 import {
   ServerConfig,
   AuditLog,
@@ -14,6 +15,8 @@ import {
 import { hashPrompt } from '../security/prompt-policy';
 
 const QUOTA_LOCAL_DATE_SQL = `quota_local_date()`;
+const QUOTA_QUERY_TIMEOUT_MS = 5_000;
+const PERMISSIONS_QUERY_TIMEOUT_MS = 5_000;
 
 export interface PatchNotesWebhook {
   guildId: string;
@@ -51,6 +54,11 @@ export interface QuotaReservationRow {
   quotaExempt: boolean;
 }
 
+export interface QuotaReconciliationCursor {
+  expiry: string;
+  key: string;
+}
+
 export interface QuotaReservationLifecycleRow {
   idempotencyKey: string;
   status: QuotaReservationStatus;
@@ -63,6 +71,10 @@ export interface QuotaReservationLifecycleRow {
 function asFiniteQuotaNumber(value: unknown, fallback = 0): number {
   const parsed = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function optionalTokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
 function normalizeQuotaDate(value: unknown): string {
@@ -248,9 +260,12 @@ export class AdminAdapter {
 
   // Server Configuration
   async getServerConfig(guildId: string): Promise<ServerConfig | null> {
-    const result = await this.pool.query('SELECT * FROM server_config WHERE guild_id = $1', [
-      guildId
-    ]);
+    const query = {
+      text: 'SELECT * FROM server_config WHERE guild_id = $1',
+      values: [guildId],
+      query_timeout: PERMISSIONS_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query(query);
 
     if (result.rows.length === 0) return null;
 
@@ -368,7 +383,12 @@ export class AdminAdapter {
   async setSystemPrompt(
     guildId: string,
     prompt: string | null,
-    options: { forVoice?: boolean; enabled?: boolean; actorUserId?: string } = {}
+    options: {
+      forVoice?: boolean;
+      enabled?: boolean;
+      actorUserId?: string;
+      signal?: AbortSignal;
+    } = {}
   ): Promise<void> {
     if (isManagedGuildCustomPromptDisabled(guildId))
       throw new Error('This guild uses a managed prompt policy');
@@ -417,6 +437,7 @@ export class AdminAdapter {
       params = [guildId, prompt];
     }
 
+    options.signal?.throwIfAborted();
     await this.pool.query(query, params);
 
     // Log the change
@@ -646,18 +667,39 @@ export class AdminAdapter {
   // Analytics
   async logEvent(event: Omit<AnalyticsEvent, 'id' | 'createdAt'>): Promise<void> {
     try {
-      const cost = await this.calculateEventCost({
-        provider: event.provider,
-        model: event.model,
-        inputTokens: event.inputTokens,
-        outputTokens: event.outputTokens ?? 0,
-        images: event.command === 'draw' ? 1 : 0,
-        voiceMinutes: event.durationMs ? event.durationMs / 60000 : 0
-      });
+      const createdAt = new Date();
+      const hasSearchUsage =
+        event.command !== 'current-status-search' ||
+        (event.inputTokens !== undefined && event.outputTokens !== undefined);
+      const cost =
+        event.provider && hasSearchUsage
+          ? await this.calculateEventCost({
+              provider: event.provider,
+              model: event.model,
+              occurredAt: createdAt,
+              inputTokens: event.inputTokens,
+              imageInputTokens: event.imageInputTokens,
+              outputTokens: event.outputTokens,
+              images:
+                event.success && (event.command === 'draw' || event.command === 'image_generation')
+                  ? 1
+                  : 0,
+              voiceMinutes: event.durationMs ? event.durationMs / 60000 : 0
+            }).catch(error => {
+              logger.warn('Analytics pricing lookup failed', {
+                errorType: error instanceof Error ? error.name : 'unknown'
+              });
+              return null;
+            })
+          : null;
+      const metadata =
+        event.imageInputTokens === undefined
+          ? event.metadata
+          : { ...event.metadata, imageInputTokens: event.imageInputTokens };
 
       await this.pool.query(
-        `INSERT INTO analytics_events (guild_id, user_id, event_type, command, provider, model, input_tokens, output_tokens, tokens_used, response_time_ms, duration_ms, success, metadata, estimated_cost_usd)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+        `INSERT INTO analytics_events (guild_id, user_id, event_type, command, provider, model, input_tokens, output_tokens, tokens_used, response_time_ms, duration_ms, success, metadata, estimated_cost_usd, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
         [
           event.guildId,
           event.userId,
@@ -671,8 +713,9 @@ export class AdminAdapter {
           event.responseTimeMs ?? null,
           event.durationMs ?? null,
           event.success,
-          event.metadata ? JSON.stringify(event.metadata) : null,
-          cost
+          metadata ? JSON.stringify(metadata) : null,
+          cost,
+          createdAt
         ]
       );
     } catch (error) {
@@ -695,10 +738,11 @@ export class AdminAdapter {
       provider: row.provider,
       model: row.model,
       inputTokens: row.input_tokens,
+      imageInputTokens: optionalTokenCount(row.metadata?.imageInputTokens),
       outputTokens: row.output_tokens,
       tokensUsed: row.tokens_used,
       durationMs: row.duration_ms,
-      estimatedCostUsd: row.estimated_cost_usd,
+      estimatedCostUsd: row.estimated_cost_usd == null ? undefined : Number(row.estimated_cost_usd),
       responseTimeMs: row.response_time_ms,
       success: row.success,
       metadata: row.metadata,
@@ -714,6 +758,7 @@ export class AdminAdapter {
     textCostUsd: number;
     imageCostUsd: number;
     voiceCostUsd: number;
+    unknownCostEvents: number;
     totalVoiceMinutes: number;
     providerBreakdown: Record<string, number>;
   }> {
@@ -726,6 +771,7 @@ export class AdminAdapter {
          COALESCE(SUM(text_cost), 0) AS text_cost,
          COALESCE(SUM(image_cost), 0) AS image_cost,
          COALESCE(SUM(voice_cost), 0) AS voice_cost,
+         COALESCE(SUM(unknown_cost_events), 0) AS unknown_cost_events,
          COALESCE(SUM(voice_minutes), 0) AS voice_minutes,
          COALESCE(
            jsonb_object_agg(provider, provider_cost) FILTER (WHERE provider IS NOT NULL),
@@ -733,12 +779,13 @@ export class AdminAdapter {
          ) AS provider_breakdown
        FROM (
          SELECT provider,
-                COALESCE(SUM(COALESCE(estimated_cost_usd, 0)), 0) AS provider_cost,
+                COALESCE(SUM(estimated_cost_usd), 0) AS provider_cost,
+                COUNT(*) FILTER (WHERE provider IS NOT NULL AND estimated_cost_usd IS NULL) AS unknown_cost_events,
                 SUM(COALESCE(input_tokens, 0)) AS input_tokens,
                 SUM(COALESCE(output_tokens, 0)) AS output_tokens,
-                SUM(CASE WHEN command = 'draw' AND success THEN 1 ELSE 0 END) AS images,
-                COALESCE(SUM(CASE WHEN command NOT IN ('draw', 'speak') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS text_cost,
-                COALESCE(SUM(CASE WHEN command = 'draw' THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS image_cost,
+                SUM(CASE WHEN command IN ('draw', 'image_generation') AND success AND provider IS NOT NULL THEN 1 ELSE 0 END) AS images,
+                COALESCE(SUM(CASE WHEN command NOT IN ('draw', 'image_generation', 'speak') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS text_cost,
+                COALESCE(SUM(CASE WHEN command IN ('draw', 'image_generation') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS image_cost,
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS voice_cost,
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(duration_ms, 0) / 60000.0 ELSE 0 END), 0) AS voice_minutes
            FROM analytics_events
@@ -758,6 +805,7 @@ export class AdminAdapter {
       textCostUsd: Number(row.text_cost) || 0,
       imageCostUsd: Number(row.image_cost) || 0,
       voiceCostUsd: Number(row.voice_cost) || 0,
+      unknownCostEvents: Number(row.unknown_cost_events) || 0,
       totalVoiceMinutes: Number(row.voice_minutes) || 0,
       providerBreakdown: row.provider_breakdown || {}
     };
@@ -772,8 +820,8 @@ export class AdminAdapter {
       `INSERT INTO guild_cost_summary (
          guild_id, period_start, period_end, total_input_tokens, total_output_tokens,
          total_images, total_voice_minutes, text_cost_usd, image_cost_usd, voice_cost_usd,
-         provider_breakdown, last_updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+         provider_breakdown, unknown_cost_events, last_updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
        ON CONFLICT (guild_id)
        DO UPDATE SET
          period_start = EXCLUDED.period_start,
@@ -786,6 +834,7 @@ export class AdminAdapter {
          image_cost_usd = EXCLUDED.image_cost_usd,
          voice_cost_usd = EXCLUDED.voice_cost_usd,
          provider_breakdown = EXCLUDED.provider_breakdown,
+         unknown_cost_events = EXCLUDED.unknown_cost_events,
          last_updated_at = NOW()`,
       [
         guildId,
@@ -798,7 +847,8 @@ export class AdminAdapter {
         agg.textCostUsd,
         agg.imageCostUsd,
         agg.voiceCostUsd,
-        JSON.stringify(agg.providerBreakdown)
+        JSON.stringify(agg.providerBreakdown),
+        agg.unknownCostEvents
       ]
     );
   }
@@ -807,38 +857,68 @@ export class AdminAdapter {
   async calculateEventCost(params: {
     provider?: string;
     model?: string;
+    occurredAt?: Date;
     inputTokens?: number | null;
+    imageInputTokens?: number;
     outputTokens?: number | null;
     images?: number;
     voiceMinutes?: number;
-  }): Promise<number> {
+  }): Promise<number | null> {
     const provider = params.provider || 'unknown';
     const model = params.model || 'unknown';
+    const isFlare =
+      provider === 'openai' &&
+      (model === 'gpt-image-2.5-flare' || model === 'gpt-image-2.5-flare-2026-09-08');
     const input = params.inputTokens ?? 0;
     const output = params.outputTokens ?? 0;
     const images = params.images ?? 0;
     const voice = params.voiceMinutes ?? 0;
 
-    // Fetch latest pricing for provider/model; fall back to zero if absent
+    const pricingDate = (params.occurredAt ?? new Date()).toISOString().slice(0, 10);
     const priceResult = await this.pool.query(
-      `SELECT input_cost_per_1k, output_cost_per_1k, image_cost, voice_cost_per_minute
+      `SELECT input_cost_per_1k, image_input_cost_per_1k, output_cost_per_1k, image_cost, voice_cost_per_minute
          FROM provider_pricing
         WHERE provider = $1 AND model = $2
+          AND effective_from <= $3::date
+          AND (effective_to IS NULL OR effective_to >= $3::date)
         ORDER BY effective_from DESC
         LIMIT 1`,
-      [provider, model]
+      [provider, model, pricingDate]
     );
 
     if (priceResult.rows.length === 0) {
-      logger.warn(
-        `Pricing not found for provider="${provider}" model="${model}"; falling back to cost=$0`
-      );
-      return 0;
+      logger.warn('Provider pricing row is missing', { provider, model });
+      return null;
     }
 
     const price = priceResult.rows[0];
+    if (
+      images > 0 &&
+      isFlare &&
+      (price.input_cost_per_1k == null ||
+        price.image_input_cost_per_1k == null ||
+        price.output_cost_per_1k == null)
+    ) {
+      return null;
+    }
+    if (
+      images > 0 &&
+      price.image_input_cost_per_1k != null &&
+      (params.inputTokens == null ||
+        params.imageInputTokens == null ||
+        params.outputTokens == null ||
+        ![input, params.imageInputTokens, output].every(
+          tokens => Number.isSafeInteger(tokens) && tokens >= 0
+        ) ||
+        params.imageInputTokens > input ||
+        output === 0)
+    ) {
+      return null;
+    }
+    const imageInput = price.image_input_cost_per_1k != null ? (params.imageInputTokens ?? 0) : 0;
     const costTokens =
-      (input / 1000) * (price.input_cost_per_1k || 0) +
+      ((input - imageInput) / 1000) * (price.input_cost_per_1k || 0) +
+      (imageInput / 1000) * (price.image_input_cost_per_1k || 0) +
       (output / 1000) * (price.output_cost_per_1k || 0);
     const costImages = images * (price.image_cost || 0);
     const costVoice = voice * (price.voice_cost_per_minute || 0);
@@ -848,10 +928,12 @@ export class AdminAdapter {
 
   // User Roles
   async getUserRole(guildId: string, userId: string): Promise<UserRole | null> {
-    const result = await this.pool.query(
-      'SELECT * FROM user_roles WHERE guild_id = $1 AND user_id = $2',
-      [guildId, userId]
-    );
+    const query = {
+      text: 'SELECT * FROM user_roles WHERE guild_id = $1 AND user_id = $2',
+      values: [guildId, userId],
+      query_timeout: PERMISSIONS_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query(query);
 
     if (result.rows.length === 0) return null;
 
@@ -1336,30 +1418,112 @@ export class AdminAdapter {
     resource: QuotaUsageResource;
     requestedAmount: number;
     minimumAmount: number;
+    signal?: AbortSignal;
   }): Promise<QuotaReservationRow> {
-    const result = await this.pool.query(
-      `SELECT * FROM reserve_quota_usage($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        params.idempotencyKey,
-        params.guildId,
-        params.userId,
-        params.roleTier,
-        params.resource,
-        params.requestedAmount,
-        params.minimumAmount
-      ]
-    );
-
-    if (!result.rows[0]) {
-      throw new Error('Quota reservation returned no result');
+    params.signal?.throwIfAborted();
+    const client = await this.pool.connect();
+    const controlTimeout = { query_timeout: QUOTA_QUERY_TIMEOUT_MS };
+    let transactionStarted = false;
+    let discardClient = false;
+    let committing: QuotaReservationRow | undefined;
+    let released = false;
+    try {
+      params.signal?.throwIfAborted();
+      await client.query({ text: 'BEGIN', ...controlTimeout });
+      transactionStarted = true;
+      await client.query({
+        text: `SELECT set_config('statement_timeout', $1, true),
+                      set_config('idle_in_transaction_session_timeout', $2, true)`,
+        values: [String(QUOTA_QUERY_TIMEOUT_MS), String(QUOTA_QUERY_TIMEOUT_MS + 1_000)],
+        ...controlTimeout
+      });
+      // The SELECT remains inside a transaction. A missing reply cannot commit it.
+      const reserve = {
+        text: 'SELECT * FROM public.reserve_quota_usage($1, $2, $3, $4, $5, $6, $7)',
+        query_timeout: QUOTA_QUERY_TIMEOUT_MS + 1_000,
+        values: [
+          params.idempotencyKey,
+          params.guildId,
+          params.userId,
+          params.roleTier,
+          params.resource,
+          params.requestedAmount,
+          params.minimumAmount
+        ]
+      };
+      params.signal?.throwIfAborted();
+      const result = await client.query(reserve);
+      // A shutdown that interrupts the reservation query rolls the write back.
+      params.signal?.throwIfAborted();
+      if (!result.rows[0]) throw new Error('Quota reservation returned no result');
+      committing = mapQuotaReservationRow(result.rows[0]);
+      await client.query({ text: 'COMMIT', ...controlTimeout });
+      return committing;
+    } catch (error) {
+      if (committing) {
+        discardClient = true;
+      } else if (transactionStarted) {
+        try {
+          await client.query({ text: 'ROLLBACK', ...controlTimeout });
+        } catch {
+          discardClient = true;
+        }
+      } else {
+        discardClient = true;
+      }
+      if (committing?.allowed && committing.status === 'reserved') {
+        // The server may have committed even though its reply was lost.
+        client.release(true);
+        released = true;
+        await this.releaseUnconfirmedAdmission(params.idempotencyKey);
+      }
+      throw error;
+    } finally {
+      if (!released) client.release(discardClient);
     }
-    return mapQuotaReservationRow(result.rows[0]);
   }
 
-  async markQuotaUsageAttempted(idempotencyKey: string): Promise<QuotaReservationLifecycleRow> {
-    const result = await this.pool.query(`SELECT * FROM mark_quota_usage_attempted($1)`, [
-      idempotencyKey
-    ]);
+  private async releaseUnconfirmedAdmission(idempotencyKey: string): Promise<void> {
+    const query = {
+      text: 'SELECT public.release_unconfirmed_quota_admission($1) AS released',
+      values: [idempotencyKey],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    try {
+      const result = await this.queryQuotaBeforeDeadline(query, QUOTA_QUERY_TIMEOUT_MS);
+      if (result.rows[0]?.released) return;
+      throw new Error('Quota release did not confirm the reservation');
+    } catch (error) {
+      logger.warn('Unconfirmed quota admission requires expiry reconciliation', {
+        reservationKeyHash: createHash('sha256').update(idempotencyKey).digest('hex'),
+        errorType: error instanceof Error ? error.name : 'unknown'
+      });
+    }
+  }
+
+  async cancelUndispatchedQuotaUsage(idempotencyKey: string): Promise<void> {
+    const query = {
+      text: 'SELECT public.cancel_undispatched_quota_usage($1) AS released',
+      values: [idempotencyKey],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query<{ released: boolean }>(query);
+    if (!result.rows[0]?.released)
+      throw new Error('Could not confirm undispatched quota cancellation');
+  }
+
+  async markQuotaUsageAttempted(
+    idempotencyKey: string,
+    journaled = false
+  ): Promise<QuotaReservationLifecycleRow> {
+    const query = {
+      text: journaled
+        ? 'SELECT * FROM public.mark_journaled_provider_quota_attempted($1)'
+        : 'SELECT * FROM mark_quota_usage_attempted($1)',
+      values: [idempotencyKey],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query(query);
     if (!result.rows[0]) {
       throw new Error('Quota attempt transition returned no result');
     }
@@ -1368,23 +1532,166 @@ export class AdminAdapter {
 
   async commitQuotaUsage(
     idempotencyKey: string,
-    actualAmount: number
+    actualAmount: number,
+    queryTimeoutMs = QUOTA_QUERY_TIMEOUT_MS,
+    totalTimeoutMs?: number
   ): Promise<QuotaReservationLifecycleRow> {
-    const result = await this.pool.query(`SELECT * FROM commit_quota_usage($1, $2)`, [
-      idempotencyKey,
-      actualAmount
-    ]);
+    const text = 'SELECT * FROM commit_quota_usage($1, $2)';
+    const values = [idempotencyKey, actualAmount];
+    // On read timeout pg-pool removes the checked-out connection.
+    const query = { text, values, query_timeout: queryTimeoutMs };
+    const result =
+      totalTimeoutMs === undefined
+        ? await this.pool.query(query)
+        : await this.queryQuotaBeforeDeadline(query, totalTimeoutMs);
     if (!result.rows[0]) {
       throw new Error('Quota commit returned no result');
     }
     return mapQuotaLifecycleRow(result.rows[0]);
   }
 
-  async recordQuotaUsageActual(idempotencyKey: string, actualAmount: number): Promise<void> {
-    const result = await this.pool.query(
-      `SELECT record_quota_usage_actual($1, $2) AS actual_amount`,
-      [idempotencyKey, actualAmount]
+  private async queryQuotaBeforeDeadline(
+    query: { text: string; values: (string | number)[]; query_timeout: number },
+    timeoutMs: number
+  ) {
+    const deadline = performance.now() + timeoutMs;
+    const connection = this.pool.connect();
+    const expired = Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () => expired.reject(new Error('Quota connection timed out')),
+      timeoutMs
     );
+    let client;
+    try {
+      client = await Promise.race([connection, expired.promise]);
+    } catch (error) {
+      // A pending pool checkout cannot be canceled. Release it without querying
+      // when it eventually completes.
+      void connection.then(
+        lateClient => lateClient.release(),
+        () => {}
+      );
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    let failed = true;
+    try {
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) throw new Error('Quota connection timed out');
+      const boundedQuery = { ...query, query_timeout: Math.min(remaining, query.query_timeout) };
+      const result = await client.query(boundedQuery);
+      failed = false;
+      return result;
+    } finally {
+      client.release(failed);
+    }
+  }
+
+  async getVoiceQuotaDatabaseId(): Promise<string> {
+    const query = {
+      text: 'SELECT database_id FROM public.voice_quota_database_identity WHERE singleton',
+      query_timeout: 5_000
+    };
+    const result = await this.pool.query<{ database_id: string }>(query);
+    const id = result.rows[0]?.database_id;
+    if (!id) throw new Error('Voice quota database identity is missing');
+    return id;
+  }
+
+  async getQuotaKeysForGuild(guildId: string, keys: string[]): Promise<Set<string>> {
+    const query = {
+      text: `SELECT idempotency_key FROM public.quota_usage_reservations
+             WHERE guild_id = $1 AND idempotency_key = ANY($2::text[])`,
+      values: [guildId, keys],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query<{ idempotency_key: string }>(query);
+    return new Set(result.rows.map(row => row.idempotency_key));
+  }
+
+  async recoverVoiceQuotaStart(key: string, fallback: number): Promise<boolean> {
+    const query = {
+      text: 'SELECT public.recover_voice_quota_start($1, $2) AS settled',
+      values: [key, fallback],
+      query_timeout: 5_000
+    };
+    const result = await this.pool.query<{ settled: boolean }>(query);
+    return result.rows[0]?.settled === true;
+  }
+
+  async getVoiceQuotaReservation(key: string): Promise<{
+    status: QuotaReservationLifecycleRow['status'];
+    actualAmount: number | null;
+  } | null> {
+    const query = {
+      text: `SELECT status, actual_amount FROM public.quota_usage_reservations
+             WHERE idempotency_key = $1 AND resource = 'voice_minutes'`,
+      values: [key],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query<{
+      status: QuotaReservationLifecycleRow['status'];
+      actual_amount: number | null;
+    }>(query);
+    const row = result.rows[0];
+    return row ? { status: row.status, actualAmount: row.actual_amount } : null;
+  }
+
+  async recoverUnstartedProviderQuota(key: string): Promise<boolean> {
+    const query = {
+      text: 'SELECT public.recover_unstarted_provider_quota($1) AS settled',
+      values: [key],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query<{ settled: boolean }>(query);
+    return result.rows[0]?.settled === true;
+  }
+
+  async settleAuthorizedProviderQuota(
+    key: string
+  ): Promise<
+    'settled' | 'pending' | 'unverified_image' | 'unverified_provider' | 'unexpected_resource'
+  > {
+    const query = {
+      text: `SELECT status, resource, reported_actual_amount,
+                    expires_at <= NOW() AS expired
+               FROM public.quota_usage_reservations WHERE idempotency_key = $1`,
+      values: [key],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query<{
+      status: QuotaReservationLifecycleRow['status'];
+      resource: QuotaUsageResource;
+      reported_actual_amount: number | null;
+      expired: boolean;
+    }>(query);
+    const reservation = result.rows[0];
+    // A scoped login cannot distinguish an unreadable reservation from an absent one.
+    if (!reservation) return 'pending';
+    if (reservation.status === 'released' || reservation.status === 'committed') return 'settled';
+    if (!reservation.expired || reservation.status !== 'attempted') return 'pending';
+    if (reservation.resource === 'voice_minutes') return 'unexpected_resource';
+    // A terminal SQLite measurement can arrive during this query or a lease handoff.
+    if (reservation.reported_actual_amount === null)
+      return reservation.resource === 'images' ? 'unverified_image' : 'unverified_provider';
+    const settlement = await this.commitQuotaUsage(key, reservation.reported_actual_amount);
+    if (
+      settlement.status !== 'committed' ||
+      settlement.actualAmount !== reservation.reported_actual_amount
+    )
+      throw new Error('Authorized provider quota did not settle');
+    return 'settled';
+  }
+
+  async recordQuotaUsageActual(idempotencyKey: string, actualAmount: number): Promise<void> {
+    const query = {
+      text: 'SELECT record_quota_usage_actual($1, $2) AS actual_amount',
+      values: [idempotencyKey, actualAmount],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query(query);
     if (asFiniteQuotaNumber(result.rows[0]?.actual_amount, -1) !== actualAmount) {
       throw new Error('Quota actual-usage transition returned an unexpected amount');
     }
@@ -1392,33 +1699,100 @@ export class AdminAdapter {
 
   async releaseQuotaUsage(
     idempotencyKey: string,
-    reason: string
+    reason: string,
+    totalTimeoutMs?: number
   ): Promise<QuotaReservationLifecycleRow> {
-    const result = await this.pool.query(`SELECT * FROM release_quota_usage($1, $2)`, [
-      idempotencyKey,
-      reason
-    ]);
+    const query = {
+      text: 'SELECT * FROM release_quota_usage($1, $2)',
+      values: [idempotencyKey, reason],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result =
+      totalTimeoutMs === undefined
+        ? await this.pool.query(query)
+        : await this.queryQuotaBeforeDeadline(query, totalTimeoutMs);
     if (!result.rows[0]) {
       throw new Error('Quota release returned no result');
     }
     return mapQuotaLifecycleRow(result.rows[0]);
   }
 
-  async reconcileQuotaUsageReservations(limit = 100): Promise<{
+  async releaseRejectedImageQuotaUsage(
+    idempotencyKey: string,
+    guildId: string,
+    userId: string,
+    evidence: { status: 400 | 404; code: 'model_not_found'; requestId: string }
+  ): Promise<QuotaReservationLifecycleRow> {
+    const query = {
+      text: 'SELECT * FROM release_rejected_image_quota_usage($1, $2, $3, $4, $5, $6)',
+      values: [idempotencyKey, guildId, userId, evidence.status, evidence.code, evidence.requestId],
+      query_timeout: QUOTA_QUERY_TIMEOUT_MS
+    };
+    const result = await this.pool.query(query);
+    if (!result.rows[0]) throw new Error('Rejected image quota release returned no result');
+    return mapQuotaLifecycleRow(result.rows[0]);
+  }
+
+  async reconcileQuotaUsageReservations(
+    limit = 100,
+    scope?: { guildId?: string; after?: QuotaReconciliationCursor }
+  ): Promise<{
     released: number;
     committed: number;
     processed: number;
     failed: number;
+    cursor?: QuotaReconciliationCursor;
   }> {
-    const result = await this.pool.query(`SELECT * FROM reconcile_expired_quota_reservations($1)`, [
-      limit
-    ]);
+    const query = {
+      text: 'SELECT * FROM public.reconcile_expired_quota_reservation_page($1, $2, $3, $4)',
+      values: [
+        limit,
+        scope?.guildId ?? null,
+        scope?.after?.expiry ?? null,
+        scope?.after?.key ?? null
+      ],
+      query_timeout: 15_000
+    };
+    const result = await this.pool.query(query);
     const row = result.rows[0] ?? {};
     return {
       released: asFiniteQuotaNumber(row.released),
       committed: asFiniteQuotaNumber(row.committed),
       processed: asFiniteQuotaNumber(row.processed),
-      failed: asFiniteQuotaNumber(row.failed)
+      failed: asFiniteQuotaNumber(row.failed),
+      ...(typeof row.next_expiry === 'string' && typeof row.next_key === 'string'
+        ? { cursor: { expiry: row.next_expiry, key: row.next_key } }
+        : {})
+    };
+  }
+
+  async getQuotaReservationBacklog(guildId?: string): Promise<{
+    reserved: number;
+    attempted: number;
+    staleAttempted: number;
+    oldestAttemptedSeconds: number;
+  }> {
+    const query = {
+      text: `
+      SELECT
+        count(*) FILTER (WHERE status = 'reserved') AS reserved,
+        count(*) FILTER (WHERE status = 'attempted') AS attempted,
+        count(*) FILTER (WHERE status = 'attempted' AND expires_at <= NOW()) AS stale_attempted,
+        COALESCE(max(EXTRACT(EPOCH FROM NOW() - attempted_at))
+          FILTER (WHERE status = 'attempted'), 0) AS oldest_attempted_seconds
+      FROM public.quota_usage_reservations
+      WHERE status IN ('reserved', 'attempted') AND ($1::text IS NULL OR guild_id = $1)
+      `,
+      values: [guildId ?? null],
+      query_timeout: 5_000
+    };
+    const result = await this.pool.query(query);
+    const row = result.rows[0] ?? {};
+    return {
+      reserved: asFiniteQuotaNumber(row.reserved),
+      attempted: asFiniteQuotaNumber(row.attempted),
+      staleAttempted: asFiniteQuotaNumber(row.stale_attempted),
+      oldestAttemptedSeconds: asFiniteQuotaNumber(row.oldest_attempted_seconds)
     };
   }
 

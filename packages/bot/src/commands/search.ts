@@ -1,3 +1,4 @@
+import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
 import { GuildMember, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
 import { logger, RateLimiter, type WebSearchResponse } from '@silo/core';
@@ -15,7 +16,11 @@ const RELEASE_NOTES_LIMITATION =
   'Search found overview pages, but no direct release-notes page. Here are the available sources.';
 
 // Only provider-supplied citations qualify an answer for publication.
-export function formatSearchAnswer(response: WebSearchResponse, query = ''): string | null {
+export function formatSearchAnswer(
+  response: WebSearchResponse,
+  query = '',
+  maxCharacters = 2000
+): string | null {
   let answer = sanitizeAssistantOutput(response.content);
   if (!answer || REFUSAL_PREFIX.test(answer)) return null;
   const urls = new Set<string>();
@@ -51,7 +56,8 @@ export function formatSearchAnswer(response: WebSearchResponse, query = ''): str
     answer = RELEASE_NOTES_LIMITATION;
   }
   const sources = `\n\nSources:\n${[...urls].join('\n')}`;
-  const room = 2000 - sources.length;
+  const room = maxCharacters - sources.length;
+  if (room < 2) return null;
   return sanitizeAssistantOutput(
     `${answer.length > room ? answer.slice(0, room - 1) + '…' : answer}${sources}`
   );
@@ -95,13 +101,13 @@ export class SearchCommand {
         .setMinLength(1)
         .setMaxLength(2000)
     );
-  private readonly limiter = new RateLimiter(1);
 
   constructor(
     private registry: ProviderRegistry,
     private quota: QuotaMiddleware,
     private permissions: PermissionManager,
-    private shutdownSignal?: AbortSignal
+    private shutdownSignal?: AbortSignal,
+    private readonly limiter = new RateLimiter(1)
   ) {}
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -114,10 +120,7 @@ export class SearchCommand {
     let usageKnown = true;
     let sourceLimitDisclosed = false;
     const startedAt = Date.now();
-    const signal = AbortSignal.any([
-      AbortSignal.timeout(30_000),
-      ...(this.shutdownSignal ? [this.shutdownSignal] : [])
-    ]);
+    const signal = createTimedAbortSignal(30_000, this.shutdownSignal);
     let cancellationReply: Promise<unknown> | undefined;
     const onAbort = () => {
       if (deliveryAttempted) return;
@@ -181,6 +184,7 @@ export class SearchCommand {
             member: interaction.member,
             usageType: 'text_tokens',
             requestedAmount: 1200 * providers.length,
+            signal,
             beforeAttempt: async () => {
               signal.throwIfAborted();
               const moderation = await moderateCommandPrompt({

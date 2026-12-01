@@ -48,6 +48,7 @@ export interface AnalyticsEvent {
   provider?: string;
   model?: string;
   inputTokens?: number;
+  imageInputTokens?: number;
   outputTokens?: number;
   tokensUsed?: number;
   durationMs?: number;

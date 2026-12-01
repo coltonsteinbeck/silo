@@ -35,24 +35,51 @@ export function detectMildProfanity(content: string): string[] {
   return [...matches];
 }
 
-export function sanitizeAssistantProfanity(content: string): {
+function scrubOutsideUrls(content: string, scrub: (prose: string) => string): string {
+  const urls = /https?:\/\//gi;
+  const parts: string[] = [];
+  let cursor = 0;
+  let scheme: RegExpExecArray | null;
+  while ((scheme = urls.exec(content))) {
+    let end = urls.lastIndex;
+    let depth = 0;
+    for (; end < content.length; end += 1) {
+      const character = content[end]!;
+      if (/[\s<>"`]/u.test(character) || (character === ')' && depth === 0)) break;
+      if (character === '(') depth += 1;
+      if (character === ')') depth -= 1;
+    }
+    if (end === urls.lastIndex) continue;
+    parts.push(scrub(content.slice(cursor, scheme.index)), content.slice(scheme.index, end));
+    cursor = end;
+    urls.lastIndex = end;
+  }
+  parts.push(scrub(content.slice(cursor)));
+  return parts.join('');
+}
+
+export function sanitizeAssistantProfanity(
+  content: string,
+  options?: { preserveUrls?: boolean }
+): {
   sanitized: string;
   changed: boolean;
   matchedTerms: string[];
 } {
-  let sanitized = content;
   const matchedTerms: string[] = [];
-
-  for (const { term, testPattern, replacePattern } of TERM_PATTERNS) {
-    if (testPattern.test(sanitized)) {
-      const count = (sanitized.match(new RegExp(replacePattern.source, replacePattern.flags)) || [])
-        .length;
-      for (let index = 0; index < count; index += 1) {
-        matchedTerms.push(term);
+  const scrub = (text: string) => {
+    let sanitized = text;
+    for (const { term, testPattern, replacePattern } of TERM_PATTERNS) {
+      if (testPattern.test(sanitized)) {
+        sanitized = sanitized.replace(replacePattern, () => {
+          matchedTerms.push(term);
+          return '***';
+        });
       }
-      sanitized = sanitized.replace(new RegExp(replacePattern.source, replacePattern.flags), '***');
     }
-  }
+    return sanitized;
+  };
+  const sanitized = options?.preserveUrls ? scrubOutsideUrls(content, scrub) : scrub(content);
 
   return {
     sanitized,

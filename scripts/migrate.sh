@@ -255,19 +255,86 @@ SQL
 
 apply_migration_with_tracking() {
     local db_url="$1"
-    local migration_file="$2"
+    shift
+    local migration_file
     local filename
+    local acl_phase
+    local acl_capture
+    local acl_provenance
+    local migration_sql
+    local -a sources=() filenames=()
+    local grantors_capture="$SCRIPT_DIR/../supabase/migrations/20261130221000_record_voice_provider_quota_grantors.sql"
 
-    filename=$(basename "$migration_file")
+    for migration_file in "$@"; do
+        filename=$(basename "$migration_file")
+        filenames+=("$filename")
+        acl_phase=''
+        acl_provenance=''
+        acl_capture="$SCRIPT_DIR/../supabase/migrations/20261130190000_record_quota_acl_grantors.sql"
+        case "$filename" in
+            20261129192000_allow_backend_quota_identity_read.sql)
+                acl_phase='voice'
+                acl_capture="$SCRIPT_DIR/../supabase/migrations/20261130170600_record_voice_quota_acl_roles.sql"
+                acl_provenance="$grantors_capture"
+                ;;
+            20261129235900_confirm_quota_recovery.sql) acl_phase='schema' ;;
+            20261130123000_grant_backend_provider_quota_recovery.sql)
+                acl_phase='provider'
+                acl_capture="$SCRIPT_DIR/../supabase/migrations/20261130160200_record_quota_acl_provenance.sql"
+                acl_provenance="$grantors_capture"
+                ;;
+            20261130160000_grant_backend_image_rejection_recovery.sql)
+                acl_phase='image'
+                acl_capture="$grantors_capture"
+                acl_provenance="$SCRIPT_DIR/../supabase/migrations/20261130231100_record_image_rejection_grantors.sql"
+                ;;
+            20261130145900_scope_quota_receipt_visibility.sql) acl_phase='receipt' ;;
+        esac
+        if [ -n "$acl_phase" ]; then
+            sources+=(-c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-before'" -f "$acl_capture")
+        fi
+        if [ -n "$acl_provenance" ]; then
+            sources+=(-f "$acl_provenance")
+        fi
+        if [ "$filename" = '20261129180106_validate_image_rejection_evidence.sql' ]; then
+            # Preserve the applied file while allowing a receipt table restored in a different column order.
+            migration_sql=$(sed 's/^INSERT INTO app_private\.image_rejection_reason_rewrite_receipts$/& (idempotency_key, reservation_created_at)/' "$migration_file")
+            sources+=(-c "$migration_sql")
+        else
+            sources+=(-f "$migration_file")
+        fi
+        if [ "$acl_phase" = 'voice' ]; then
+            # Retire the historical table-wide policies before this ACL replay commits.
+            sources+=(-f "$SCRIPT_DIR/../supabase/migrations/20261130125800_keep_quota_reservations_guild_scoped.sql")
+        fi
+        if [ -n "$acl_phase" ]; then
+            sources+=(-c "SET LOCAL silo.quota_acl_capture = '${acl_phase}-after'" -f "$acl_capture")
+        fi
+        if [ -n "$acl_provenance" ]; then
+            sources+=(-f "$acl_provenance")
+        fi
+    done
 
     psql "$db_url" -v ON_ERROR_STOP=1 --single-transaction \
-        -v mig_filename="$filename" \
-        -f "$migration_file" \
+        -v mig_filenames="$(printf '%s\n' "${filenames[@]}")" \
+        "${sources[@]}" \
         -f - <<'SQL'
 INSERT INTO public.schema_migrations (filename)
-VALUES (:'mig_filename')
+SELECT string_to_table(:'mig_filenames', E'\n')
 ON CONFLICT (filename) DO NOTHING;
 SQL
+}
+
+quota_migration_companions() {
+    case "$1" in
+        20261129180106_validate_image_rejection_evidence.sql)
+            printf '%s\n' '20261129235900_confirm_quota_recovery.sql' \
+                '20261130145900_scope_quota_receipt_visibility.sql'
+            ;;
+        20261129235900_confirm_quota_recovery.sql)
+            printf '%s\n' '20261130145900_scope_quota_receipt_visibility.sql'
+            ;;
+    esac
 }
 
 migration_is_applied() {
@@ -459,9 +526,82 @@ if [ ${#PENDING_FILES[@]} -eq 0 ]; then
     exit 0
 fi
 
+assert_quota_replay_safe() {
+    local filename="$1"
+    local successor
+    local -a successors
+    case "$filename" in
+        027_atomic_quota_reservations.sql)
+            successors=(
+                20261129235900_confirm_quota_recovery.sql
+                20261130130000_lock_quota_guild_before_user.sql
+                20261130160100_lock_quota_guild_before_attempt.sql
+                20261130220500_skip_locked_quota_reservations.sql
+            )
+            ;;
+        20261127082110_recover_voice_quota_starts.sql)
+            successors=(
+                20261130145800_preserve_quota_recovery_lock_order.sql
+                20261130185500_reconcile_only_measured_voice_quota.sql
+            )
+            ;;
+        20261125234019_settle_rejected_image_reservations.sql)
+            successors=(20261130145800_preserve_quota_recovery_lock_order.sql 20261130220500_skip_locked_quota_reservations.sql)
+            ;;
+        20261126202219_preserve_measured_voice_quota.sql)
+            successors=(20261130220500_skip_locked_quota_reservations.sql)
+            ;;
+        20261129164803_guard_journaled_provider_quota_attempts.sql)
+            successors=(
+                20261129235900_confirm_quota_recovery.sql
+                20261130120000_preserve_quota_reservation_scope.sql
+                20261130125900_confirm_journaled_provider_release.sql
+                20261130170500_page_quota_expiry_reconciliation.sql
+                20261130195500_resolve_abandoned_quota_without_estimates.sql
+                20261130220500_skip_locked_quota_reservations.sql
+            )
+            ;;
+        20261129235900_confirm_quota_recovery.sql)
+            successors=(
+                20261130120000_preserve_quota_reservation_scope.sql
+                20261130145900_scope_quota_receipt_visibility.sql
+                20261130220500_skip_locked_quota_reservations.sql
+            )
+            ;;
+        20261130120000_preserve_quota_reservation_scope.sql|20261130170500_page_quota_expiry_reconciliation.sql)
+            successors=(20261130220500_skip_locked_quota_reservations.sql)
+            ;;
+        20261130123000_grant_backend_provider_quota_recovery.sql)
+            successors=(20261130160200_record_quota_acl_provenance.sql)
+            ;;
+        *) return ;;
+    esac
+
+    for successor in "${successors[@]}"; do
+        if migration_is_applied "$successor" "$APPLIED_KEYS"; then
+            printf 'Cannot replay quota migration %s while %s is still tracked\n' "$filename" "$successor" >&2
+            return 1
+        fi
+    done
+}
+
 for migration in "${PENDING_FILES[@]}"; do
-    echo "Applying $(basename "$migration")..."
-    apply_migration_with_tracking "$DB_URL" "$migration"
+    assert_quota_replay_safe "$(basename "$migration")"
+done
+
+for migration in "${PENDING_FILES[@]}"; do
+    if migration_is_applied "$migration" "$APPLIED_KEYS"; then continue; fi
+    batch=("$migration")
+    while IFS= read -r companion; do
+        if ! migration_is_applied "$companion" "$APPLIED_KEYS"; then
+            batch+=("$(dirname "$migration")/$companion")
+        fi
+    done < <(quota_migration_companions "$(basename "$migration")")
+    for source in "${batch[@]}"; do
+        echo "Applying $(basename "$source")..."
+    done
+    apply_migration_with_tracking "$DB_URL" "${batch[@]}"
+    APPLIED_KEYS+=$'\n'"$(printf '%s\n' "${batch[@]##*/}")"
 done
 
 echo "Migrations complete"

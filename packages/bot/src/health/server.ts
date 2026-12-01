@@ -8,6 +8,7 @@ import { Client, TextChannel } from 'discord.js';
 import { PostgresAdapter } from '../database/postgres';
 import { AdminAdapter } from '../database/admin-adapter';
 import { logger } from '@silo/core';
+import { withLangfuseRootTrace } from '../telemetry/langfuse-client';
 
 interface HealthStatus {
   status: 'healthy' | 'unhealthy';
@@ -31,6 +32,7 @@ export class HealthServer {
   private healthchecksUrl: string | null = null;
   private pingInterval: Timer | null = null;
   private discordNotifyInterval: Timer | null = null;
+  private resourceSampleInterval: Timer | null = null;
   private adminDb: AdminAdapter | null = null;
   private startTime = Date.now();
   private lastHealthchecksStatus: 'healthy' | 'unhealthy' | null = null;
@@ -42,12 +44,17 @@ export class HealthServer {
   private readonly healthchecksStartupGraceMs = 3 * 60_000;
   private readonly healthchecksFailureThreshold = 3;
   private readonly healthchecksRequestTimeoutMs = 5_000;
+  private readonly resourceSampleIntervalMs = 5 * 60_000;
 
   constructor(
     private client: Client,
     private db: PostgresAdapter,
     private port: number = 3000,
-    private readonly hasLeaderLease: () => boolean = () => false
+    private readonly hasLeaderLease: () => boolean = () => false,
+    private readonly hasCompletedStartup: () => boolean = () => true,
+    private readonly discordNotificationsEnabled = true,
+    private readonly alertGuildId?: string,
+    private readonly shutdownSignal?: AbortSignal
   ) {
     // Support both HEALTHCHECKS_URL and HEALTH_CHECK_SECRET for healthcheck.io URL
     this.healthchecksUrl = process.env.HEALTHCHECKS_URL || process.env.HEALTH_CHECK_SECRET || null;
@@ -97,13 +104,23 @@ export class HealthServer {
     }
 
     // Start Discord channel health notifications
-    this.startDiscordHealthNotifications();
+    if (this.discordNotificationsEnabled) this.startDiscordHealthNotifications();
+
+    this.recordRuntimeResources();
+    this.resourceSampleInterval = setInterval(
+      () => this.recordRuntimeResources(),
+      this.resourceSampleIntervalMs
+    );
 
     // Note: Graceful shutdown (SIGTERM/SIGINT) is handled in index.ts
     // which calls healthServer.stop() for proper cleanup
   }
 
   async stop(): Promise<void> {
+    if (this.resourceSampleInterval) {
+      clearInterval(this.resourceSampleInterval);
+      this.resourceSampleInterval = null;
+    }
     if (this.pingInterval) {
       clearInterval(this.pingInterval);
       this.pingInterval = null;
@@ -119,18 +136,38 @@ export class HealthServer {
       this.server = null;
       logger.info('Health server stopped');
     }
+  }
 
-    // Notify Discord channels of shutdown
-    await this.notifyDiscordChannels('shutdown');
+  async notifyShutdown(signal: AbortSignal): Promise<void> {
+    if (this.discordNotificationsEnabled) await this.notifyDiscordChannels('shutdown', signal);
+  }
+
+  private recordRuntimeResources(): void {
+    const memory = process.memoryUsage();
+    const sample = {
+      bunVersion: Bun.version,
+      uptimeSeconds: Math.floor(process.uptime()),
+      rssBytes: memory.rss,
+      heapUsedBytes: memory.heapUsed,
+      externalBytes: memory.external,
+      poolTotal: this.db.pool.totalCount,
+      poolIdle: this.db.pool.idleCount,
+      poolWaiting: this.db.pool.waitingCount
+    };
+    logger.info('Runtime resource sample', sample);
+    void withLangfuseRootTrace(
+      {
+        name: 'runtime.resource.sample',
+        traceName: 'runtime.resource.sample',
+        metadata: sample,
+        tags: ['runtime']
+      },
+      async () => undefined
+    ).catch(error => logger.debug('Runtime resource trace failed', error));
   }
 
   private async getHealthStatus(): Promise<HealthStatus> {
     const uptime = Date.now() - this.startTime;
-
-    // Check Discord client
-    const discordReady = this.client.isReady();
-    const ping = discordReady ? this.client.ws.ping : -1;
-    const guilds = discordReady ? this.client.guilds.cache.size : 0;
 
     // Check database
     let dbConnected = false;
@@ -143,6 +180,9 @@ export class HealthServer {
       logger.error('Database health check failed:', error);
     }
 
+    const discordReady = this.client.isReady() && this.hasCompletedStartup();
+    const ping = discordReady ? this.client.ws.ping : -1;
+    const guilds = discordReady ? this.client.guilds.cache.size : 0;
     const leaderHeld = this.hasLeaderLease();
     const isHealthy = discordReady && dbConnected && leaderHeld;
 
@@ -316,13 +356,16 @@ export class HealthServer {
   }
 
   private async runDiscordHealthNotificationCheck(): Promise<void> {
+    const signal = this.shutdownSignal;
+    if (signal?.aborted) return;
     const health = await this.getHealthStatus();
+    if (signal?.aborted) return;
 
     if (health.status === 'healthy') {
       this.discordConsecutiveUnhealthyChecks = 0;
 
       if (this.discordOutageAlerted) {
-        await this.notifyDiscordChannels('healthy');
+        await this.notifyDiscordChannels('healthy', signal);
         this.discordOutageAlerted = false;
       }
 
@@ -341,35 +384,48 @@ export class HealthServer {
       return;
     }
 
-    await this.notifyDiscordChannels('unhealthy');
+    await this.notifyDiscordChannels('unhealthy', signal);
     this.discordOutageAlerted = true;
   }
 
   /**
    * Send health status to all configured alert channels
    */
-  private async notifyDiscordChannels(status: 'healthy' | 'unhealthy' | 'shutdown'): Promise<void> {
-    if (!this.client.isReady() || !this.adminDb) return;
+  private async notifyDiscordChannels(
+    status: 'healthy' | 'unhealthy' | 'shutdown',
+    signal?: AbortSignal
+  ): Promise<void> {
+    const adminDb = this.adminDb;
+    if (signal?.aborted || !this.client.isReady() || !adminDb) return;
+    const guilds = [...this.client.guilds.cache].filter(
+      ([guildId]) => !this.alertGuildId || guildId === this.alertGuildId
+    );
+    let next = 0;
+    const notify = async () => {
+      while (!signal?.aborted && next < guilds.length) {
+        const [guildId, guild] = guilds[next++]!;
+        try {
+          const alertChannelId = await adminDb.getAlertsChannel(guildId);
+          if (signal?.aborted) return;
+          if (!alertChannelId) continue;
 
-    const guilds = this.client.guilds.cache;
+          const channel = await guild.channels.fetch(alertChannelId);
+          if (signal?.aborted) return;
+          if (!channel || !(channel instanceof TextChannel)) continue;
 
-    for (const [guildId, guild] of guilds) {
-      try {
-        const alertChannelId = await this.adminDb.getAlertsChannel(guildId);
-        if (!alertChannelId) continue;
+          const health = await this.getHealthStatus();
+          if (signal?.aborted) return;
+          const embed = this.createHealthEmbed(status, health);
 
-        const channel = await guild.channels.fetch(alertChannelId);
-        if (!channel || !(channel instanceof TextChannel)) continue;
-
-        const health = await this.getHealthStatus();
-        const embed = this.createHealthEmbed(status, health);
-
-        await channel.send({ embeds: [embed] });
-        logger.debug(`Sent health notification to ${guild.name}`);
-      } catch (error) {
-        logger.error(`Failed to send health notification to guild ${guildId}:`, error);
+          await channel.send({ embeds: [embed] });
+          logger.debug(`Sent health notification to ${guild.name}`);
+        } catch (error) {
+          logger.error(`Failed to send health notification to guild ${guildId}:`, error);
+        }
       }
-    }
+    };
+    const workers = Math.min(guilds.length, status === 'shutdown' ? 4 : 1);
+    await Promise.all(Array.from({ length: workers }, notify));
   }
 
   /**

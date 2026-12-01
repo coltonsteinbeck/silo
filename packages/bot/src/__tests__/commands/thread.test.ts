@@ -5,7 +5,7 @@
  */
 
 import { describe, test, expect, mock, beforeEach, afterEach, spyOn } from 'bun:test';
-import { GuildMember } from 'discord.js';
+import { GuildMember, PermissionFlagsBits, PermissionsBitField } from 'discord.js';
 import {
   createMockInteraction as createBaseInteraction,
   createMockDatabaseAdapter
@@ -17,6 +17,7 @@ function createMockInteraction(options?: Parameters<typeof createBaseInteraction
   const interaction = createBaseInteraction(options);
   Object.assign(interaction, {
     id: 'interaction',
+    memberPermissions: { has: () => true },
     member: Object.assign(Object.create(GuildMember.prototype), {
       user: interaction.user,
       guild: { id: interaction.guildId }
@@ -84,6 +85,54 @@ describe('ThreadCommand', () => {
   });
 
   describe('execute', () => {
+    test.each([{ has: () => false }, null])(
+      'denies thread creation before reading context with %p permissions',
+      async memberPermissions => {
+        mockDb.getPromptContext = mock(async () => ({ messages: [] }));
+        const startThread = mock(async () => {});
+        const interaction = Object.assign(createMockInteraction(), {
+          channel: { type: 0, threads: { create: startThread } },
+          memberPermissions
+        });
+
+        await command.execute(interaction as any);
+
+        expect(interaction.editReply).toHaveBeenCalledWith(
+          'You need permission to create public threads in this channel.'
+        );
+        expect(mockDb.getPromptContext).not.toHaveBeenCalled();
+        expect(startThread).not.toHaveBeenCalled();
+      }
+    );
+
+    test('cannot create a thread when channel visibility is revoked during context lookup', async () => {
+      let canCreate = true;
+      const createThread = mock();
+      mockDb.getPromptContext = mock(async () => {
+        canCreate = false;
+        return { messages: [] };
+      });
+      const interaction = Object.assign(createMockInteraction(), {
+        channel: {
+          type: 0,
+          permissionsFor: () =>
+            new PermissionsBitField([
+              PermissionFlagsBits.CreatePublicThreads,
+              ...(canCreate ? [PermissionFlagsBits.ViewChannel] : [])
+            ]),
+          threads: { create: createThread }
+        }
+      });
+
+      await command.execute(interaction as never);
+
+      expect(mockDb.getPromptContext).toHaveBeenCalled();
+      expect(createThread).not.toHaveBeenCalled();
+      expect(interaction.editReply).toHaveBeenCalledWith(
+        'You need permission to create public threads in this channel.'
+      );
+    });
+
     test('handles missing channel', async () => {
       const interaction = createMockInteraction({
         guildId: undefined
@@ -103,6 +152,7 @@ describe('ThreadCommand', () => {
         id: 'channel123',
         type: 0, // GuildText
         isTextBased: () => true,
+        permissionsFor: () => ({ has: () => true }),
         threads: {
           create: mock(async () => ({
             id: 'thread123',
@@ -155,6 +205,7 @@ describe('ThreadCommand', () => {
         id: 'channel123',
         type: 0,
         isTextBased: () => true,
+        permissionsFor: () => ({ has: () => true }),
         threads: {
           create: createThread
         }
@@ -202,6 +253,7 @@ describe('ThreadCommand', () => {
         id: 'channel123',
         type: 0,
         isTextBased: () => true,
+        permissionsFor: () => ({ has: () => true }),
         threads: {
           create: createThread
         }
@@ -233,6 +285,7 @@ describe('ThreadCommand', () => {
         id: 'channel123',
         type: 0,
         isTextBased: () => true,
+        permissionsFor: () => ({ has: () => true }),
         threads: {
           create: createThread
         }

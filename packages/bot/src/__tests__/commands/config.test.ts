@@ -11,8 +11,22 @@ import {
   createMockPermissionManager,
   createMockGuildMember
 } from '@silo/core/test-setup';
-import { GuildMember } from 'discord.js';
+import { GuildMember, MessageFlags } from 'discord.js';
 import { ConfigCommand } from '../../commands/config';
+
+function installPromptGuild(
+  interaction: ReturnType<typeof createMockInteraction>,
+  current: () => ReturnType<typeof createMockInteraction>['member'] | null = () =>
+    interaction.member
+) {
+  const fetch = mock(async (_options: { user: string; force: boolean }) => {
+    const member = current();
+    if (!member) throw new Error('Member is absent');
+    return member;
+  });
+  Object.assign(interaction, { guild: { members: { fetch, cache: { get: current } } } });
+  return fetch;
+}
 
 describe('ConfigCommand', () => {
   let command: ConfigCommand;
@@ -186,6 +200,172 @@ describe('ConfigCommand', () => {
     });
 
     describe('system-prompt subcommand', () => {
+      test.each(['edit', 'clear', 'enable', 'disable'])(
+        'requires Discord Administrator to %s the prompt',
+        async action => {
+          mockAdminDb.getSystemPrompt = mock();
+          mockAdminDb.setSystemPrompt = mock();
+          mockAdminDb.toggleSystemPrompt = mock();
+          const interaction = createMockInteraction({
+            options: { subcommand: 'system-prompt', action, type: 'voice' },
+            member: Object.create(GuildMember.prototype, {
+              permissions: { value: { has: () => false } }
+            })
+          });
+          installPromptGuild(interaction);
+          await command.execute(interaction as never);
+          expect(interaction._getReplies()).toEqual([
+            {
+              content: `You need Discord Administrator permission to ${action} the system prompt.`,
+              ...(action === 'edit' ? { ephemeral: true } : {})
+            }
+          ]);
+          if (action === 'edit') {
+            expect(interaction.deferReply).not.toHaveBeenCalled();
+          } else {
+            expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+            expect(interaction.reply).not.toHaveBeenCalled();
+          }
+          expect(mockAdminDb.getSystemPrompt).not.toHaveBeenCalled();
+          expect(mockAdminDb.setSystemPrompt).not.toHaveBeenCalled();
+          expect(mockAdminDb.toggleSystemPrompt).not.toHaveBeenCalled();
+          expect(interaction.showModal).not.toHaveBeenCalled();
+        }
+      );
+
+      test.each(['enable', 'disable', 'clear'])(
+        'denies %s when the requester leaves during the role lookup',
+        async action => {
+          mockAdminDb.setSystemPrompt = mock();
+          mockAdminDb.toggleSystemPrompt = mock();
+          const member = Object.create(GuildMember.prototype, {
+            permissions: { value: { has: () => true } }
+          });
+          let current = member;
+          mockPermissions.isAdmin = mock(async () => {
+            current = null;
+            return true;
+          });
+          const interaction = createMockInteraction({
+            options: { subcommand: 'system-prompt', action },
+            member
+          });
+          const fetch = installPromptGuild(interaction, () => current);
+
+          await command.execute(interaction as never);
+
+          expect(fetch).toHaveBeenCalledTimes(2);
+          expect(fetch).toHaveBeenNthCalledWith(2, { user: interaction.user.id, force: true });
+          expect(mockAdminDb.setSystemPrompt).not.toHaveBeenCalled();
+          expect(mockAdminDb.toggleSystemPrompt).not.toHaveBeenCalled();
+        }
+      );
+
+      test('requires guild membership before considering a stored admin role', async () => {
+        mockAdminDb.toggleSystemPrompt = mock();
+        const interaction = createMockInteraction({
+          options: { subcommand: 'system-prompt', action: 'enable' },
+          member: Object.create(GuildMember.prototype)
+        });
+        const fetch = installPromptGuild(interaction, () => null);
+
+        await command.execute(interaction as never);
+
+        expect(fetch).toHaveBeenCalledWith({ user: interaction.user.id, force: true });
+        expect(mockPermissions.isAdmin).not.toHaveBeenCalled();
+        expect(mockAdminDb.toggleSystemPrompt).not.toHaveBeenCalled();
+        expect(interaction._getReplies()).toEqual([{ content: 'Could not verify permissions.' }]);
+      });
+
+      test('withholds the edit form when Administrator is revoked during prefill', async () => {
+        let allowed = true;
+        const member = Object.create(GuildMember.prototype, {
+          permissions: { value: { has: () => allowed } }
+        });
+        mockAdminDb.getSystemPrompt = mock(async () => {
+          allowed = false;
+          return { prompt: 'Fixture instructions' };
+        });
+        const interaction = createMockInteraction({
+          options: { subcommand: 'system-prompt', action: 'edit' },
+          member
+        });
+        installPromptGuild(interaction);
+
+        await command.execute(interaction as never);
+
+        expect(mockAdminDb.getSystemPrompt).toHaveBeenCalled();
+        expect(interaction.showModal).not.toHaveBeenCalled();
+        expect(interaction._getReplies()).toEqual([
+          {
+            content: 'You need Discord Administrator permission to edit the system prompt.',
+            ephemeral: true
+          }
+        ]);
+      });
+
+      test.each(['member lookup', 'role lookup'])(
+        'denies editing within the modal response budget if %s stalls',
+        async stalledStep => {
+          const member = Object.create(GuildMember.prototype, {
+            permissions: { value: { has: () => true } }
+          });
+          const interaction = Object.assign(
+            createMockInteraction({
+              options: { subcommand: 'system-prompt', action: 'edit' },
+              member
+            }),
+            { createdTimestamp: Date.now() - 2260 }
+          );
+          const fetch = installPromptGuild(interaction);
+          if (stalledStep === 'member lookup') {
+            fetch.mockImplementation(() => new Promise(() => {}));
+          } else {
+            mockPermissions.isAdmin = mock(() => new Promise(() => {}));
+          }
+          mockAdminDb.getSystemPrompt = mock();
+
+          await Promise.race([
+            command.execute(interaction as never),
+            Bun.sleep(850).then(() => {
+              throw new Error('Modal verification exceeded its budget');
+            })
+          ]);
+
+          expect(interaction.deferReply).not.toHaveBeenCalled();
+          expect(interaction.showModal).not.toHaveBeenCalled();
+          expect(interaction.reply).toHaveBeenCalledTimes(1);
+          expect(mockAdminDb.getSystemPrompt).not.toHaveBeenCalled();
+        }
+      );
+
+      test('opens an unfilled modal when the membership check leaves little prefill time', async () => {
+        const member = Object.create(GuildMember.prototype, {
+          permissions: { value: { has: () => true } }
+        });
+        const interaction = Object.assign(
+          createMockInteraction({
+            options: { subcommand: 'system-prompt', action: 'edit' },
+            member
+          }),
+          { createdTimestamp: Date.now() - 2260 }
+        );
+        installPromptGuild(interaction);
+        mockAdminDb.getSystemPrompt = mock(() => new Promise(() => {}));
+
+        await Promise.race([
+          command.execute(interaction as never),
+          Bun.sleep(850).then(() => {
+            throw new Error('Prefill exceeded the modal budget');
+          })
+        ]);
+
+        expect(mockAdminDb.getSystemPrompt).toHaveBeenCalledTimes(1);
+        expect(interaction.deferReply).not.toHaveBeenCalled();
+        expect(interaction.showModal).toHaveBeenCalledTimes(1);
+        expect(interaction.reply).not.toHaveBeenCalled();
+      });
+
       test('shows edit modal even when prompt preload fails', async () => {
         mockAdminDb.getSystemPrompt = mock(async () => {
           throw new Error('prompt preload timeout');
@@ -201,6 +381,7 @@ describe('ConfigCommand', () => {
         });
 
         Object.setPrototypeOf(interaction.member, GuildMember.prototype);
+        installPromptGuild(interaction);
 
         await command.execute(interaction as any);
 

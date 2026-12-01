@@ -1,3 +1,4 @@
+import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { calculateVideoQuotaCost } from '../services/media-quota';
 import { ChatInputCommandInteraction, SlashCommandBuilder } from 'discord.js';
 import { logger } from '@silo/core';
@@ -151,10 +152,7 @@ export class VideoCommand implements Command {
   }
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
-    const signal = AbortSignal.any([
-      AbortSignal.timeout(720_000),
-      ...(this.shutdownSignal ? [this.shutdownSignal] : [])
-    ]);
+    const signal = createTimedAbortSignal(720_000, this.shutdownSignal);
     signal.throwIfAborted();
     const prompt = interaction.options.getString('prompt', true);
     const duration = interaction.options.getInteger('duration') || 8;

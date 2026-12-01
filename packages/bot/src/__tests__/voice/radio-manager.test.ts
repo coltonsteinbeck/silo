@@ -92,6 +92,7 @@ function createHarness({
     })
   });
   const connection = Object.assign(new EventEmitter(), {
+    joinConfig: { channelId: 'voice' },
     state: { status: VoiceConnectionStatus.Ready },
     subscribe: mock(() => ({})),
     destroy: mock(function (this: { state: { status: string } }) {
@@ -101,7 +102,7 @@ function createHarness({
   const runtime = {
     createPlayer: mock(() => player),
     joinVoice: mock(() => connection),
-    waitForState: mock(async () => undefined)
+    waitForState: mock(async (_target: unknown, _status: string) => undefined)
   };
   const manager = new RadioManager({
     source: source as never,
@@ -113,7 +114,12 @@ function createHarness({
   const channel = {
     id: 'voice',
     name: 'Music',
-    guild: { id: 'guild', voiceAdapterCreator: {} },
+    guild: {
+      id: 'guild',
+      voiceAdapterCreator: {},
+      members: { cache: new Map<string, { isCommunicationDisabled: () => boolean }>() }
+    },
+    permissionsFor: mock(() => ({ has: (): boolean => true })),
     members: {
       some: (predicate: (member: { user: { bot: boolean } }) => boolean) =>
         humans && predicate({ user: { bot: false } })
@@ -139,6 +145,7 @@ function createHarness({
   const makeButton = (customId: string, messageId = message.id) => ({
     customId,
     guildId: 'guild',
+    user: { id: 'listener' },
     message: { ...message, id: messageId },
     reply: mock(async () => undefined),
     deferUpdate: mock(async () => undefined),
@@ -166,6 +173,114 @@ function createHarness({
 }
 
 describe('RadioManager', () => {
+  test('rejects a command in another room and controls from an unauthorized listener', async () => {
+    const harness = createHarness();
+    await harness.manager.play(
+      harness.makeInteraction() as never,
+      'first',
+      harness.channel as never
+    );
+    const otherRoom = { ...harness.channel, id: 'other-room' };
+    const append = harness.makeInteraction('other-command');
+    await harness.manager.play(append as never, 'first', otherRoom as never);
+    expect(harness.manager.getQueue('guild')?.songs).toHaveLength(1);
+
+    harness.channel.permissionsFor.mockReturnValue({ has: () => false });
+    const stop = harness.makeButton('radio:stop');
+    await harness.manager.handleButtonInteraction(stop as never);
+    expect(stop.reply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining('active voice channel') })
+    );
+    expect(harness.manager.getQueue('guild')).toBeDefined();
+    await harness.manager.stopAll();
+  });
+
+  test('a listener who loses access during defer cannot stop the queue', async () => {
+    const harness = createHarness();
+    await harness.manager.play(
+      harness.makeInteraction() as never,
+      'first',
+      harness.channel as never
+    );
+    const button = harness.makeButton('radio:stop');
+    button.deferUpdate.mockImplementation(async () => {
+      harness.channel.permissionsFor.mockReturnValue({ has: () => false });
+    });
+    await harness.manager.handleButtonInteraction(button as never);
+    expect(button.followUp).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining('active voice channel') })
+    );
+    expect(harness.manager.getQueue('guild')?.stopRequested).toBeFalse();
+    await harness.manager.stopAll();
+  });
+
+  test('a move invalidates controls from the original voice channel', async () => {
+    const harness = createHarness();
+    await harness.manager.play(
+      harness.makeInteraction() as never,
+      'first',
+      harness.channel as never
+    );
+    const button = harness.makeButton('radio:pause');
+    button.deferUpdate.mockImplementation(async () => {
+      harness.connection.joinConfig.channelId = 'other-room';
+    });
+
+    await harness.manager.handleButtonInteraction(button as never);
+
+    expect(button.followUp).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining('active voice channel') })
+    );
+    expect(harness.player.pause).not.toHaveBeenCalled();
+    await harness.manager.stopAll();
+  });
+
+  test.each([VoiceConnectionStatus.Ready, AudioPlayerStatus.Playing])(
+    'releases a pending startup when the bot moves before %s',
+    async startupState => {
+      const harness = createHarness();
+      harness.runtime.waitForState.mockImplementation(async (_target, status) => {
+        if (status === startupState) harness.connection.joinConfig.channelId = 'other-room';
+      });
+
+      await harness.manager.play(
+        harness.makeInteraction() as never,
+        'first',
+        harness.channel as never
+      );
+
+      expect(harness.manager.getQueue('guild')).toBeNull();
+      expect(harness.coordinator.getActiveActivity('guild')).toBeNull();
+      expect(harness.connection.destroy).toHaveBeenCalledTimes(1);
+      expect(harness.prepared[0]?.stream.destroyed).toBe(true);
+      if (startupState === VoiceConnectionStatus.Ready) {
+        expect(harness.connection.subscribe).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  test('releases startup if the current channel differs from the ready transport', async () => {
+    const harness = createHarness();
+    harness.runtime.waitForState.mockImplementation(async (_target, status) => {
+      if (status === AudioPlayerStatus.Playing) {
+        Object.assign(harness.connection.state, {
+          networking: { state: { connectionOptions: { channelId: 'other-room' } } }
+        });
+      }
+    });
+
+    await harness.manager.play(
+      harness.makeInteraction() as never,
+      'first',
+      harness.channel as never
+    );
+
+    expect(harness.connection.joinConfig.channelId).toBe('voice');
+    expect(harness.manager.getQueue('guild')).toBeNull();
+    expect(harness.coordinator.getActiveActivity('guild')).toBeNull();
+    expect(harness.connection.destroy).toHaveBeenCalledTimes(1);
+  });
+
   test('skip advances even when repeat-one is selected', async () => {
     const harness = createHarness({
       sourceResults: new Map([['playlist', resolution(track('first'), track('second'))]])
@@ -390,6 +505,31 @@ describe('RadioManager', () => {
     expect(harness.player.pause).not.toHaveBeenCalled();
   });
 
+  test('rejects a member timed out while a repeat control waits', async () => {
+    const harness = createHarness();
+    await harness.manager.play(
+      harness.makeInteraction() as never,
+      'first',
+      harness.channel as never
+    );
+    const queue = harness.manager.getQueue('guild')!;
+    const advance = Promise.withResolvers<void>();
+    queue.advanceCompletion = advance.promise;
+    const repeat = harness.makeButton('radio:repeat');
+    const effect = harness.manager.handleButtonInteraction(repeat as never);
+    await Bun.sleep(0);
+    expect(repeat.deferUpdate).toHaveBeenCalledTimes(1);
+    harness.channel.guild.members.cache.set(repeat.user.id, {
+      isCommunicationDisabled: () => true
+    });
+    advance.resolve();
+    await effect;
+    expect(queue.repeatMode).toBe(0);
+    expect(repeat.followUp).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining('need access') })
+    );
+  });
+
   test('cycles repeat controls and pauses the current player', async () => {
     const harness = createHarness();
     await harness.manager.play(
@@ -466,6 +606,28 @@ describe('RadioManager', () => {
 
     expect(harness.manager.getQueue('guild')).toBeNull();
     expect(harness.connection.destroy).toHaveBeenCalled();
+  });
+
+  test('stops radio when the bot moves while listeners remain in the original channel', async () => {
+    const harness = createHarness();
+    await harness.manager.play(
+      harness.makeInteraction() as never,
+      'first',
+      harness.channel as never
+    );
+    harness.connection.joinConfig.channelId = 'other-room';
+
+    expect(
+      harness.manager.handleVoiceStateUpdate(
+        { guild: { id: 'guild' }, channelId: 'voice' } as never,
+        { guild: { id: 'guild' }, channelId: 'other-room' } as never
+      )
+    ).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(harness.manager.getQueue('guild')).toBeNull();
+    expect(harness.coordinator.getActiveActivity('guild')).toBeNull();
+    expect(harness.connection.destroy).toHaveBeenCalledTimes(1);
   });
 
   test('stopAll is idempotent and leaves no queue or guild lease', async () => {

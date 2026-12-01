@@ -554,17 +554,24 @@ class GuildManager {
    * Called on startup to prevent the inactivity scheduler from evicting guilds
    * that were never registered (e.g. after a database reset or migration issue).
    */
-  async ensureGuildsRegistered(): Promise<{ synced: number; skipped: number }> {
+  async ensureGuildsRegistered(
+    guildIds?: readonly string[],
+    signal?: AbortSignal
+  ): Promise<{ synced: number; skipped: number }> {
     if (!this.client) {
       logger.warn('[GuildManager] Cannot sync guilds — client not set');
       return { synced: 0, skipped: 0 };
     }
 
-    const guilds = this.client.guilds.cache;
+    const cache = this.client.guilds.cache;
+    const guilds = guildIds
+      ? guildIds.map(id => cache.get(id)).filter((guild): guild is Guild => guild !== undefined)
+      : cache.values();
     let synced = 0;
     let skipped = 0;
 
-    for (const [, guild] of guilds) {
+    for (const guild of guilds) {
+      if (signal?.aborted) break;
       try {
         // Check if guild already exists in registry
         const existing = await this.query<{ guild_id: string }>(
@@ -578,7 +585,9 @@ class GuildManager {
         }
 
         // Guild is missing — register it
+        if (signal?.aborted) break;
         const info = await this.extractGuildInfo(guild);
+        if (signal?.aborted) break;
         const mode = deploymentDetector.getConfig().isSelfHosted ? 'self-hosted' : 'hosted';
         await this.registerGuild(info, mode);
         synced++;

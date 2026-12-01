@@ -1,11 +1,12 @@
+import { performance } from 'node:perf_hooks';
 import { toLangfuseUsage } from './telemetry/langfuse-usage';
 import {
   Client,
   GatewayIntentBits,
   Events,
   REST,
-  Routes,
   MessageFlags,
+  PermissionFlagsBits,
   InteractionReplyOptions,
   ButtonInteraction,
   ModalSubmitInteraction,
@@ -14,6 +15,13 @@ import {
 import dns from 'node:dns';
 import { randomUUID } from 'node:crypto';
 import { ConfigLoader, logger, RateLimiter } from '@silo/core';
+import {
+  acceptsScopedGuildEvent,
+  admitsScopedDiscordIngress,
+  assertScopedCommandTarget,
+  resolveCommandSyncMode,
+  syncApplicationCommands
+} from './runtime/command-registration';
 import { ProviderRegistry, classifyTextWorkload } from './providers/registry';
 import { createAgentGraphRuntimeConfig } from './agent/config';
 import { runBoundedAgentGraph } from './agent/bounded-graph';
@@ -21,7 +29,11 @@ import { routeAgentIntent } from './agent/intent-router';
 import { createProviderToolExecutor } from './agent/tool-executor';
 import { filterRequestedAgentTools, shouldClarifyDisabledMediaIntent } from './agent/tool-gates';
 import { resolveToolCapabilities, toAgentProviderCapabilities } from './agent/tool-capabilities';
-import { PostgresAdapter } from './database/postgres';
+import {
+  assertSessionLeaseTarget,
+  getPostgresClientTarget,
+  PostgresAdapter
+} from './database/postgres';
 import { AdminAdapter } from './database/admin-adapter';
 import { PermissionManager } from './permissions/manager';
 import { createCommands } from './commands';
@@ -29,10 +41,12 @@ import { DrawCommand } from './commands/draw';
 import { RadioCommand } from './commands/radio';
 import { FeedbackCommand } from './commands/feedback';
 import { HealthServer } from './health/server';
+import { assertReleaseBunRuntime } from './runtime/bun-version';
 import {
   guildManager,
   contentSanitizer,
   inactivityScheduler,
+  detectEnvironment,
   deploymentDetector,
   systemPromptManager,
   evaluateCustomSystemPromptGuardrails,
@@ -61,15 +75,30 @@ import { evaluateExactFinalDeliveryText } from './services/final-delivery-safety
 import { deliverAssistantReply } from './services/assistant-delivery';
 import { hashPrompt } from './security/prompt-policy';
 import { sanitizeAssistantOutput, sanitizeDiscordMassMentions } from './security/output-sanitizer';
-import { QuotaMiddleware } from './middleware/quota';
+import { IMAGE_QUOTA_SETTLEMENT_PENDING, QuotaMiddleware } from './middleware/quota';
+import { QuotaReservationReconciler } from './middleware/quota-reconciler';
+import { settleVoiceQuotaOnLeaseLoss, VoiceQuotaJournal } from './voice/quota-journal';
+import { ScopedQuotaJournalReplay } from './database/local-quota-journal';
+import { voiceSessionManager } from './voice';
 import { CostAggregator } from './services/cost-aggregator';
 import { selectMemoryContext } from './services/memory-selector';
+import {
+  createCurrentStatusSearch,
+  isCurrentStatusSearchRequest,
+  isCurrentStatusFollowup,
+  ownPriorUserTexts
+} from './services/current-status-search';
 import {
   assembleConversationContext,
   buildEffectiveUserPrompt,
   buildConversationHistoryInstruction,
   buildImageSummaryBlock,
   buildWebAccessInstruction,
+  buildCurrentTimeInstruction,
+  currentStatusNeedsSource,
+  formatCurrentDate,
+  isCurrentDateQuestion,
+  isCurrentStatusQuestion,
   shouldIncludeConversationHistoryForPrompt
 } from './services/conversation-context';
 import { sanitizeConversationHistoryForPrompt } from './services/conversation-history-sanitizer';
@@ -106,6 +135,13 @@ import {
   type IntegerRangeResponse
 } from './services/integer-range';
 import { resolveReplyContext } from './services/reply-context';
+import {
+  conversationSpeakerLabels,
+  createConversationLabelSuffix,
+  renderHistoricalUserMentions,
+  containsTurnLocalUserLabel,
+  renderReadableUserMentions
+} from './services/readable-mentions';
 import { shouldHandleAssistantMessage } from './services/message-trigger';
 import { fetchUrlContextBlock, hasUrlContextCandidate } from './services/url-context';
 import {
@@ -130,7 +166,8 @@ import {
 } from './telemetry/langfuse-metadata';
 import { installProcessErrorHandlers } from './runtime/process-errors';
 import { acquireProcessLock } from './runtime/process-lock';
-import { combineAbortSignals } from './runtime/abort-signals';
+import { combineAbortSignals, createTimedAbortSignal } from './runtime/abort-signals';
+import { ProviderQuotaJournal } from './middleware/provider-quota-journal';
 import { shutdownApplication } from './runtime/shutdown';
 import { Client as PostgresClient } from 'pg';
 import { RuntimeLeaderLease } from './runtime/leader-lease';
@@ -364,7 +401,8 @@ function shouldEmitPromptFallbackStartupAudit(guildId: string): boolean {
  */
 export async function handleModalSubmit(
   interaction: ModalSubmitInteraction,
-  adminDb: AdminAdapter
+  adminDb: AdminAdapter,
+  signal?: AbortSignal
 ) {
   try {
     if (/^feedback_modal_(bug|feature|general|praise)$/.test(interaction.customId)) {
@@ -373,19 +411,43 @@ export async function handleModalSubmit(
     }
 
     // System prompt modal
-    if (interaction.customId.startsWith('system_prompt_modal_')) {
-      const forVoice = interaction.customId.endsWith('_voice');
-      const prompt = interaction.fields.getTextInputValue('prompt_input').trim();
+    if (
+      interaction.customId === 'system_prompt_modal_text' ||
+      interaction.customId === 'system_prompt_modal_voice'
+    ) {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const forVoice = interaction.customId === 'system_prompt_modal_voice';
       const typeLabel = forVoice ? 'Voice' : 'Text';
 
-      if (!interaction.guildId) {
-        await interaction.reply({
-          content: 'This can only be used in a server.',
-          flags: MessageFlags.Ephemeral
+      const guild = interaction.guild;
+      if (!guild) {
+        await interaction.editReply({
+          content: 'This can only be used in a server.'
         });
         return;
       }
 
+      const permissions = new PermissionManager(adminDb);
+      const canEditPrompt = async () => {
+        const member = await guild.members.fetch({ user: interaction.user.id, force: true });
+        return (
+          (await permissions.isAdmin(guild.id, interaction.user.id, member)) &&
+          guild.members.cache
+            .get(interaction.user.id)
+            ?.permissions.has(PermissionFlagsBits.Administrator)
+        );
+      };
+      const denyEdit = () =>
+        interaction.editReply({
+          content:
+            'You need current server admin permissions, including Discord Administrator, to save this prompt.'
+        });
+      if (!(await canEditPrompt())) {
+        await denyEdit();
+        return;
+      }
+
+      const prompt = interaction.fields.getTextInputValue('prompt_input').trim();
       const validation = systemPromptManager.validatePrompt(prompt);
       if (!validation.valid) {
         logger.warn('System prompt rejected by validation', {
@@ -393,9 +455,8 @@ export async function handleModalSubmit(
           forVoice,
           error: validation.errors[0] || 'Invalid content'
         });
-        await interaction.reply({
-          content: `⚠️ The system prompt was rejected: ${validation.errors[0] || 'Invalid content.'}`,
-          flags: MessageFlags.Ephemeral
+        await interaction.editReply({
+          content: `⚠️ The system prompt was rejected: ${validation.errors[0] || 'Invalid content.'}`
         });
         return;
       }
@@ -429,29 +490,44 @@ export async function handleModalSubmit(
           customPromptGuardrails.category === 'guardrails/api_error_fail_closed'
             ? '⚠️ The system prompt could not be validated because safety systems are unavailable. Please try again shortly.'
             : `⚠️ The system prompt was blocked by safety checks${reasonSuffix}. Remove policy-override or unsafe instructions and try again.`;
-        await interaction.reply({
-          content: blockedMessage,
-          flags: MessageFlags.Ephemeral
+        await interaction.editReply({
+          content: blockedMessage
         });
         return;
       }
 
-      // Save the prompt (empty string = null)
-      await adminDb.setSystemPrompt(interaction.guildId, sanitizedPrompt || null, {
-        forVoice,
-        enabled: true,
-        actorUserId: interaction.user.id
-      });
+      if (!(await canEditPrompt())) {
+        await denyEdit();
+        return;
+      }
+      const cancelSave = () =>
+        interaction
+          .editReply({ content: 'Silo stopped before saving the prompt. Please retry shortly.' })
+          .catch(() => undefined);
+      if (signal?.aborted) {
+        await cancelSave();
+        return;
+      }
+      try {
+        await adminDb.setSystemPrompt(guild.id, sanitizedPrompt || null, {
+          forVoice,
+          enabled: true,
+          actorUserId: interaction.user.id,
+          signal
+        });
+      } catch (error) {
+        if (!signal?.aborted || error !== signal.reason) throw error;
+        await cancelSave();
+        return;
+      }
 
       if (sanitizedPrompt) {
-        await interaction.reply({
-          content: `✅ ${typeLabel} system prompt saved! (${sanitizedPrompt.length} characters)\n\nThe AI will now use this prompt when responding.`,
-          flags: MessageFlags.Ephemeral
+        await interaction.editReply({
+          content: `✅ ${typeLabel} system prompt saved! (${sanitizedPrompt.length} characters)\n\nThe AI will now use this prompt when responding.`
         });
       } else {
-        await interaction.reply({
-          content: `🗑️ ${typeLabel} system prompt cleared.`,
-          flags: MessageFlags.Ephemeral
+        await interaction.editReply({
+          content: `🗑️ ${typeLabel} system prompt cleared.`
         });
       }
       return;
@@ -464,7 +540,9 @@ export async function handleModalSubmit(
     });
   } catch (error) {
     logger.error('Error handling modal submit:', error);
-    if (!interaction.replied) {
+    if (interaction.deferred && !interaction.replied) {
+      await interaction.editReply({ content: 'An error occurred.' });
+    } else if (!interaction.replied) {
       await interaction.reply({
         content: 'An error occurred.',
         flags: MessageFlags.Ephemeral
@@ -474,6 +552,7 @@ export async function handleModalSubmit(
 }
 
 export async function startBot(): Promise<void> {
+  assertReleaseBunRuntime();
   installProcessErrorHandlers({
     log: logger,
     shutdownTracing: shutdownLangfuseTracing
@@ -497,6 +576,15 @@ export async function startBot(): Promise<void> {
   }
 
   const config = ConfigLoader.load();
+  // Resolve before connecting to the database or Discord. Scoped modes are development only.
+  const commandSyncMode = resolveCommandSyncMode(
+    process.env.DISCORD_COMMAND_SYNC_MODE,
+    config.app.environment,
+    process.env.NODE_ENV,
+    config.discord.guildId,
+    detectEnvironment()
+  );
+  const reconcileGuildId = commandSyncMode === 'guild-only' ? config.discord.guildId : undefined;
   configureLangfuseMetadataDefaults({
     appName: config.app.name,
     appEnv: config.app.environment,
@@ -507,41 +595,56 @@ export async function startBot(): Promise<void> {
   });
   initializeLangfuseTracing(config);
   logger.info('Configuration loaded successfully');
-  try {
-    const dbUrl = new URL(config.database.url);
-    logger.info(
-      `Database target resolved: ${dbUrl.hostname}${dbUrl.port ? `:${dbUrl.port}` : ''}/${dbUrl.pathname.replace(/^\//, '') || 'postgres'}`
-    );
-  } catch {
-    logger.warn('Database target could not be parsed from configuration URL');
-  }
 
   // Initialize database
-  const databaseTarget = new URL(config.database.url);
-  if (
-    databaseTarget.port === '6543' &&
-    (databaseTarget.hostname.endsWith('.supabase.co') ||
-      databaseTarget.hostname.endsWith('.pooler.supabase.com'))
-  ) {
-    throw new Error('Runtime leader lease requires a direct connection or session-mode pooler');
-  }
   const db = new PostgresAdapter(config.database.url, {
     ssl: config.database.ssl,
     maxConnections: config.database.maxConnections
   });
   const commandShutdown = new AbortController();
+  let voiceQuotaJournal: VoiceQuotaJournal | undefined;
+  let providerQuotaJournal: ProviderQuotaJournal | undefined;
+  // Stop callbacks synchronously write terminal voice measurements.
+  commandShutdown.signal.addEventListener('abort', () => voiceSessionManager.shutdown(), {
+    once: true
+  });
+  const leaseClient = new PostgresClient({
+    ...db.pool.options,
+    connectionTimeoutMillis: 5000,
+    application_name: 'silo-runtime-leader'
+  });
+  assertSessionLeaseTarget(leaseClient);
   const runtimeLease = await RuntimeLeaderLease.acquire(
-    new PostgresClient({
-      ...db.pool.options,
-      connectionTimeoutMillis: 5000,
-      application_name: 'silo-runtime-leader'
-    }),
+    leaseClient,
     config.discord.clientId,
     () => {
       commandShutdown.abort();
       logger.error('Runtime leader lease lost; terminating to prevent duplicate bot activity');
-      // Exit immediately: pending handlers must not deliver after session ownership is lost.
-      process.exit(1);
+      try {
+        const providerOutcomes = providerQuotaJournal?.finishOnLeaseLoss() ?? [];
+        let voiceMeasurements: [string, number][] = [];
+        voiceQuotaJournal?.finishOnLeaseLoss(measurements => {
+          voiceMeasurements = measurements;
+        });
+        settleVoiceQuotaOnLeaseLoss(
+          getPostgresClientTarget(leaseClient),
+          voiceMeasurements,
+          providerOutcomes,
+          deadline => {
+            if (voiceMeasurements.length > 0) {
+              const voiceDeadline =
+                providerOutcomes.length > 0 ? (performance.now() + deadline) / 2 : deadline;
+              voiceQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(voiceDeadline);
+            }
+            if (providerOutcomes.length > 0) {
+              providerQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(deadline);
+            }
+          },
+          reconcileGuildId
+        );
+      } finally {
+        process.exit(1);
+      }
     }
   );
   logger.info('Runtime leader lease acquired');
@@ -561,13 +664,56 @@ export async function startBot(): Promise<void> {
   // Initialize admin database
   const adminDb = new AdminAdapter(db.pool);
   const permissions = new PermissionManager(adminDb);
-  const quotaMiddleware = new QuotaMiddleware(adminDb, permissions);
+  let databaseIdentity: Promise<string> | undefined;
+  const getDatabaseIdentity = () =>
+    (databaseIdentity ??= adminDb.getVoiceQuotaDatabaseId().catch(error => {
+      databaseIdentity = undefined;
+      throw error;
+    }));
+  const journalScope = reconcileGuildId
+    ? new ScopedQuotaJournalReplay(keys => adminDb.getQuotaKeysForGuild(reconcileGuildId, keys))
+    : undefined;
+  providerQuotaJournal =
+    commandSyncMode === 'none'
+      ? undefined
+      : new ProviderQuotaJournal(
+          adminDb,
+          config.discord.clientId,
+          getDatabaseIdentity,
+          undefined,
+          journalScope
+        );
+  const quotaMiddleware = new QuotaMiddleware(adminDb, permissions, providerQuotaJournal);
+  const quotaReconciler =
+    commandSyncMode === 'legacy' || reconcileGuildId
+      ? new QuotaReservationReconciler(adminDb, reconcileGuildId)
+      : undefined;
+  voiceQuotaJournal =
+    commandSyncMode === 'none'
+      ? undefined
+      : new VoiceQuotaJournal(
+          adminDb,
+          config.discord.clientId,
+          getDatabaseIdentity,
+          undefined,
+          journalScope
+        );
   const costAggregator = new CostAggregator(adminDb);
 
   const providers = new ProviderRegistry(config);
   const available = providers.getAvailableProviders();
   logger.info('Available providers:', available);
   const agentGraphConfig = createAgentGraphRuntimeConfig();
+  const searchLimiter = new RateLimiter(1);
+  const lookupCurrentStatus = createCurrentStatusSearch({
+    registry: providers,
+    quota: quotaMiddleware,
+    permissions,
+    limiter: searchLimiter,
+    enabled: agentGraphConfig.searchEnabled,
+    shutdownSignal: commandShutdown.signal,
+    logUsage: event => adminDb.logEvent(event)
+  });
   logger.info('Agent graph runtime:', {
     enabled: agentGraphConfig.enabled,
     mode: agentGraphConfig.mode,
@@ -591,7 +737,9 @@ export async function startBot(): Promise<void> {
       const runtimeConfig = await adminDb.getServerRuntimeConfig(guildId);
       return (await resolveRuntimePrompt(guildId, runtimeConfig.systemPrompt)).promptPolicy
         .promptHash;
-    }
+    },
+    voiceQuotaJournal,
+    searchLimiter
   );
   const drawCommand = commands.get('draw');
   const radioCommand = commands.get('radio');
@@ -615,39 +763,45 @@ export async function startBot(): Promise<void> {
   });
 
   // Initialize health server
-  const healthServer = new HealthServer(client, db, 3000, () => runtimeLease.isHeld());
+  let scopedReady = commandSyncMode === 'legacy';
+  const pendingSpeakCommands = new Set<Promise<void>>();
+  const drainQuota = async (signal: AbortSignal, deadlineMs: number) => {
+    await Promise.all([
+      Promise.allSettled([...pendingSpeakCommands]),
+      voiceQuotaJournal?.drainOnShutdown(signal, deadlineMs),
+      providerQuotaJournal?.drainOnShutdown(signal)
+    ]);
+  };
+  const healthServer = new HealthServer(
+    client,
+    db,
+    3000,
+    () => runtimeLease.isHeld(),
+    () => scopedReady && !commandShutdown.signal.aborted,
+    commandSyncMode !== 'none',
+    commandSyncMode === 'guild-only' ? config.discord.guildId : undefined,
+    commandShutdown.signal
+  );
   await healthServer.start();
 
-  process.on('SIGTERM', () => {
+  const stopRuntime = (signal: 'SIGTERM' | 'SIGINT' | 'guild scope change') => {
     commandShutdown.abort();
-    void shutdownApplication({
-      signal: 'SIGTERM',
+    return shutdownApplication({
+      signal,
       client,
       db,
       healthServer,
       releaseProcessLock,
       releaseRuntimeLease: () => runtimeLease.release(),
       shutdownTracing: shutdownLangfuseTracing,
+      drainQuota,
       stopRadio:
         radioCommand instanceof RadioCommand ? () => radioCommand.stopAll('shutdown') : undefined,
       log: logger
     });
-  });
-  process.on('SIGINT', () => {
-    commandShutdown.abort();
-    void shutdownApplication({
-      signal: 'SIGINT',
-      client,
-      db,
-      healthServer,
-      releaseProcessLock,
-      releaseRuntimeLease: () => runtimeLease.release(),
-      shutdownTracing: shutdownLangfuseTracing,
-      stopRadio:
-        radioCommand instanceof RadioCommand ? () => radioCommand.stopAll('shutdown') : undefined,
-      log: logger
-    });
-  });
+  };
+  process.on('SIGTERM', () => void stopRuntime('SIGTERM'));
+  process.on('SIGINT', () => void stopRuntime('SIGINT'));
   process.on('beforeExit', () => {
     void shutdownLangfuseTracing();
   });
@@ -656,124 +810,130 @@ export async function startBot(): Promise<void> {
     logger.warn('Safety monitor alert', { guildId, detail: messageContent });
   };
 
-  // Start periodic cost aggregation
-  costAggregator.start();
+  // Only the multi-guild runtime owns the database-wide cost aggregation job.
+  if (commandSyncMode === 'legacy') costAggregator.start();
+
+  const admitsEvent = (guildId: string | null | undefined): boolean =>
+    !commandShutdown.signal.aborted &&
+    scopedReady &&
+    admitsScopedDiscordIngress(commandSyncMode, guildId, config.discord.guildId);
 
   client.once(Events.ClientReady, async readyClient => {
     if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
+    if (commandShutdown.signal.aborted) return;
     if (readyClient.user.id !== config.discord.clientId) {
       logger.error('Discord application identity does not match the runtime lease');
       process.exit(1);
     }
+    const joinedGuildIds = readyClient.guilds.cache.map(guild => guild.id);
+    try {
+      assertScopedCommandTarget(
+        commandSyncMode,
+        config.discord.clientId,
+        readyClient.user.id,
+        joinedGuildIds,
+        config.discord.guildId
+      );
+    } catch (error) {
+      logger.error('Discord startup scope validation failed', error);
+      process.exit(1);
+      return;
+    }
     logger.info(`Bot ready! Logged in as ${readyClient.user.tag}`);
     logger.info(`Serving ${readyClient.guilds.cache.size} guilds`);
-    const joinedGuildIds = readyClient.guilds.cache.map(guild => guild.id);
 
-    // Set client reference for security modules
-    guildManager.setClient(client);
+    if (commandSyncMode !== 'none') {
+      // Set client reference for security modules
+      guildManager.setClient(client);
 
-    // Ensure all guilds the bot is in are registered in guild_registry.
-    // This prevents the inactivity scheduler from evicting guilds that were
-    // never registered (e.g. after a database reset or migration issue).
-    try {
-      const syncResult = await guildManager.ensureGuildsRegistered();
-      if (syncResult.synced > 0) {
-        logger.info(
-          `Guild sync: registered ${syncResult.synced} missing guild(s), ${syncResult.skipped} already registered`
+      // Ensure all guilds the bot is in are registered in guild_registry.
+      // This prevents the inactivity scheduler from evicting guilds that were
+      // never registered (e.g. after a database reset or migration issue).
+      try {
+        const syncResult = await guildManager.ensureGuildsRegistered(
+          commandSyncMode === 'guild-only' ? joinedGuildIds : undefined,
+          commandShutdown.signal
         );
-      } else {
-        logger.info(`Guild sync: all ${syncResult.skipped} guild(s) already registered`);
+        if (syncResult.synced > 0) {
+          logger.info(
+            `Guild sync: registered ${syncResult.synced} missing guild(s), ${syncResult.skipped} already registered`
+          );
+        } else {
+          logger.info(`Guild sync: all ${syncResult.skipped} guild(s) already registered`);
+        }
+      } catch (error) {
+        logger.error('Guild sync failed:', error);
       }
-    } catch (error) {
-      logger.error('Guild sync failed:', error);
     }
 
-    // Start inactivity scheduler (only in hosted mode)
-    inactivityScheduler.init(db.pool, client);
-    inactivityScheduler.start();
+    if (commandShutdown.signal.aborted) return;
+    if (commandSyncMode === 'legacy') {
+      // These selectors operate across the database, outside guild event admission.
+      inactivityScheduler.init(db.pool, client);
+      inactivityScheduler.start();
+    }
 
     // Register slash commands
-    const rest = new REST().setToken(config.discord.token);
     const commandData = Array.from(commands.values()).map(cmd => cmd.data.toJSON());
 
     try {
-      const registerGuildOnly =
-        Boolean(config.discord.guildId) && process.env.DISCORD_USE_GUILD_COMMANDS === 'true';
-
-      if (registerGuildOnly && config.discord.guildId) {
-        logger.info(
-          `Registering ${commandData.length} guild slash commands for guild ${config.discord.guildId}...`
-        );
-        await rest.put(
-          Routes.applicationGuildCommands(readyClient.user.id, config.discord.guildId),
-          { body: commandData }
-        );
-        logger.info('Guild slash commands registered successfully');
-
-        logger.info('Clearing global slash commands to avoid duplicate guild/global entries...');
-        await rest.put(Routes.applicationCommands(readyClient.user.id), { body: [] });
-        logger.info('Global slash commands cleared');
-
-        const staleGuildIds = joinedGuildIds.filter(guildId => guildId !== config.discord.guildId);
-        if (staleGuildIds.length > 0) {
-          logger.info(
-            `Clearing guild slash command overrides for ${staleGuildIds.length} non-target guild(s)...`
-          );
-          await Promise.all(
-            staleGuildIds.map(guildId =>
-              rest.put(Routes.applicationGuildCommands(readyClient.user.id, guildId), {
-                body: []
-              })
-            )
-          );
-          logger.info('Non-target guild slash command overrides cleared');
-        }
-      } else {
-        logger.info(`Registering ${commandData.length} global slash commands...`);
-        await rest.put(Routes.applicationCommands(readyClient.user.id), { body: commandData });
-        logger.info('Global slash commands registered successfully');
-
-        // Clear guild-scoped overrides to avoid duplicate command entries in the guild picker.
-        if (joinedGuildIds.length > 0) {
-          logger.info(
-            `Clearing guild slash command overrides for ${joinedGuildIds.length} guild(s) to avoid duplicates...`
-          );
-          await Promise.all(
-            joinedGuildIds.map(guildId =>
-              rest.put(Routes.applicationGuildCommands(readyClient.user.id, guildId), {
-                body: []
-              })
-            )
-          );
-          logger.info('Guild slash command overrides cleared');
-        }
-      }
+      await syncApplicationCommands({
+        mode: commandSyncMode,
+        applicationId: readyClient.user.id,
+        expectedGuildId: config.discord.guildId,
+        joinedGuildIds,
+        legacyGuildOnly: process.env.DISCORD_USE_GUILD_COMMANDS === 'true',
+        commandData,
+        signal: commandShutdown.signal,
+        rest: commandSyncMode === 'none' ? undefined : new REST().setToken(config.discord.token)
+      });
+      if (commandShutdown.signal.aborted) return;
+      scopedReady = true;
+      logger.info('Discord slash command startup mode completed', { mode: commandSyncMode });
     } catch (error) {
+      if (commandShutdown.signal.aborted) return;
       logger.error('Failed to register slash commands:', error);
+      if (commandSyncMode === 'guild-only') {
+        commandShutdown.abort();
+        process.exit(1);
+      }
     }
 
-    void (async () => {
-      const prewarmStart = Date.now();
+    if (commandSyncMode !== 'none') {
+      quotaReconciler?.start(commandShutdown.signal);
+      providerQuotaJournal?.start(commandShutdown.signal);
+      voiceQuotaJournal?.start(commandShutdown.signal);
+    }
 
-      try {
-        const customPrompts = await collectStartupCustomPrompts(joinedGuildIds, adminDb);
-        await Promise.allSettled([
-          contentSanitizer.prewarmRuntime(),
-          prewarmGuardrailsRuntime({ customPrompts })
-        ]);
+    if (commandSyncMode !== 'none')
+      void (async () => {
+        const prewarmStart = Date.now();
 
-        logger.info(
-          `Safety runtime warmed in ${Date.now() - prewarmStart}ms (${customPrompts.length} custom prompt(s) cached)`
-        );
-      } catch (error) {
-        logger.debug('Safety runtime prewarm failed', error);
-      }
-    })();
+        try {
+          const customPrompts = await collectStartupCustomPrompts(joinedGuildIds, adminDb);
+          await Promise.allSettled([
+            contentSanitizer.prewarmRuntime(),
+            prewarmGuardrailsRuntime({ customPrompts })
+          ]);
+
+          logger.info(
+            `Safety runtime warmed in ${Date.now() - prewarmStart}ms (${customPrompts.length} custom prompt(s) cached)`
+          );
+        } catch (error) {
+          logger.debug('Safety runtime prewarm failed', error);
+        }
+      })();
   });
 
   // Handle slash command interactions
   client.on(Events.InteractionCreate, async interaction => {
-    if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
+    // Application commands can reach the app without bot membership in the caller's guild.
+    if (
+      !admitsEvent(interaction.guildId) ||
+      !(await runtimeLease.verify()) ||
+      !admitsEvent(interaction.guildId)
+    )
+      return;
     const withInteractionRootTrace = async <T>(
       options: {
         name: string;
@@ -849,7 +1009,7 @@ export async function startBot(): Promise<void> {
             }
           }
 
-          await handleModalSubmit(interaction, adminDb);
+          await handleModalSubmit(interaction, adminDb, commandShutdown.signal);
         }
       );
       return;
@@ -937,8 +1097,12 @@ export async function startBot(): Promise<void> {
           });
         }
 
+        let execution: Promise<void> | undefined;
         try {
-          await executeCommandWithAnalytics(command, interaction, adminDb);
+          if (!admitsEvent(interaction.guildId)) return;
+          execution = executeCommandWithAnalytics(command, interaction, adminDb);
+          if (interaction.commandName === 'speak') pendingSpeakCommands.add(execution);
+          await execution;
         } catch (error) {
           logger.error(`Error executing ${interaction.commandName}:`, error);
           const reply: InteractionReplyOptions = {
@@ -952,14 +1116,22 @@ export async function startBot(): Promise<void> {
           } else {
             await interaction.reply(reply);
           }
+        } finally {
+          if (execution) pendingSpeakCommands.delete(execution);
         }
       }
     );
   });
 
   client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
-    if (!(radioCommand instanceof RadioCommand)) return;
     const guildId = newState.guild.id || oldState.guild.id;
+    if (!admitsEvent(guildId)) return;
+    if (newState.id === client.user?.id) {
+      voiceSessionManager.handleBotVoiceState(guildId, newState.channelId);
+    } else if (oldState.channelId !== newState.channelId) {
+      voiceSessionManager.handleRequesterVoiceState(guildId, newState.id, newState.channelId);
+    }
+    if (!(radioCommand instanceof RadioCommand)) return;
     const metadataInput = {
       guildId,
       channelId: newState.channelId || oldState.channelId,
@@ -988,7 +1160,12 @@ export async function startBot(): Promise<void> {
 
   // Handle guild join
   client.on(Events.GuildCreate, async guild => {
-    if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
+    if (!acceptsScopedGuildEvent(commandSyncMode, guild.id, config.discord.guildId)) {
+      logger.error('Scoped Discord runtime joined an unexpected guild');
+      await stopRuntime('guild scope change');
+      return;
+    }
+    if (!admitsEvent(guild.id) || !(await runtimeLease.verify()) || !admitsEvent(guild.id)) return;
     const metadataInput = {
       guildId: guild.id,
       messageType: 'system-event' as const,
@@ -1038,7 +1215,14 @@ export async function startBot(): Promise<void> {
 
   // Handle guild leave/kick
   client.on(Events.GuildDelete, async guild => {
-    if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
+    if (commandSyncMode !== 'legacy') {
+      if (acceptsScopedGuildEvent(commandSyncMode, guild.id, config.discord.guildId)) {
+        logger.error('Scoped Discord runtime left its expected guild');
+        await stopRuntime('guild scope change');
+      }
+      return;
+    }
+    if (!admitsEvent(guild.id) || !(await runtimeLease.verify()) || !admitsEvent(guild.id)) return;
     const metadataInput = {
       guildId: guild.id,
       messageType: 'system-event' as const,
@@ -1088,10 +1272,16 @@ export async function startBot(): Promise<void> {
   client.on(Events.MessageCreate, async message => {
     if (message.author.bot) return;
     if (!message.guildId) return;
-    if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
+    if (
+      !admitsEvent(message.guildId) ||
+      !(await runtimeLease.verify()) ||
+      !admitsEvent(message.guildId)
+    )
+      return;
     const botUserId = client.user?.id;
     if (!botUserId) return;
-    if (!(await shouldHandleAssistantMessage(message, botUserId))) return;
+    if (!(await shouldHandleAssistantMessage(message, botUserId)) || !admitsEvent(message.guildId))
+      return;
 
     try {
       const admitted = await db.claimAssistantMessage({
@@ -1100,8 +1290,10 @@ export async function startBot(): Promise<void> {
         channelId: message.channelId,
         userId: message.author.id
       });
-      if (!admitted) return;
+      // Keep a committed claim through shutdown to preserve at-most-once delivery.
+      if (!admitted || !admitsEvent(message.guildId)) return;
     } catch (error) {
+      if (!admitsEvent(message.guildId)) return;
       logger.error('Message admission failed closed', {
         errorType: error instanceof Error ? error.name : 'unknown'
       });
@@ -1152,14 +1344,28 @@ export async function startBot(): Promise<void> {
         tags: buildLangfuseTags(rootTraceMetadataInput)
       },
       async (messageTrace, langfuseTraceId) => {
+        let imageRejectionSettlementPending = false;
         try {
           const requestStart = Date.now();
+          const requestMonotonicStart = performance.now();
           void message.channel.sendTyping().catch(error => {
             logger.debug('Failed to send typing indicator', error);
           });
 
           const botMentionPattern = new RegExp(`<@!?${botUserId}>`, 'g');
-          const userContent = message.content.replace(botMentionPattern, '').trim();
+          const aliasKey = await getDatabaseIdentity().catch(() => {
+            logger.warn('Conversation alias key is unavailable');
+            return undefined;
+          });
+          const mentionLabelSuffix = aliasKey
+            ? createConversationLabelSuffix(aliasKey, guildId, message.channelId)
+            : undefined;
+          const contentWithoutBotMention = message.content.replace(botMentionPattern, '').trim();
+          const userContent = renderReadableUserMentions(
+            contentWithoutBotMention,
+            message,
+            mentionLabelSuffix
+          );
           const imageAttachments = message.attachments.filter(
             att => att.contentType?.startsWith('image/') && att.size <= 20 * 1024 * 1024
           );
@@ -1177,7 +1383,7 @@ export async function startBot(): Promise<void> {
 
           // === Phase 1: Gates (moderation + quota — can early-exit) ===
           const [replyContext, member, runtimeConfig] = await Promise.all([
-            resolveReplyContext(message, 2),
+            resolveReplyContext(message, 2, mentionLabelSuffix),
             memberPromise,
             adminDb.getServerRuntimeConfig(guildId)
           ]);
@@ -1255,6 +1461,10 @@ export async function startBot(): Promise<void> {
 
           const { processedContent, moderation } = moderationResult;
           const inputSafetyDecision = moderation.safetyDecision;
+          const deterministicDateRequest =
+            currentImageUrls.length === 0 &&
+            inputSafetyDecision?.action === 'allow' &&
+            isCurrentDateQuestion(processedContent);
           const inputNsfwRisk = hasSemanticNsfwInputRisk(processedContent);
 
           messageTrace?.update({
@@ -1353,9 +1563,13 @@ export async function startBot(): Promise<void> {
             );
           }
 
-          const promptSentiment = deterministicRangeRequest
-            ? classifyPromptDeterministic(processedContent)
-            : await sentimentClassifier.classifyPrompt(processedContent);
+          const promptSentiment =
+            deterministicRangeRequest ||
+            deterministicDateRequest ||
+            isCurrentStatusQuestion(processedContent) ||
+            isCurrentStatusFollowup(processedContent)
+              ? classifyPromptDeterministic(processedContent)
+              : await sentimentClassifier.classifyPrompt(processedContent);
           const sentimentApplied = shouldApplySentiment(promptSentiment);
           logger.info('Sentiment classification for prompt', {
             guildId,
@@ -1454,7 +1668,7 @@ export async function startBot(): Promise<void> {
             }
 
             visionUserLimit = visionQuotaCheck.max;
-          } else if (!deterministicRangeRequest) {
+          } else if (!deterministicRangeRequest && !deterministicDateRequest) {
             const quotaStatus = await quotaMiddleware.checkQuota(
               guildId,
               message.author.id,
@@ -1615,11 +1829,14 @@ export async function startBot(): Promise<void> {
             modelCircuitKey,
             promptHash
           );
-          const lowContextHistoryDisabled = !shouldIncludeConversationHistoryForPrompt({
-            latestUserText: conversationContext.mergedUserContent,
-            hasReplyContext: Boolean(conversationContext.directReplyMessageId),
-            hasVisionTargets: conversationContext.visionTargets.length > 0
-          });
+          const statusFollowup = isCurrentStatusFollowup(processedContent);
+          const lowContextHistoryDisabled =
+            !statusFollowup &&
+            !shouldIncludeConversationHistoryForPrompt({
+              latestUserText: conversationContext.mergedUserContent,
+              hasReplyContext: Boolean(conversationContext.directReplyMessageId),
+              hasVisionTargets: conversationContext.visionTargets.length > 0
+            });
           const contextReuseDisabledForTurn =
             Boolean(deterministicRangeResponse) ||
             inheritedContextDisabled ||
@@ -1627,7 +1844,12 @@ export async function startBot(): Promise<void> {
             lowContextHistoryDisabled;
 
           // Build memory retrieval as a parallel task
-          const memoryPromise = contextReuseDisabledForTurn
+          const skipMemoryForCurrentInformation =
+            contextReuseDisabledForTurn ||
+            deterministicDateRequest ||
+            isCurrentStatusQuestion(processedContent) ||
+            statusFollowup;
+          const memoryPromise = skipMemoryForCurrentInformation
             ? Promise.resolve({
                 context: '',
                 selected: [],
@@ -1674,7 +1896,7 @@ export async function startBot(): Promise<void> {
 
           // Run history fetch and memory retrieval in parallel
           const urlContextPromise = (async () => {
-            if (!hasUrlContextCandidate(conversationContext.mergedUserContent)) {
+            if (!hasUrlContextCandidate(contentWithoutBotMention)) {
               return { items: [], block: '' };
             }
 
@@ -1699,6 +1921,7 @@ export async function startBot(): Promise<void> {
             }
 
             return fetchUrlContextBlock(conversationContext.mergedUserContent, {
+              authoredText: contentWithoutBotMention,
               maxUrls: 2,
               maxCharsPerUrl: 700,
               timeoutMs: 2500,
@@ -1780,7 +2003,7 @@ export async function startBot(): Promise<void> {
             agentGraphConfig.searchEnabled,
             urlContext.items.length > 0
           );
-          const systemPrompt = `${baseSystemPrompt}${personaTurnInstruction}${webAccessInstruction}${buildVisionResponseInstruction(useVision)}`;
+          const systemPrompt = `${baseSystemPrompt}${personaTurnInstruction}${webAccessInstruction}${buildCurrentTimeInstruction(new Date(), process.env.TZ)}${buildVisionResponseInstruction(useVision)}`;
           const outputInputNsfwRisk =
             assistantSafetyPolicy === 'contextual_banter' && personaState === 'alternate'
               ? hasSemanticNsfwInputRisk(
@@ -1863,6 +2086,36 @@ export async function startBot(): Promise<void> {
             prunedHistoryForPrompt.length > 0 &&
             !lowContextHistoryDisabled;
           const historyForPrompt = includeConversationHistory ? prunedHistoryForPrompt : [];
+          const priorOwnUserTexts = ownPriorUserTexts(historyForPrompt, message.author.id);
+          const currentStatusQuestion = isCurrentStatusSearchRequest(
+            processedContent,
+            priorOwnUserTexts
+          );
+          const currentStatusSearchResult =
+            currentImageUrls.length === 0 &&
+            inputSafetyDecision?.action === 'allow' &&
+            !deterministicDateRequest &&
+            currentStatusQuestion
+              ? await lookupCurrentStatus({
+                  currentText: processedContent,
+                  priorUserTexts: priorOwnUserTexts,
+                  guildId,
+                  userId: message.author.id,
+                  messageId: message.id,
+                  member,
+                  maxResponseLength:
+                    MAX_DISCORD_MESSAGE_LENGTH -
+                    (promptFallbackNotice ? promptFallbackNotice.length + 2 : 0)
+                })
+              : null;
+          const deterministicCurrentResponse =
+            currentImageUrls.length === 0 && inputSafetyDecision?.action === 'allow'
+              ? deterministicDateRequest
+                ? formatCurrentDate(new Date(), process.env.TZ)
+                : currentStatusQuestion
+                  ? currentStatusSearchResult?.content || currentStatusNeedsSource(false)
+                  : null
+              : null;
           const conversationHistoryInstruction = buildConversationHistoryInstruction(
             includeConversationHistory
           );
@@ -1873,13 +2126,26 @@ export async function startBot(): Promise<void> {
             );
           }
 
-          const messages = historyForPrompt.map(msg => ({
-            role: msg.role,
-            content:
-              msg.role === 'user'
-                ? `[User: ${msg.userId}] ${msg.content}`
-                : sanitizeDiscordMassMentions(msg.content)
-          }));
+          const speakerLabels = conversationSpeakerLabels(
+            historyForPrompt,
+            userId => {
+              const historicalMember =
+                userId === message.author.id ? member : message.guild?.members.cache.get(userId);
+              return (
+                historicalMember?.displayName || message.client.users.cache.get(userId)?.username
+              );
+            },
+            mentionLabelSuffix
+          );
+          const messages = historyForPrompt.map(msg => {
+            if (msg.role !== 'user') {
+              return { role: msg.role, content: sanitizeDiscordMassMentions(msg.content) };
+            }
+            return {
+              role: msg.role,
+              content: `[User: ${speakerLabels.get(msg.userId)}] ${sanitizeDiscordMassMentions(renderHistoricalUserMentions(msg.content, speakerLabels))}`
+            };
+          });
           const recentAssistantMessages = prunedHistoryForPrompt
             .filter(message => message.role === 'assistant')
             .map(message => message.content);
@@ -1944,12 +2210,22 @@ export async function startBot(): Promise<void> {
             adapter: textProvider.name,
             routerDecision,
             routerReason,
-            generationSource: deterministicRangeResponse ? 'deterministic_range' : 'provider',
+            generationSource: deterministicRangeResponse
+              ? 'deterministic_range'
+              : deterministicCurrentResponse
+                ? currentStatusSearchResult?.searched
+                  ? 'current_status_search'
+                  : 'deterministic_current_information'
+                : 'provider',
             configuredMaxOutputTokens: configuredTextResponseTokens,
-            effectiveMaxOutputTokens: deterministicRangeResponse ? 0 : maxTextResponseTokens,
+            effectiveMaxOutputTokens:
+              deterministicRangeResponse || deterministicCurrentResponse
+                ? 0
+                : maxTextResponseTokens,
             hasConversationHistory: messages.length > 0,
             conversationMessageCount: messages.length,
-            usesTools: false,
+            usesTools: Boolean(currentStatusSearchResult?.searched),
+            searchProvider: currentStatusSearchResult?.providerName || null,
             supportsImages: Boolean(visionProvider?.analyzeImage),
             supportsVideo: Boolean(textProvider.capabilities?.videoGeneration),
             supportsAudio: false,
@@ -2037,7 +2313,14 @@ export async function startBot(): Promise<void> {
           let recoveryReason: 'safety' | 'quality' | null = null;
           let recoveryContextRetained = false;
           let recoveryStrategy: AssistantRecoveryStrategy | null = null;
-          const generationSource = deterministicRangeResponse ? 'deterministic_range' : 'provider';
+          const generationSource = deterministicRangeResponse
+            ? 'deterministic_range'
+            : deterministicCurrentResponse
+              ? currentStatusSearchResult?.searched
+                ? 'current_status_search'
+                : 'deterministic_current_information'
+              : 'provider';
+          const isDeterministicGeneration = generationSource !== 'provider';
           const traceableRangeBounds = Boolean(
             deterministicRangeResponse &&
             Math.abs(deterministicRangeResponse.start) <= MAX_TRACEABLE_RANGE_BOUND &&
@@ -2063,11 +2346,38 @@ export async function startBot(): Promise<void> {
                 hasPromptFallbackNotice: Boolean(promptFallbackNotice),
                 generationSource,
                 configuredMaxOutputTokens: configuredTextResponseTokens,
-                effectiveMaxOutputTokens: deterministicRangeResponse ? 0 : maxTextResponseTokens,
+                effectiveMaxOutputTokens:
+                  deterministicRangeResponse || deterministicCurrentResponse
+                    ? 0
+                    : maxTextResponseTokens,
                 temperature: 0.6
               }
             },
             async generation => {
+              if (deterministicCurrentResponse) {
+                const deterministicResponse = {
+                  content: deterministicCurrentResponse,
+                  model: 'deterministic-current-information',
+                  finishReason: 'stop' as const,
+                  providerFinishReason: 'deterministic_complete',
+                  usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+                };
+                generation?.update({
+                  output: {
+                    outputCharacters: deterministicCurrentResponse.length,
+                    hasContent: true,
+                    generationSource
+                  },
+                  metadata: {
+                    ...buildLangfuseTraceMetadata(generationMetadataInput),
+                    generationSource,
+                    finishReason: deterministicResponse.finishReason,
+                    providerFinishReason: deterministicResponse.providerFinishReason,
+                    completionTokens: 0
+                  }
+                });
+                return deterministicResponse;
+              }
               if (deterministicRangeResponse) {
                 const deterministicResponse = {
                   content: deterministicRangeResponse.content,
@@ -2256,18 +2566,33 @@ export async function startBot(): Promise<void> {
                   )
                     ? 12 * 60_000
                     : 180_000;
-                  const remainingMs = requestStart + mediaBudgetMs - Date.now();
+                  const remainingMs = requestMonotonicStart + mediaBudgetMs - performance.now();
                   if (remainingMs <= 0)
                     throw new globalThis.DOMException('Turn deadline exceeded', 'TimeoutError');
-                  textRoute.options.signal = AbortSignal.any([
-                    commandShutdown.signal,
-                    AbortSignal.timeout(remainingMs)
-                  ]);
+                  textRoute.options.signal = createTimedAbortSignal(
+                    remainingMs,
+                    commandShutdown.signal
+                  );
                 }
                 const providerToolExecutor = createProviderToolExecutor({
                   registry: providers,
                   signal: textRoute.options.signal,
                   preferredProviderName: textProvider.name,
+                  onImageRejectionSettlement: pending => {
+                    imageRejectionSettlementPending = pending;
+                  },
+                  onImageUsage: (provider, model, usage) => {
+                    void adminDb.logEvent({
+                      guildId,
+                      userId: message.author.id,
+                      eventType: 'provider_usage',
+                      command: 'image_generation',
+                      provider,
+                      model,
+                      success: true,
+                      ...usage
+                    });
+                  },
                   referenceImages: conversationContext.visionTargets
                     .map(target => target.url)
                     .slice(0, textProvider.capabilities?.maxImageReferences || 2),
@@ -2341,6 +2666,9 @@ export async function startBot(): Promise<void> {
                   }
                 });
 
+                if (imageRejectionSettlementPending) {
+                  throw new Error(IMAGE_QUOTA_SETTLEMENT_PENDING);
+                }
                 const recovery = await recoverUnsafeAgentResponse({
                   primaryResult: primaryGraphResult,
                   inputSafetyAction: inputSafetyDecision?.action || 'block',
@@ -3062,7 +3390,7 @@ export async function startBot(): Promise<void> {
             }
           }
 
-          if (!userRequestedRichFormatting) {
+          if (!userRequestedRichFormatting && generationSource !== 'current_status_search') {
             responseContent = responseContent
               .replace(/(\*\*|__|\*|_|~~|`)/g, '')
               .replace(/^#{1,6}\s+/gm, '')
@@ -3081,7 +3409,9 @@ export async function startBot(): Promise<void> {
 
           const deliverySafeguardsEnabled = await areGuildSafeguardsEnabled(guildId);
           if (deliverySafeguardsEnabled && !allowMildAssistantProfanity) {
-            const scrubbed = sanitizeAssistantProfanity(responseContent);
+            const scrubbed = sanitizeAssistantProfanity(responseContent, {
+              preserveUrls: generationSource === 'current_status_search'
+            });
             if (scrubbed.changed) {
               logger.info('Scrubbed mild profanity from assistant output', {
                 guildId,
@@ -3197,10 +3527,9 @@ export async function startBot(): Promise<void> {
             }
           }
 
-          const actualTokens =
-            generationSource === 'deterministic_range'
-              ? 0
-              : quotaMiddleware.getChargeableTextTokens(response.usage, responseContent);
+          const actualTokens = isDeterministicGeneration
+            ? 0
+            : quotaMiddleware.getChargeableTextTokens(response.usage, responseContent);
           if (usedVision) {
             const safeVisionUserLimit = Number.isFinite(visionUserLimit)
               ? visionUserLimit
@@ -3295,8 +3624,7 @@ export async function startBot(): Promise<void> {
                 model: response.model || requestedTextModel || undefined,
                 generationSource,
                 configuredMaxOutputTokens: configuredTextResponseTokens,
-                effectiveMaxOutputTokens:
-                  generationSource === 'deterministic_range' ? 0 : maxTextResponseTokens,
+                effectiveMaxOutputTokens: isDeterministicGeneration ? 0 : maxTextResponseTokens,
                 completionTokens: response.usage?.completionTokens,
                 finishReason: response.finishReason,
                 providerFinishReason: response.providerFinishReason,
@@ -3385,8 +3713,7 @@ export async function startBot(): Promise<void> {
               recoveryStrategy,
               generationSource,
               configuredMaxOutputTokens: configuredTextResponseTokens,
-              effectiveMaxOutputTokens:
-                generationSource === 'deterministic_range' ? 0 : maxTextResponseTokens,
+              effectiveMaxOutputTokens: isDeterministicGeneration ? 0 : maxTextResponseTokens,
               completionTokens: response.usage?.completionTokens ?? null,
               finishReason: response.finishReason || null,
               providerFinishReason: response.providerFinishReason || null,
@@ -3416,42 +3743,54 @@ export async function startBot(): Promise<void> {
 
           // Fire-and-forget: post-LLM writes don't block the user-facing response
           const assistantUserId = message.client.user?.id || message.author.id;
-          const conversationWrite = db.storeConversationTurn({
-            turnId: randomUUID(),
-            requesterUserId: message.author.id,
-            promptEligible: finalPersistenceEligible,
-            safetyState: finalSafetyState,
-            safetyCategories: finalSafetyCategories,
-            userMessage: {
-              guildId,
-              channelId: message.channelId,
-              userId: message.author.id,
-              discordMessageId: message.id,
-              promptHash,
-              role: 'user',
-              content: processedContent,
-              replyToMessageId: conversationContext.directReplyMessageId,
-              replyToUserId: conversationContext.directReplyUserId,
-              referencedContent: conversationContext.referencedContent || null,
-              imageSummary: imageSummaryBlock || null
-            },
-            assistantMessage: {
-              guildId,
-              channelId: message.channelId,
-              userId: assistantUserId,
-              discordMessageId: deliveredReply.id,
-              promptHash,
-              role: 'assistant',
-              content:
-                responseContent ||
-                (mediaResult ? `[${mediaResult.kind} delivered]` : '[empty response]'),
-              replyToMessageId: message.id,
-              replyToUserId: message.author.id,
-              referencedContent: null,
-              imageSummary: null
-            }
-          });
-          if (!finalPersistenceEligible) {
+          // Preserve stable text even if the model saw turn-local labels in its history.
+          const localLabels = [
+            ...speakerLabels.values(),
+            ...replyContext.chain.map(message => message.userName)
+          ];
+          const canStoreConversation =
+            Boolean(aliasKey) ||
+            ![processedContent, conversationContext.referencedContent, responseContent].some(
+              content => content && containsTurnLocalUserLabel(content, localLabels)
+            );
+          const conversationWrite = canStoreConversation
+            ? db.storeConversationTurn({
+                turnId: randomUUID(),
+                requesterUserId: message.author.id,
+                promptEligible: finalPersistenceEligible,
+                safetyState: finalSafetyState,
+                safetyCategories: finalSafetyCategories,
+                userMessage: {
+                  guildId,
+                  channelId: message.channelId,
+                  userId: message.author.id,
+                  discordMessageId: message.id,
+                  promptHash,
+                  role: 'user',
+                  content: processedContent,
+                  replyToMessageId: conversationContext.directReplyMessageId,
+                  replyToUserId: conversationContext.directReplyUserId,
+                  referencedContent: conversationContext.referencedContent || null,
+                  imageSummary: imageSummaryBlock || null
+                },
+                assistantMessage: {
+                  guildId,
+                  channelId: message.channelId,
+                  userId: assistantUserId,
+                  discordMessageId: deliveredReply.id,
+                  promptHash,
+                  role: 'assistant',
+                  content:
+                    responseContent ||
+                    (mediaResult ? `[${mediaResult.kind} delivered]` : '[empty response]'),
+                  replyToMessageId: message.id,
+                  replyToUserId: message.author.id,
+                  referencedContent: null,
+                  imageSummary: null
+                }
+              })
+            : Promise.resolve();
+          if (canStoreConversation && !finalPersistenceEligible) {
             logger.info('Stored conversation turn as ineligible for future prompt context', {
               guildId,
               channelId: message.channelId,
@@ -3465,8 +3804,8 @@ export async function startBot(): Promise<void> {
             userId: message.author.id,
             eventType: 'message_response',
             command: undefined,
-            provider: textProvider.name,
-            model: response.model || undefined,
+            provider: isDeterministicGeneration ? undefined : textProvider.name,
+            model: isDeterministicGeneration ? undefined : response.model || undefined,
             inputTokens: response.usage?.promptTokens || 0,
             outputTokens: response.usage?.completionTokens || actualTokens,
             tokensUsed: response.usage?.totalTokens || actualTokens,
@@ -3488,7 +3827,7 @@ export async function startBot(): Promise<void> {
             }
           });
 
-          if (usedVision || generationSource === 'deterministic_range') {
+          if (usedVision || isDeterministicGeneration) {
             Promise.all([conversationWrite, sentimentEvent]).catch(err => {
               logger.error('Failed to complete post-response writes:', err);
             });
@@ -3520,7 +3859,9 @@ export async function startBot(): Promise<void> {
           logger.error('Error handling message:', error);
           if (commandShutdown.signal.aborted) return;
           await message.reply({
-            content: 'Sorry, I encountered an error processing your request.',
+            content: imageRejectionSettlementPending
+              ? IMAGE_QUOTA_SETTLEMENT_PENDING
+              : 'Sorry, I encountered an error processing your request.',
             allowedMentions: { repliedUser: false, parse: [] }
           });
         }
@@ -3530,6 +3871,7 @@ export async function startBot(): Promise<void> {
 
   // Handle message reactions for feedback
   client.on(Events.MessageReactionAdd, async (reaction, user) => {
+    if (!admitsEvent(reaction.message.guildId)) return;
     await handleReactionFeedback({ reaction, user, client, adminDb, permissions, log: logger });
   });
 
@@ -3537,23 +3879,29 @@ export async function startBot(): Promise<void> {
     logger.error('Discord client error:', error);
   });
 
-  // Cleanup expired memories periodically
-  setInterval(
-    async () => {
-      try {
-        const [count] = await Promise.all([
-          db.cleanupExpiredMemories(),
-          db.cleanupAssistantMessageIngress()
-        ]);
-        if (count > 0) {
-          logger.info(`Cleaned up ${count} expired memories`);
+  // These cleanup queries cover every guild in the database.
+  if (commandSyncMode === 'legacy') {
+    const cleanupTimer = setInterval(
+      async () => {
+        try {
+          const [count] = await Promise.all([
+            db.cleanupExpiredMemories(),
+            db.cleanupAssistantMessageIngress()
+          ]);
+          if (count > 0) {
+            logger.info(`Cleaned up ${count} expired memories`);
+          }
+        } catch (error) {
+          logger.error('Error cleaning up memories:', error);
         }
-      } catch (error) {
-        logger.error('Error cleaning up memories:', error);
-      }
-    },
-    60 * 60 * 1000
-  ); // Every hour
+      },
+      60 * 60 * 1000
+    );
+    cleanupTimer.unref();
+    commandShutdown.signal.addEventListener('abort', () => clearInterval(cleanupTimer), {
+      once: true
+    });
+  }
 
   await client.login(config.discord.token);
 }

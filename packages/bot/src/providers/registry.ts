@@ -12,6 +12,7 @@ import { OpenAIProvider } from './openai';
 import { XAIProvider } from './xai';
 import { withLangfuseSpan } from '../telemetry/langfuse-client';
 import { OpenAIEmbeddingsProvider } from './openai-embeddings';
+import { createTimedAbortSignal, throwIfDispatchExpired } from '../runtime/abort-signals';
 
 export class ProviderRegistry {
   private textProviders: TextProvider[] = [];
@@ -111,10 +112,7 @@ export class ProviderRegistry {
           const request = {
             ...options,
             ...supplied,
-            signal: AbortSignal.any([
-              AbortSignal.timeout(60_000),
-              ...(supplied.signal ? [supplied.signal] : [])
-            ])
+            signal: createTimedAbortSignal(60_000, supplied.signal)
           };
           const generationSequence = ++generationIndex;
           const attempt = async (
@@ -122,7 +120,7 @@ export class ProviderRegistry {
             params: TextGenerationOptions,
             index: number
           ) => {
-            params.signal?.throwIfAborted();
+            throwIfDispatchExpired(params.signal);
             return withLangfuseSpan(
               {
                 name: 'text.provider-attempt',
@@ -141,6 +139,7 @@ export class ProviderRegistry {
                       ...quota,
                       operationKey: `${quota.operationKey}:${generationSequence}:${index}`,
                       requestedAmount: reservedAmount,
+                      signal: params.signal,
                       beforeAttempt: () => params.signal?.throwIfAborted(),
                       execute: () =>
                         target.generateText(messages, { ...params, maxTokens: reservedAmount }),

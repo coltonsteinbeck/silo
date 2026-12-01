@@ -1,9 +1,11 @@
+import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
 import {
   ChatInputCommandInteraction,
   GuildMember,
   SlashCommandBuilder,
   ChannelType,
+  PermissionFlagsBits,
   ThreadAutoArchiveDuration
 } from 'discord.js';
 import { summarizeTextForTrace, withLangfuseGeneration } from '../telemetry/langfuse-client';
@@ -35,10 +37,7 @@ export class ThreadCommand implements Command {
   ) {}
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
-    const signal = AbortSignal.any([
-      AbortSignal.timeout(60_000),
-      ...(this.shutdownSignal ? [this.shutdownSignal] : [])
-    ]);
+    const signal = createTimedAbortSignal(60_000, this.shutdownSignal);
     signal.throwIfAborted();
     await interaction.deferReply();
 
@@ -48,6 +47,15 @@ export class ThreadCommand implements Command {
       interaction.channel.type !== ChannelType.GuildText
     ) {
       await interaction.editReply('This command can only be used in text channels.');
+      return;
+    }
+
+    const threadPermissions = [
+      PermissionFlagsBits.ViewChannel,
+      PermissionFlagsBits.CreatePublicThreads
+    ];
+    if (!interaction.memberPermissions?.has(threadPermissions)) {
+      await interaction.editReply('You need permission to create public threads in this channel.');
       return;
     }
 
@@ -189,6 +197,10 @@ export class ThreadCommand implements Command {
     }
 
     signal.throwIfAborted();
+    if (!interaction.channel.permissionsFor(interaction.user.id)?.has(threadPermissions)) {
+      await interaction.editReply('You need permission to create public threads in this channel.');
+      return;
+    }
     // Create thread
     const thread = await interaction.channel.threads.create({
       name: threadName,
