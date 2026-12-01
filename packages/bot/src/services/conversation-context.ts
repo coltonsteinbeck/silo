@@ -206,9 +206,16 @@ const HISTORICAL_YEAR = /\b(?:in|during|back in|from|as of)\s+(?:19|20)\d{2}\b(?
 const PAST_TENSE_QUESTION = /^(?:(?:what|which|when)\s+)?(?:was|were|did)\b/i;
 const HISTORICAL_RELATIVE_PERIOD =
   /\b(?:yesterday|last (?:week|month|quarter|year)|(?:\d+|an?) (?:days?|weeks?|months?|quarters?|years?) ago)\b/gi;
-const CALENDAR_DATE =
-  /\b(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}|(?:19|20)\d{2}-\d{2}-\d{2})\b/gi;
+const CALENDAR_MONTH =
+  '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const CALENDAR_DAY = String.raw`\d{1,2}(?:st|nd|rd|th)?`;
+const CALENDAR_YEAR = String.raw`(?:19|20)\d{2}`;
+const CALENDAR_DATE = new RegExp(
+  String.raw`\b(?:(?:${CALENDAR_MONTH}\s+${CALENDAR_DAY}|${CALENDAR_DAY}\s+${CALENDAR_MONTH}),?\s+${CALENDAR_YEAR}|${CALENDAR_YEAR}-\d{2}-\d{2})\b`,
+  'gi'
+);
 const CURRENT_TIME_CUE = /\b(?:today|now|currently|this week)\b/i;
+const STATUS_SENTENCES = new Intl.Segmenter('en', { granularity: 'sentence' });
 const STATUS_PREDICATE_AFTER_DATE =
   /^\s*(?:[,)]\s*)?(?:(?:already|ever|finally|just|officially|still|yet)\s+)*(?:availab(?:le|ility)|support(?:ed|s)?|launch(?:ed|es)?|releas(?:e|ed|es)|ship(?:ped|s)?|arriv(?:e|ed|es)|come out|came out|out|receiv(?:e|ed|es)|get|got|have|had|remain(?:ed|s)?)\b/i;
 const CURRENT_STATUS_SUBJECT =
@@ -316,7 +323,12 @@ export function hasHistoricalStatusReference(text: string): boolean {
     ...text.matchAll(CALENDAR_DATE)
   ].filter(isOutsideSubject);
   const dates = [...years, ...otherDates];
-  const afterDate = (date: RegExpMatchArray) => text.slice((date.index ?? 0) + date[0].length);
+  const sentences = STATUS_SENTENCES.segment(text);
+  const afterDate = (date: RegExpMatchArray) => {
+    const end = (date.index ?? 0) + date[0].length;
+    const sentence = sentences.containing(end - 1);
+    return sentence ? text.slice(end, sentence.index + sentence.segment.length) : '';
+  };
   const isEventDate = (date: RegExpMatchArray) => {
     const suffix = afterDate(date).replace(/^\s*,\s*if any\s*,/i, '');
     return !STATUS_PREDICATE_AFTER_DATE.test(suffix) && !CURRENT_TIME_CUE.test(suffix);
@@ -353,7 +365,18 @@ export function isCurrentStatusQuestion(text: string, previousUserText?: string 
     isLinkedPageContextRequest(normalized)
   )
     return false;
-  if (hasHistoricalStatusReference(normalized)) return false;
+  if (hasHistoricalStatusReference(normalized)) {
+    for (const { segment } of STATUS_SENTENCES.segment(normalized)) {
+      const question = segment.trim();
+      if (
+        question.length < normalized.length &&
+        question.endsWith('?') &&
+        isCurrentStatusQuestion(question)
+      )
+        return true;
+    }
+    return false;
+  }
   if (SERVICE_STATUS_QUESTION.test(normalized) && !NON_OUTAGE_DOWN_PREDICATE.test(normalized))
     return true;
   if (explainsStatus) return true;

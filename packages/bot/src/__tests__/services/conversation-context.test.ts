@@ -6,6 +6,7 @@ import {
   buildCurrentTimeInstruction,
   currentStatusNeedsSource,
   formatCurrentDate,
+  hasHistoricalStatusReference,
   isCurrentDateQuestion,
   isCurrentStatusQuestion,
   buildWebAccessInstruction,
@@ -152,6 +153,29 @@ describe('conversation-context', () => {
     expect(isCurrentStatusQuestion('What is the latest version of Product X as of 2020?')).toBe(
       false
     );
+    expect(
+      isCurrentStatusQuestion(
+        'What is the latest version of Product X as of 2020? I need the answer today.'
+      )
+    ).toBe(false);
+    expect(
+      isCurrentStatusQuestion(
+        'Does the ExampleOS 5 operating system still support updates as of 1 November 2025?'
+      )
+    ).toBe(false);
+    expect(
+      isCurrentStatusQuestion('Does the ExampleOS 5 operating system still support updates?')
+    ).toBe(true);
+    expect(
+      hasHistoricalStatusReference(
+        'Was the software introduced on 2024-01-01 in the U.S. patched today?'
+      )
+    ).toBe(false);
+    expect(
+      isCurrentStatusQuestion(
+        'As of 2024, which SDK versions were supported? Which versions are supported today?'
+      )
+    ).toBe(true);
     expect(
       isCurrentStatusQuestion('Does the version available as of 2020 still receive updates?')
     ).toBe(true);

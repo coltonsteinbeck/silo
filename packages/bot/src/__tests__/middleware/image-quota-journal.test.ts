@@ -377,7 +377,7 @@ test('scoped provider replay progresses past foreign entries without consuming t
   const identity = async () => 'database';
   const shared = new ProviderQuotaJournal(store, 'app', identity, directory);
   const scope = new ScopedQuotaJournalReplay(
-    async keys => new Set(keys.filter(key => key === 'z-local'))
+    async keys => new Set(keys.filter(key => key.startsWith('z-local')))
   );
   const scoped = new ProviderQuotaJournal(store, 'app', identity, directory, scope);
   try {
@@ -389,6 +389,12 @@ test('scoped provider replay progresses past foreign entries without consuming t
     await scoped.flush();
     expect(commit).toHaveBeenCalledTimes(1);
     expect(commit).toHaveBeenCalledWith('z-local', 1);
+    shared.recordActual('z-local-shutdown', 2);
+    await scoped.drainOnShutdown(new AbortController().signal);
+    expect(commit.mock.calls).toEqual([
+      ['z-local', 1],
+      ['z-local-shutdown', 2]
+    ]);
     await shared.flush();
     expect(commit).toHaveBeenCalledWith('foreign-0', 1);
   } finally {

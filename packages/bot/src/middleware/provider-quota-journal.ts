@@ -350,44 +350,42 @@ export class ProviderQuotaJournal {
         );
         const load = (cursor: string | null, limit: number) =>
           pendingRows.all(due, inFlight, closingSignal ? 1 : 0, cursor, limit);
-        const pending = this.replayScope
-          ? await this.replayScope.page(
-              'provider-outcomes',
-              load,
-              row => row.key,
-              REPLAY_BATCH_SIZE
-            )
-          : load(null, REPLAY_BATCH_SIZE);
-        for (const row of pending) {
-          if (stopped()) return;
-          try {
-            // Claim the start before awaiting the database so a replaced worker cannot dispatch it.
-            if (
-              row.kind === 'unstarted' &&
-              db.run('UPDATE starts SET recovering = 1 WHERE key = ?', [row.key]).changes !== 1
-            ) {
-              continue;
-            }
-            await this.settle(row);
-            db.run(deleteOutcome[row.kind], [row.key]);
-          } catch {
+        const source = closingSignal ? 'provider-shutdown-outcomes' : 'provider-outcomes';
+        do {
+          const pending = this.replayScope
+            ? await this.replayScope.page(source, load, row => row.key, REPLAY_BATCH_SIZE)
+            : load(null, REPLAY_BATCH_SIZE);
+          for (const row of pending) {
             if (stopped()) return;
             try {
-              db.run(retryOutcome[row.kind], [Date.now() + REPLAY_INTERVAL_MS, row.key]);
-            } catch (error) {
-              logger.warn('Provider quota retry time could not be updated', {
-                outcome: row.kind,
-                errorType: error instanceof Error ? error.name : 'unknown'
-              });
+              // Claim the start before awaiting the database so a replaced worker cannot dispatch it.
+              if (
+                row.kind === 'unstarted' &&
+                db.run('UPDATE starts SET recovering = 1 WHERE key = ?', [row.key]).changes !== 1
+              ) {
+                continue;
+              }
+              await this.settle(row);
+              db.run(deleteOutcome[row.kind], [row.key]);
+            } catch {
+              if (stopped()) return;
+              try {
+                db.run(retryOutcome[row.kind], [Date.now() + REPLAY_INTERVAL_MS, row.key]);
+              } catch (error) {
+                logger.warn('Provider quota retry time could not be updated', {
+                  outcome: row.kind,
+                  errorType: error instanceof Error ? error.name : 'unknown'
+                });
+              }
+              logger.warn(
+                row.kind === 'unstarted'
+                  ? 'Provider start remains queued until reservation recovery can be confirmed'
+                  : 'Provider quota outcome remains queued for settlement',
+                { outcome: row.kind }
+              );
             }
-            logger.warn(
-              row.kind === 'unstarted'
-                ? 'Provider start remains queued until reservation recovery can be confirmed'
-                : 'Provider quota outcome remains queued for settlement',
-              { outcome: row.kind }
-            );
           }
-        }
+        } while (closingSignal && !stopped() && this.replayScope?.hasMore(source));
         if (closingSignal) {
           const remaining =
             db

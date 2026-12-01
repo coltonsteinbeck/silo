@@ -25,6 +25,10 @@ export class ScopedQuotaJournalReplay {
 
   constructor(private readonly lookup: (keys: string[]) => Promise<Set<string>>) {}
 
+  hasMore(source: string): boolean {
+    return this.cursors.has(source);
+  }
+
   async page<T>(
     source: string,
     load: (after: string, limit: number) => T[],
