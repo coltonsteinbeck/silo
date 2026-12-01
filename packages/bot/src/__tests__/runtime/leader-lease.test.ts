@@ -31,10 +31,14 @@ describe('runtime leader lease', () => {
     expect(await lease.verify()).toBe(true);
     expect(client.connect).toHaveBeenCalledTimes(1);
     expect(client.query.mock.calls[0]?.[0]).toMatchObject({
-      text: 'SELECT pg_try_advisory_lock($1::bigint) AS acquired',
+      text: "SET idle_session_timeout = '30s'",
       query_timeout: 5000
     });
     expect(client.query.mock.calls[1]?.[0]).toMatchObject({
+      text: 'SELECT pg_try_advisory_lock($1::bigint) AS acquired',
+      query_timeout: 5000
+    });
+    expect(client.query.mock.calls[2]?.[0]).toMatchObject({
       text: expect.stringContaining('pid = pg_backend_pid()'),
       query_timeout: 5000
     });
@@ -54,6 +58,20 @@ describe('runtime leader lease', () => {
     });
     await expect(acquire()).rejects.toThrow('connection unavailable');
     expect(client.end).toHaveBeenCalledTimes(1);
+  });
+
+  test('closes the session before attempting ownership if PostgreSQL rejects the idle timeout', async () => {
+    const { client, acquire, onLost } = harness();
+    client.query.mockImplementationOnce(async () => {
+      throw new Error('idle timeout unavailable');
+    });
+    await expect(acquire()).rejects.toThrow('idle timeout unavailable');
+    expect(client.query).toHaveBeenCalledTimes(1);
+    expect(client.query.mock.calls[0]?.[0]).toMatchObject({
+      text: "SET idle_session_timeout = '30s'"
+    });
+    expect(client.end).toHaveBeenCalledTimes(1);
+    expect(onLost).not.toHaveBeenCalled();
   });
 
   test('an expired heartbeat cannot be revived by a late successful ownership check', async () => {
@@ -76,7 +94,7 @@ describe('runtime leader lease', () => {
     await second.acquire();
     await third.acquire('application-two');
     const key = (h: ReturnType<typeof harness>) =>
-      (h.client.query.mock.calls[0]?.[0] as { values: string[] }).values[0];
+      (h.client.query.mock.calls[1]?.[0] as { values: string[] }).values[0];
     expect(key(first)).toBe(key(second));
     expect(key(first)).not.toBe(key(third));
   });
@@ -115,7 +133,7 @@ describe('runtime leader lease', () => {
     client.query.mockImplementationOnce(() => new Promise(resolve => (complete = resolve)));
     const first = lease.verify();
     const second = lease.verify();
-    expect(client.query).toHaveBeenCalledTimes(2);
+    expect(client.query).toHaveBeenCalledTimes(3);
     complete({ rows: [{ acquired: false, held: false }] });
     expect(await first).toBe(false);
     expect(await second).toBe(false);
