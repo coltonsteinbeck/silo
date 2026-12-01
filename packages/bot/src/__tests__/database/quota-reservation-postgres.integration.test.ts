@@ -1918,8 +1918,10 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         await locker.query('BEGIN');
         if (heldRow === 'guild insert') {
           await locker.query(
-            'INSERT INTO public.guild_daily_usage (guild_id, usage_date) VALUES ($1, CURRENT_DATE)',
-            [olderGuild]
+            `INSERT INTO public.guild_daily_usage (guild_id, usage_date)
+             SELECT guild_id, usage_date FROM public.quota_usage_reservations
+             WHERE idempotency_key = $1`,
+            [keys[0]]
           );
         } else if (heldRow === 'guild row') {
           await locker.query(
