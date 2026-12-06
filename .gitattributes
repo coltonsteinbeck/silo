@@ -1,0 +1,2 @@
+# Preserve upstream unified-diff context without treating it as source indentation.
+patches/@discordjs%2Fnode-pre-gyp@0.4.5.patch whitespace=-blank-at-eol,-space-before-tab

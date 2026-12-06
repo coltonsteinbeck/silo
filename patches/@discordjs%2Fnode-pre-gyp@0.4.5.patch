@@ -1,0 +1,47 @@
+diff --git a/lib/clean.js b/lib/clean.js
+index 211d538bece30cf72fd1e804e0a0ef981618167c..fc71067921fe06e470105210cfe4c0760096ac40 100644
+--- a/lib/clean.js
++++ b/lib/clean.js
+@@ -2,7 +2,7 @@ module.exports = exports = clean;
+ 
+ exports.usage = 'Removes the entire folder containing the compiled .node module';
+ 
+-const rm = require('rimraf');
++const { rimraf } = require('rimraf');
+ const exists = require('fs').exists || require('path').exists;
+ const versioning = require('./util/versioning.js');
+ const napi = require('./util/napi.js');
+@@ -21,7 +21,7 @@ function clean(gyp, argv, callback) {
+ 	exists(to_delete, (found) => {
+ 		if (found) {
+ 			if (!gyp.opts.silent_clean) console.log(`[${package_json.name}] Removing "%s"`, to_delete);
+-			return rm(to_delete, callback);
++			return rimraf(to_delete).then(() => callback(), callback);
+ 		}
+ 		return callback();
+ 	});
+diff --git a/lib/util/napi.js b/lib/util/napi.js
+index 5f07024b43b4aa036d84757d522a651871d7397c..961441bc308b95d774545594c8a25f687a06ba5a 100644
+--- a/lib/util/napi.js
++++ b/lib/util/napi.js
+@@ -170,16 +170,16 @@ module.exports.get_napi_build_version_from_command_args = (command_args) => {
+ 
+ module.exports.swap_build_dir_out = (napi_build_version) => {
+ 	if (napi_build_version) {
+-		const rm = require('rimraf');
+-		rm.sync(module.exports.get_build_dir(napi_build_version));
++		const { rimrafSync } = require('rimraf');
++		rimrafSync(module.exports.get_build_dir(napi_build_version));
+ 		fs.renameSync('build', module.exports.get_build_dir(napi_build_version));
+ 	}
+ };
+ 
+ module.exports.swap_build_dir_in = (napi_build_version) => {
+ 	if (napi_build_version) {
+-		const rm = require('rimraf');
+-		rm.sync('build');
++		const { rimrafSync } = require('rimraf');
++		rimrafSync('build');
+ 		fs.renameSync(module.exports.get_build_dir(napi_build_version), 'build');
+ 	}
+ };
