@@ -1,0 +1,119 @@
+import type { Pool } from 'pg';
+
+type SourceKey = {
+  guildId: string;
+  channelId: string;
+  messageId: string;
+  createdAt: Date;
+};
+
+type SourceMessage = SourceKey & {
+  authorId: string;
+  revision: Date;
+  body: string;
+};
+
+export class CommunityMemoryStore {
+  constructor(private readonly pool: Pick<Pool, 'query'>) {}
+
+  async setChannel(guildId: string, channelId: string, mode: 'off' | 'manual' | 'automatic') {
+    if (mode === 'off') {
+      await this.pool.query(
+        'DELETE FROM app_private.community_memory_channels WHERE guild_id = $1 AND channel_id = $2',
+        [guildId, channelId]
+      );
+      return;
+    }
+    await this.pool.query(
+      `INSERT INTO app_private.community_memory_channels (guild_id, channel_id, automatic)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (guild_id, channel_id) DO UPDATE SET automatic = EXCLUDED.automatic`,
+      [guildId, channelId, mode === 'automatic']
+    );
+  }
+
+  async setConsent(guildId: string, authorId: string, enabled: boolean) {
+    await this.pool.query(
+      enabled
+        ? `INSERT INTO app_private.community_memory_consent (guild_id, author_id)
+           VALUES ($1, $2) ON CONFLICT DO NOTHING`
+        : 'DELETE FROM app_private.community_memory_consent WHERE guild_id = $1 AND author_id = $2',
+      [guildId, authorId]
+    );
+  }
+
+  async capture(message: SourceMessage, mode: 'manual' | 'automatic'): Promise<boolean> {
+    const body = message.body.trim();
+    if (!body || body.length > 2000) return false;
+    const result = await this.pool.query(
+      `INSERT INTO app_private.community_memory_sources AS existing
+         (guild_id, channel_id, message_id, author_id, body, source_created_at, source_revision, expires_at)
+       SELECT $1, $2, $3, $4, $5, $6::timestamptz, $7, $6::timestamptz + interval '720 hours'
+       FROM app_private.community_memory_channels channel
+       JOIN app_private.community_memory_consent consent
+         ON consent.guild_id = channel.guild_id AND consent.author_id = $4
+       WHERE channel.guild_id = $1 AND channel.channel_id = $2
+         AND ($8 = 'manual' OR channel.automatic)
+         AND $6::timestamptz >= greatest(channel.enabled_at, consent.consented_at)
+         AND $6::timestamptz BETWEEN now() - interval '720 hours' AND now()
+       FOR SHARE OF channel, consent
+       ON CONFLICT (guild_id, channel_id, message_id) DO UPDATE SET
+         body = EXCLUDED.body, source_revision = EXCLUDED.source_revision
+       WHERE existing.author_id = EXCLUDED.author_id
+         AND existing.source_revision < EXCLUDED.source_revision`,
+      [
+        message.guildId,
+        message.channelId,
+        message.messageId,
+        message.authorId,
+        body,
+        message.createdAt,
+        message.revision,
+        mode
+      ]
+    );
+    return result.rowCount === 1;
+  }
+
+  async forgetSource(source: SourceKey) {
+    // Retain only the key until the source could no longer be admitted.
+    await this.pool.query(
+      `INSERT INTO app_private.community_memory_sources
+         (guild_id, channel_id, message_id, source_created_at, source_revision, expires_at)
+       SELECT $1, $2, $3, $4::timestamptz, $4::timestamptz, $4::timestamptz + interval '720 hours'
+       FROM app_private.community_memory_channels WHERE guild_id = $1 AND channel_id = $2
+         AND $4::timestamptz BETWEEN now() - interval '720 hours' AND now()
+       ON CONFLICT (guild_id, channel_id, message_id) DO UPDATE SET author_id = NULL, body = NULL`,
+      [source.guildId, source.channelId, source.messageId, source.createdAt]
+    );
+  }
+
+  async searchSourceIds(guildId: string, channelId: string, query: string) {
+    const search = query.trim().slice(0, 200);
+    if (!search) return [];
+    // The caller fetches source messages and revalidates permissions before disclosure.
+    const result = await this.pool.query<{ message_id: string; source_revision: Date }>(
+      `SELECT message_id, source_revision
+       FROM app_private.community_memory_sources
+       WHERE guild_id = $1 AND channel_id = $2 AND expires_at > now()
+         AND to_tsvector('simple', body) @@ websearch_to_tsquery('simple', $3)
+       ORDER BY source_created_at DESC, message_id DESC
+       LIMIT 10`,
+      [guildId, channelId, search]
+    );
+    return result.rows;
+  }
+
+  async purgeExpired(): Promise<number> {
+    const result = await this.pool.query(
+      `DELETE FROM app_private.community_memory_sources
+       WHERE (guild_id, channel_id, message_id) IN (
+         SELECT guild_id, channel_id, message_id
+         FROM app_private.community_memory_sources
+         WHERE expires_at <= now() ORDER BY expires_at
+         LIMIT 250 FOR UPDATE SKIP LOCKED
+       )`
+    );
+    return result.rowCount ?? 0;
+  }
+}

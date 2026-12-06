@@ -29,6 +29,7 @@ const child = Bun.spawn(
     process.execPath,
     '--no-env-file',
     'test',
+    'packages/bot/src/__tests__/database/community-memory-postgres.integration.test.ts',
     'packages/bot/src/__tests__/database/quota-reservation-postgres.integration.test.ts',
     ...(release
       ? ['packages/bot/src/__tests__/database/pool-reuse-postgres.integration.test.ts']
@@ -41,6 +42,7 @@ const child = Bun.spawn(
       RUN_QUOTA_ADMIN_FIXTURES: 'true',
       RUN_INGRESS_DB_TESTS: 'true',
       QUOTA_TEST_DATABASE_URL: input,
+      SILO_COMMUNITY_TEST_DATABASE_URL: input,
       RUN_POOL_REUSE_DB_TESTS: 'true',
       POOL_REUSE_TEST_DATABASE_URL: input,
       POOL_REUSE_TEST_DATABASE_PORT: target.port,
