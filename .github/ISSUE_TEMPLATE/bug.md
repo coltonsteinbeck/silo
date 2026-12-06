@@ -1,34 +1,14 @@
 ---
-name: Bug Report
-about: Report a bug or issue
-title: '[BUG] '
-labels: 'bug'
+name: Bug report
+about: Report a reproducible problem
+title: ''
+labels: bug
 ---
 
-## Description
-Describe the bug clearly and concisely.
+## What happened?
 
-## Steps to Reproduce
-1. 
-2. 
-3. 
+Describe the expected and observed behavior. Include a minimal example with synthetic inputs.
 
-## Expected Behavior
-What should happen?
+## Where did it happen?
 
-## Actual Behavior
-What actually happens?
-
-## Environment
-- OS: 
-- Bun version: 
-- Deployment mode: (self-hosted / development / production)
-- Provider(s): (openai / xai)
-
-## Logs
-```
-Paste relevant error logs here
-```
-
-## Additional Context
-Any other context or screenshots?
+Include the release or Git SHA, Bun version, deployment mode, and affected command or provider. Add a redacted error code or log excerpt if available. Keep credentials, private Discord messages, and raw traces out of public issues. Report vulnerabilities through SECURITY.md.

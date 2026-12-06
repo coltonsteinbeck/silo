@@ -1,70 +1,42 @@
-# ================================================
-# SILO DISCORD BOT - PRODUCTION DOCKER COMPOSE
-# ================================================
-# Full stack: Bot + Postgres + Redis
-#
-# Usage:
-#   1. Copy .env.example to .env and fill in your values
-#   2. docker-compose -f docker-compose.prod.yml up -d
-#
-# For cloud databases (Supabase, etc.), remove the postgres service
-# and set DATABASE_URL in .env to your cloud connection string.
-
 services:
-  # Discord Bot
   bot:
     build: .
     container_name: silo-bot
     restart: unless-stopped
     env_file: .env
     environment:
-      - DATABASE_URL=postgresql://silo:${POSTGRES_PASSWORD:-changeme}@postgres:5432/silo
-      - REDIS_URL=redis://redis:6379
-      - SILO_VOICE_QUOTA_DIRECTORY=/var/lib/voice-quota/journal
+      DATABASE_URL: postgresql://silo@postgres:5432/silo
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      SILO_VOICE_QUOTA_DIRECTORY: /var/lib/voice-quota/journal
     volumes:
       - voice_quota:/var/lib/voice-quota
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_started
     networks:
       - silo-network
 
-  # PostgreSQL Database
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16@sha256:a36250871de0833b8757561c72f2477ef1ddd1101afa4e617fb552e0de514c6b
     container_name: silo-postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: silo
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: silo
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./supabase/migrations:/docker-entrypoint-initdb.d:ro
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U silo -d silo"]
+      test: ["CMD-SHELL", "pg_isready -h \"$${HOSTNAME}\" -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
       timeout: 5s
       retries: 5
     networks:
       - silo-network
 
-  # Redis Cache
-  redis:
-    image: redis:7-alpine
-    container_name: silo-redis
-    restart: unless-stopped
-    command: redis-server --appendonly yes
-    volumes:
-      - redis_data:/data
-    networks:
-      - silo-network
-
 volumes:
   postgres_data:
-  redis_data:
   voice_quota:
 
 networks:

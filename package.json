@@ -1,6 +1,6 @@
 {
   "name": "silo",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "packageManager": "bun@1.4.5",
   "private": true,
   "type": "module",
@@ -15,9 +15,7 @@
     "runtime:tls-memory": "node scripts/tls-memory-repro.mjs",
     "dev": "bun run --filter '*' dev",
     "dev:bot": "bun --watch packages/bot/src/index.ts",
-    "predev:bot": "bun test",
-    "start:prod": "bun packages/bot/src/shard.ts",
-    "prestart:prod": "bun test",
+    "start:prod": "bun packages/bot/src/index.ts",
     "start:pm2": "pm2 start ecosystem.config.json",
     "stop:pm2": "pm2 stop silo",
     "restart:pm2": "pm2 restart silo",

@@ -84,6 +84,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7 # v1
@@ -104,8 +105,10 @@ jobs:
       - name: Repo Hygiene
         run: bun run hygiene:check
 
-      - name: Diff Whitespace
-        run: git diff --check
+      # The first parent of GitHub's PR merge commit is the base revision.
+      - name: Pull request whitespace
+        if: github.event_name == 'pull_request'
+        run: git diff --check HEAD^1 HEAD
 
       - name: Build
         run: bun run build

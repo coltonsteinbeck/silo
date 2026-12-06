@@ -1,31 +1,19 @@
-## Description
-Briefly describe the changes in this PR.
+## Summary
 
-## Type of Change
-- [ ] Bug fix
-- [ ] New feature
-- [ ] Enhancement
-- [ ] Documentation
-- [ ] Test update
-- [ ] Refactor
+Describe the behavior that changes. Link the issue if applicable.
 
-## Related Issues
-Closes #(issue number)
+## Why
 
-## Changes Made
-- 
-- 
-- 
+What problem does this solve?
 
-## Testing
-How were these changes tested?
+## What changed
 
-## Checklist
-- [ ] Tests pass (`bun test`)
-- [ ] Lint passes (`bun lint`)
-- [ ] Types check (`bun type-check`)
-- [ ] Docs updated (if needed)
-- [ ] Migration reviewed (if applicable)
+List the changes reviewers need to understand. Keep unrelated changes out.
 
-## Deployment Notes
-Any special instructions for deploying this change?
+## Validation
+
+Name the regression or checks that cover the change and their results. Use synthetic examples; keep sensitive data out.
+
+## Compatibility and security
+
+When relevant, document compatibility, upgrade order, and rollback considerations without including environment-specific details. Remove this section if not applicable.

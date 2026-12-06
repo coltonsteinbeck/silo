@@ -28,7 +28,6 @@ The connection string above is for the disposable development database. See
 
 - Bun 1.4.5 (the validated release runtime)
 - PostgreSQL database (local Docker, Supabase, or any Postgres provider)
-- Redis (for rate limiting)
 - Discord Bot Token
 
 ### Local Setup with Docker
@@ -103,8 +102,6 @@ bash scripts/migrate.sh --target remote --status
 # Apply only pending migrations (remote target)
 bash scripts/migrate.sh --target remote
 
-# Start local Redis
-docker run -d -p 6379:6379 redis:7-alpine
 ```
 
 Edit `.env` with your credentials:
@@ -113,7 +110,6 @@ Edit `.env` with your credentials:
 DISCORD_TOKEN=your_bot_token
 DISCORD_CLIENT_ID=your_client_id
 DATABASE_URL=postgresql://...  # Your Postgres connection string
-REDIS_URL=redis://localhost:6379
 OPENAI_API_KEY=your_openai_key  # For text, images, and voice
 # or
 XAI_API_KEY=your_xai_key  # For text, images, and video
@@ -125,7 +121,7 @@ XAI_API_KEY=your_xai_key  # For text, images, and video
 # Development
 bun run dev:bot
 
-# Production (with sharding)
+# Production
 bun run start:prod
 ```
 
@@ -221,8 +217,9 @@ docker run -d \
   --restart unless-stopped \
   silo-bot:latest
 
-# Or with docker-compose (includes Postgres + Redis)
-docker-compose -f docker-compose.prod.yml up -d
+# Or run the bot with bundled PostgreSQL
+# Set POSTGRES_PASSWORD in .env before starting.
+docker compose -f docker-compose.prod.yml up -d
 ```
 
 ### Data Refresh Workflow (Prod -> Local -> Dev Branch)

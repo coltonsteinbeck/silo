@@ -31,7 +31,7 @@ if [ "$SKIP_DB" != "1" ]; then
             exit 1
         fi
     else
-        echo "Docker (or Podman) is required to run the local Postgres + Redis containers."
+        echo "Docker (or Podman) is required to run the local Postgres container."
         echo "Install Docker: https://docs.docker.com/engine/install/"
         echo "Or set SKIP_DB=1 to skip starting the database and migrations."
         exit 1
@@ -43,39 +43,25 @@ bash scripts/prepare-radio-runtime.sh
 
 if [ ! -f .env ]; then
     echo "Creating .env file..."
-    cp .env.example .env
+    (umask 077 && cp .env.example .env)
     echo "Please edit .env with your API keys and tokens"
 fi
 
-echo "Starting database..."
-if [ "$SKIP_DB" = "1" ]; then
-    echo "Skipping database startup (SKIP_DB=1)"
-else
-    $COMPOSE_CMD up -d postgres redis
+if [ "$SKIP_DB" != "1" ]; then
+    $COMPOSE_CMD up -d postgres
+    ready=0
+    for attempt in {1..30}; do
+        if $COMPOSE_CMD exec -T postgres sh -c 'pg_isready -q -h "$HOSTNAME" -U silo -d silo'; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$ready" != "1" ]; then
+        echo "PostgreSQL did not become ready within 30 seconds." >&2
+        exit 1
+    fi
+    bash scripts/migrate.sh --target local
 fi
 
-echo "Waiting for database..."
-if [ "$SKIP_DB" = "1" ]; then
-    :
-else
-    sleep 5
-fi
-
-echo "Running migrations..."
-if [ "$SKIP_DB" = "1" ]; then
-    echo "Skipping migrations (SKIP_DB=1)"
-else
-    bash scripts/migrate.sh
-fi
-
-echo ""
-echo "Setup complete!"
-echo ""
-echo "Next steps:"
-echo "1. Edit .env with your Discord token and API keys"
-echo "2. Run 'bun run dev' to start the bot"
-
-if [ "$SKIP_DB" = "1" ]; then
-    echo ""
-    echo "Note: Database was skipped (SKIP_DB=1). Some bot features may not work until Postgres/Redis are running and migrations have been applied."
-fi
+echo "Edit .env with your Discord and provider credentials, then run bun run dev:bot."

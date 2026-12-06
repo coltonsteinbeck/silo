@@ -1,10 +1,10 @@
-# Contributing to Silo
+# Headless regression
 
 See the [contributor guide](../CONTRIBUTING.md) for setup, testing,
 and pull requests. Use the [security policy](../SECURITY.md) to report
 a vulnerability privately.
 
-## Headless regression
+## Local suite
 
 Run `bun run test:regression` with the release-pinned Bun version. The suite
 checks the application's real handlers with in-process Discord fixtures.

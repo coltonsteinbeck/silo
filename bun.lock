@@ -19,7 +19,7 @@
     },
     "packages/bot": {
       "name": "@silo/bot",
-      "version": "2.1.0",
+      "version": "2.1.1",
       "dependencies": {
         "@discordjs/opus": "0.10.0",
         "@discordjs/voice": "0.19.2",
@@ -55,7 +55,7 @@
     },
     "packages/core": {
       "name": "@silo/core",
-      "version": "2.1.0",
+      "version": "2.1.1",
       "dependencies": {
         "zod": "^4.3.6",
       },
