@@ -1,4 +1,5 @@
 import OpenAI from 'openai';
+import { defaultModels } from '@silo/core';
 import type {
   TextProvider,
   ImageProvider,
@@ -154,10 +155,10 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
 
   constructor(
     apiKey?: string,
-    model: string = 'grok-4.20-non-reasoning',
-    imageModel: string = 'grok-imagine-image',
-    videoModel: string = 'grok-imagine-video',
-    baseURL: string = 'https://api.x.ai/v1'
+    model: string = defaultModels.xai.text,
+    imageModel: string = defaultModels.xai.image,
+    videoModel: string = defaultModels.xai.video,
+    baseURL: string = defaultModels.xai.baseURL
   ) {
     this.defaultModel = model;
     this.defaultImageModel = imageModel;

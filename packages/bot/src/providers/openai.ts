@@ -3,7 +3,9 @@ import { classifyOpenAIImageModelRejection } from './image-rejection';
 import { downloadMedia } from '../services/media-download';
 import type { ResponseCreateParamsNonStreaming } from 'openai/resources/responses/responses';
 import {
+  defaultModels,
   logger,
+  resolveActiveOpenAIImageModel,
   type TextProvider,
   type ImageProvider,
   type Message,
@@ -83,10 +85,6 @@ export function toOpenAIImageSize(size: string | undefined): OpenAIImageSize {
   }
 }
 
-function resolveOpenAIImageModel(model: string): string {
-  return ['gpt-image-1', 'gpt-image-1.5'].includes(model) ? 'gpt-image-2.5-flare' : model;
-}
-
 function redactSecrets(value: string): string {
   return value
     .replace(/\bsk-[A-Za-z0-9_-]+\b/g, '[redacted-key]')
@@ -133,9 +131,13 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
   private defaultModel: string;
   private defaultImageModel: string;
 
-  constructor(apiKey?: string, model: string = 'gpt-6-luna', imageModel: string = 'gpt-image-1') {
+  constructor(
+    apiKey?: string,
+    model: string = defaultModels.openai.text,
+    imageModel: string = defaultModels.openai.image
+  ) {
     this.defaultModel = model;
-    this.defaultImageModel = resolveOpenAIImageModel(imageModel);
+    this.defaultImageModel = resolveActiveOpenAIImageModel(imageModel);
     if (apiKey) {
       this.client = new OpenAI({ apiKey });
     }
@@ -228,7 +230,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
     if (references.length > this.capabilities.maxImageReferences)
       throw new Error('Too many reference images');
     const params = {
-      model: resolveOpenAIImageModel(options?.model || this.defaultImageModel),
+      model: resolveActiveOpenAIImageModel(options?.model || this.defaultImageModel),
       prompt,
       n: 1,
       size: toOpenAIImageSize(options?.size),

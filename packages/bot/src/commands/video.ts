@@ -1,7 +1,7 @@
 import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { calculateVideoQuotaCost } from '../services/media-quota';
 import { ChatInputCommandInteraction, SlashCommandBuilder } from 'discord.js';
-import { logger } from '@silo/core';
+import { defaultModels, logger } from '@silo/core';
 import { Command } from './types';
 import { executeCommandMedia, MediaQuotaDeniedError } from './media-execution';
 import { ProviderRegistry } from '../providers/registry';
@@ -16,7 +16,7 @@ import { buildMediaReplyPayload } from '../services/media-delivery';
 import { withLangfuseGeneration, summarizeTextForTrace } from '../telemetry/langfuse-client';
 import { buildLangfuseTags, buildLangfuseTraceMetadata } from '../telemetry/langfuse-metadata';
 
-const XAI_VIDEO_MODEL = 'grok-imagine-video';
+const XAI_VIDEO_MODEL = defaultModels.xai.video;
 
 interface VideoUrlSecurityOptions {
   policy?: UrlPolicyOptions;
