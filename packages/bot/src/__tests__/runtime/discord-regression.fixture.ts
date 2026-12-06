@@ -61,8 +61,21 @@ export async function runDiscordRegression({
   assert(write);
   assert.equal(write.route, discord.Routes.applicationGuildCommands(appId, guildId));
   const expected = Object.keys(suites).filter(name => searchEnabled || name !== 'search');
-  assert.deepEqual(write.body.map(command => command.name).sort(), expected.sort());
-  assert(write.body.every(command => command.type === discord.ApplicationCommandType.ChatInput));
+  expected.push('community-memory');
+  const contextCommands = write.body.filter(
+    command => command.type !== discord.ApplicationCommandType.ChatInput
+  );
+  assert.deepEqual(
+    contextCommands.map(({ name, type }) => ({ name, type })),
+    [{ name: 'Save to community memory', type: discord.ApplicationCommandType.Message }]
+  );
+  assert.deepEqual(
+    write.body
+      .filter(command => command.type === discord.ApplicationCommandType.ChatInput)
+      .map(command => command.name)
+      .sort(),
+    expected.sort()
+  );
   for (const file of new Set(Object.values(suites).flat())) {
     await access(new URL(`../commands/${file}.test.ts`, import.meta.url));
   }

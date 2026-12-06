@@ -1,0 +1,68 @@
+import { expect, mock, test } from 'bun:test';
+import { ChannelType, PermissionFlagsBits, PermissionsBitField, type Guild } from 'discord.js';
+import { findCommunitySourceLinks } from '../../services/community-memory-discord';
+
+function fixture() {
+  const authorized = new PermissionsBitField([
+    PermissionFlagsBits.ViewChannel,
+    PermissionFlagsBits.ReadMessageHistory
+  ]);
+  const now = new Date();
+  const message = {
+    id: 'source',
+    channelId: 'channel',
+    guildId: 'guild',
+    createdTimestamp: now.getTime(),
+    editedTimestamp: null,
+    url: 'https://discord.com/channels/guild/channel/source'
+  };
+  const searchSourceIds = mock(async () => [{ message_id: message.id, source_revision: now }]);
+  const fetch = mock(async () => message);
+  const channel = {
+    type: ChannelType.GuildText,
+    nsfw: false,
+    messages: { fetch },
+    permissionsFor: mock(() => authorized)
+  };
+  const guild = {
+    id: 'guild',
+    channels: { fetch: mock(async () => channel) },
+    roles: { fetch: mock(async () => new Map([['guild', {}]])) },
+    members: { fetch: mock(async () => ({})), fetchMe: mock(async () => ({})) }
+  };
+  const search = () =>
+    findCommunitySourceLinks(
+      { searchSourceIds },
+      guild as unknown as Guild,
+      'channel',
+      'reader',
+      'release'
+    );
+  return { searchSourceIds, fetch, channel, message, search };
+}
+
+test('community search returns only fetched sources still visible after the lookup', async () => {
+  const { search, searchSourceIds, message } = fixture();
+  expect(await search()).toEqual([message.url]);
+  expect(searchSourceIds).toHaveBeenCalledTimes(2);
+});
+
+test('community search avoids querying stored candidates in a restricted channel', async () => {
+  const { search, searchSourceIds, fetch, channel } = fixture();
+  channel.permissionsFor.mockReturnValueOnce(new PermissionsBitField());
+  expect(await search()).toEqual([]);
+  expect(searchSourceIds).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test('community search discards revised sources and consent revoked during lookup', async () => {
+  const revised = fixture();
+  revised.fetch.mockResolvedValueOnce({ ...revised.message, createdTimestamp: 1 });
+  expect(await revised.search()).toEqual([]);
+  const revoked = fixture();
+  revoked.fetch.mockImplementationOnce(async () => {
+    revoked.searchSourceIds.mockResolvedValueOnce([]);
+    return revoked.message;
+  });
+  expect(await revoked.search()).toEqual([]);
+});

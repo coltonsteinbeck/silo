@@ -1,0 +1,257 @@
+import {
+  ApplicationCommandType,
+  ChannelType,
+  ContextMenuCommandBuilder,
+  InteractionContextType,
+  MessageFlags,
+  PermissionFlagsBits,
+  SlashCommandBuilder,
+  type ChatInputCommandInteraction,
+  type Guild,
+  type MessageContextMenuCommandInteraction,
+  type MessageMentionOptions,
+  type TextChannel
+} from 'discord.js';
+import { logger } from '@silo/core';
+import type { CommunityMemoryStore } from '../database/community-memory';
+import { evaluateExactFinalDeliveryText } from './final-delivery-safety';
+
+export const communityMemoryCommand = new SlashCommandBuilder()
+  .setName('community-memory')
+  .setDescription('Manage or search community memory in this server.')
+  .setContexts(InteractionContextType.Guild)
+  .addSubcommand(command =>
+    command
+      .setName('consent')
+      .setDescription('Allow or remove community memory storage for your messages.')
+      .addBooleanOption(option =>
+        option
+          .setName('enabled')
+          .setDescription('Allow storage of future messages.')
+          .setRequired(true)
+      )
+  )
+  .addSubcommand(command =>
+    command
+      .setName('channel')
+      .setDescription('Allow manual saves in a public text channel or clear that channel.')
+      .addChannelOption(option =>
+        option
+          .setName('channel')
+          .setDescription('Text channel.')
+          .addChannelTypes(ChannelType.GuildText)
+          .setRequired(true)
+      )
+      .addBooleanOption(option =>
+        option.setName('enabled').setDescription('Enable manual saves.').setRequired(true)
+      )
+  )
+  .addSubcommand(command =>
+    command
+      .setName('search')
+      .setDescription('Privately find saved sources in the current channel.')
+      .addStringOption(option =>
+        option
+          .setName('query')
+          .setDescription('Words to search for.')
+          .setMaxLength(200)
+          .setRequired(true)
+      )
+  );
+
+export const saveCommunitySourceCommand = new ContextMenuCommandBuilder()
+  .setName('Save to community memory')
+  .setType(ApplicationCommandType.Message)
+  .setContexts(InteractionContextType.Guild);
+
+const HISTORY_PERMISSIONS = [
+  PermissionFlagsBits.ViewChannel,
+  PermissionFlagsBits.ReadMessageHistory
+];
+const NO_MENTIONS: MessageMentionOptions = { parse: [] };
+
+async function accessibleChannel(
+  guild: Guild,
+  channelId: string,
+  requesterId: string
+): Promise<TextChannel | undefined> {
+  const [channel, roles, member, bot] = await Promise.all([
+    guild.channels.fetch(channelId, { force: true }),
+    guild.roles.fetch(),
+    guild.members.fetch({ user: requesterId, force: true }),
+    guild.members.fetchMe({ force: true })
+  ]);
+  const everyone = roles.get(guild.id);
+  if (
+    channel?.type !== ChannelType.GuildText ||
+    channel.nsfw ||
+    !everyone ||
+    !channel.permissionsFor(everyone).has(HISTORY_PERMISSIONS) ||
+    !channel.permissionsFor(member).has(HISTORY_PERMISSIONS) ||
+    !channel.permissionsFor(bot).has(HISTORY_PERMISSIONS)
+  ) {
+    return;
+  }
+  return channel;
+}
+
+export async function findCommunitySourceLinks(
+  store: Pick<CommunityMemoryStore, 'searchSourceIds'>,
+  guild: Guild,
+  channelId: string,
+  requesterId: string,
+  query: string
+): Promise<string[]> {
+  const channel = await accessibleChannel(guild, channelId, requesterId);
+  if (!channel) return [];
+  const candidates = await store.searchSourceIds(guild.id, channelId, query);
+  const messages = await Promise.all(
+    candidates.map(async candidate => {
+      const message = await channel.messages
+        .fetch({ message: candidate.message_id, force: true, cache: false })
+        .catch(() => undefined);
+      const timestamp = message?.editedTimestamp ?? message?.createdTimestamp;
+      if (
+        message?.guildId === guild.id &&
+        message.channelId === channelId &&
+        timestamp === candidate.source_revision.getTime()
+      )
+        return message;
+    })
+  );
+  if (!(await accessibleChannel(guild, channelId, requesterId))) return [];
+  const current = new Map(
+    (await store.searchSourceIds(guild.id, channelId, query)).map(source => [
+      source.message_id,
+      source.source_revision.getTime()
+    ])
+  );
+  return messages.flatMap(message =>
+    message && current.get(message.id) === (message.editedTimestamp ?? message.createdTimestamp)
+      ? [message.url]
+      : []
+  );
+}
+
+export async function handleCommunityMemoryCommand(
+  interaction: ChatInputCommandInteraction | MessageContextMenuCommandInteraction,
+  store: CommunityMemoryStore,
+  accepting: () => boolean
+): Promise<void> {
+  if (!interaction.inCachedGuild() || !accepting()) return;
+  const guild = interaction.guild;
+  try {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  } catch {
+    return;
+  }
+  const reply = async (content: string) => {
+    if (accepting()) await interaction.editReply({ content, allowedMentions: NO_MENTIONS });
+  };
+  try {
+    if (interaction.isMessageContextMenuCommand()) {
+      const channel = await accessibleChannel(guild, interaction.channelId, interaction.user.id);
+      const message = await channel?.messages.fetch({
+        message: interaction.targetId,
+        force: true,
+        cache: false
+      });
+      if (
+        !message ||
+        message.author.bot ||
+        message.webhookId ||
+        message.attachments.size ||
+        message.stickers.size ||
+        !message.content.trim() ||
+        !accepting()
+      ) {
+        await reply('This message is not eligible for community memory.');
+        return;
+      }
+      const safety = await evaluateExactFinalDeliveryText(message.content, message.content, {
+        guildId: guild.id,
+        moderationMode: 'deterministic_only'
+      });
+      const saved =
+        safety?.action !== 'block' &&
+        accepting() &&
+        (await store.capture(
+          {
+            guildId: guild.id,
+            channelId: interaction.channelId,
+            messageId: message.id,
+            authorId: message.author.id,
+            createdAt: message.createdAt,
+            revision: message.editedAt ?? message.createdAt,
+            body: message.content
+          },
+          'manual'
+        ));
+      await reply(
+        saved
+          ? 'Saved this message to community memory.'
+          : 'This source was already saved or is ineligible.'
+      );
+      return;
+    }
+
+    const action = interaction.options.getSubcommand();
+    if (action === 'consent') {
+      const enabled = interaction.options.getBoolean('enabled', true);
+      if (!accepting()) return;
+      await store.setConsent(guild.id, interaction.user.id, enabled);
+      await reply(
+        enabled
+          ? 'Future eligible messages may be saved for up to 30 days.'
+          : 'Your saved community messages in this server were removed.'
+      );
+      return;
+    }
+    if (action === 'channel') {
+      const [member] = await Promise.all([
+        guild.members.fetch({ user: interaction.user.id, force: true }),
+        guild.roles.fetch()
+      ]);
+      if (!member.permissions.has(PermissionFlagsBits.ManageGuild)) {
+        await reply('You need Manage Server permission to change community memory channels.');
+        return;
+      }
+      const selected = interaction.options.getChannel('channel', true);
+      const enabled = interaction.options.getBoolean('enabled', true);
+      if (enabled && !(await accessibleChannel(guild, selected.id, interaction.user.id))) {
+        await reply(
+          'Choose a public, non-age-restricted text channel with message history access.'
+        );
+        return;
+      }
+      if (!accepting()) return;
+      await store.setChannel(guild.id, selected.id, enabled ? 'manual' : 'off');
+      await reply(
+        enabled
+          ? 'Manual community saves are enabled for this channel.'
+          : 'Community memory was cleared and disabled for this channel.'
+      );
+      return;
+    }
+
+    const links = await findCommunitySourceLinks(
+      store,
+      guild,
+      interaction.channelId,
+      interaction.user.id,
+      interaction.options.getString('query', true)
+    );
+    await reply(
+      links.length
+        ? links.map(link => `<${link}>`).join('\n')
+        : 'No accessible community sources matched.'
+    );
+  } catch (error) {
+    logger.warn('Community memory request failed', {
+      errorType: error instanceof Error ? error.name : 'unknown'
+    });
+    await reply('Community memory is temporarily unavailable. Please try again later.').catch(
+      () => {}
+    );
+  }
+}

@@ -174,6 +174,12 @@ import { RuntimeLeaderLease } from './runtime/leader-lease';
 import { retryDatabaseStartup } from './runtime/startup-database-retry';
 import { executeCommandWithAnalytics } from './runtime/command-execution';
 import { handleReactionFeedback } from './runtime/reaction-feedback';
+import { CommunityMemoryStore } from './database/community-memory';
+import {
+  communityMemoryCommand,
+  handleCommunityMemoryCommand,
+  saveCommunitySourceCommand
+} from './services/community-memory-discord';
 
 const MAX_STARTUP_CUSTOM_PROMPT_WARMUPS = 10;
 const PROMPT_FALLBACK_NOTICE_COOLDOWN_MS = 30 * 60 * 1000;
@@ -669,6 +675,7 @@ export async function startBot(): Promise<void> {
 
   // Initialize admin database
   const adminDb = new AdminAdapter(db.pool);
+  const communityMemory = new CommunityMemoryStore(db.pool);
   const permissions = new PermissionManager(adminDb);
   let databaseIdentity: Promise<string> | undefined;
   const getDatabaseIdentity = () =>
@@ -880,7 +887,11 @@ export async function startBot(): Promise<void> {
     }
 
     // Register slash commands
-    const commandData = Array.from(commands.values()).map(cmd => cmd.data.toJSON());
+    const commandData = [
+      ...Array.from(commands.values(), cmd => cmd.data.toJSON()),
+      communityMemoryCommand.toJSON(),
+      saveCommunitySourceCommand.toJSON()
+    ];
 
     try {
       await syncApplicationCommands({
@@ -940,6 +951,20 @@ export async function startBot(): Promise<void> {
       !admitsEvent(interaction.guildId)
     )
       return;
+    if (
+      'commandName' in interaction &&
+      ((interaction.commandName === communityMemoryCommand.name &&
+        interaction.isChatInputCommand()) ||
+        (interaction.commandName === saveCommunitySourceCommand.name &&
+          interaction.isMessageContextMenuCommand()))
+    ) {
+      await handleCommunityMemoryCommand(
+        interaction,
+        communityMemory,
+        () => runtimeLease.isHeld() && admitsEvent(interaction.guildId)
+      );
+      return;
+    }
     const withInteractionRootTrace = async <T>(
       options: {
         name: string;
