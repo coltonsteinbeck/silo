@@ -171,6 +171,7 @@ import { ProviderQuotaJournal } from './middleware/provider-quota-journal';
 import { shutdownApplication } from './runtime/shutdown';
 import { Client as PostgresClient } from 'pg';
 import { RuntimeLeaderLease } from './runtime/leader-lease';
+import { retryDatabaseStartup } from './runtime/startup-database-retry';
 import { executeCommandWithAnalytics } from './runtime/command-execution';
 import { handleReactionFeedback } from './runtime/reaction-feedback';
 
@@ -608,44 +609,49 @@ export async function startBot(): Promise<void> {
   commandShutdown.signal.addEventListener('abort', () => voiceSessionManager.shutdown(), {
     once: true
   });
-  const leaseClient = new PostgresClient({
-    ...db.pool.options,
-    connectionTimeoutMillis: 5000,
-    application_name: 'silo-runtime-leader'
-  });
-  assertSessionLeaseTarget(leaseClient);
-  const runtimeLease = await RuntimeLeaderLease.acquire(
-    leaseClient,
-    config.discord.clientId,
-    () => {
-      commandShutdown.abort();
-      logger.error('Runtime leader lease lost; terminating to prevent duplicate bot activity');
-      try {
-        const providerOutcomes = providerQuotaJournal?.finishOnLeaseLoss() ?? [];
-        let voiceMeasurements: [string, number][] = [];
-        voiceQuotaJournal?.finishOnLeaseLoss(measurements => {
-          voiceMeasurements = measurements;
-        });
-        settleVoiceQuotaOnLeaseLoss(
-          getPostgresClientTarget(leaseClient),
-          voiceMeasurements,
-          providerOutcomes,
-          deadline => {
-            if (voiceMeasurements.length > 0) {
-              const voiceDeadline =
-                providerOutcomes.length > 0 ? (performance.now() + deadline) / 2 : deadline;
-              voiceQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(voiceDeadline);
-            }
-            if (providerOutcomes.length > 0) {
-              providerQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(deadline);
-            }
-          },
-          reconcileGuildId
-        );
-      } finally {
-        process.exit(1);
-      }
+  const onLeaderLost = (leaseClient: PostgresClient) => {
+    commandShutdown.abort();
+    logger.error('Runtime leader lease lost; terminating to prevent duplicate bot activity');
+    try {
+      const providerOutcomes = providerQuotaJournal?.finishOnLeaseLoss() ?? [];
+      let voiceMeasurements: [string, number][] = [];
+      voiceQuotaJournal?.finishOnLeaseLoss(measurements => {
+        voiceMeasurements = measurements;
+      });
+      settleVoiceQuotaOnLeaseLoss(
+        getPostgresClientTarget(leaseClient),
+        voiceMeasurements,
+        providerOutcomes,
+        deadline => {
+          if (voiceMeasurements.length > 0) {
+            const voiceDeadline =
+              providerOutcomes.length > 0 ? (performance.now() + deadline) / 2 : deadline;
+            voiceQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(voiceDeadline);
+          }
+          if (providerOutcomes.length > 0) {
+            providerQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(deadline);
+          }
+        },
+        reconcileGuildId
+      );
+    } finally {
+      process.exit(1);
     }
+  };
+  const runtimeLease = await retryDatabaseStartup(
+    () => {
+      const leaseClient = new PostgresClient({
+        ...db.pool.options,
+        connectionTimeoutMillis: 5000,
+        application_name: 'silo-runtime-leader'
+      });
+      assertSessionLeaseTarget(leaseClient);
+      return RuntimeLeaderLease.acquire(leaseClient, config.discord.clientId, () =>
+        onLeaderLost(leaseClient)
+      );
+    },
+    (reason, delayMs) =>
+      logger.warn('PostgreSQL unavailable during startup. Retrying.', { reason, delayMs })
   );
   logger.info('Runtime leader lease acquired');
   await db.connect();
