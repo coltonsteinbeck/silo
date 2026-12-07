@@ -27,7 +27,16 @@ This skill packages the Langfuse workflows that matter in this workspace: tracin
 
 ## Langfuse CLI
 
-Use the Langfuse CLI when you need to inspect or modify Langfuse resources from the shell.
+Work from a dedicated npm project with a reviewed lockfile and an exact direct dependency on `langfuse-cli`. In a shell without Langfuse credentials, install the locked dependencies and verify the local executable before continuing.
+
+```bash
+npm ci --ignore-scripts || exit 1
+npm ls --offline --depth=0 langfuse-cli || exit 1
+test -x ./node_modules/.bin/langfuse-cli || exit 1
+export npm_config_cache="$(mktemp -d)" npm_config_offline=true npm_config_yes=false
+```
+
+Stay in that directory for discovery. These settings let `npx` use the installed CLI and prevent a registry download or installation from a previous cache. The CLI reference also shows how to invoke the local binary directly.
 
 Credential expectations:
 

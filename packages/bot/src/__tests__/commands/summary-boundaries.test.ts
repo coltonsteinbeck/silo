@@ -73,7 +73,7 @@ function setup(kind: 'thread' | 'digest', withQuota = true) {
     deferReply: mock(async () => {}),
     editReply: mock(async (_value: any) => {})
   };
-  const quota = withQuota ? {} : undefined;
+  const quota = withQuota ? { checkQuota: mock(async () => ({ allowed: true })) } : undefined;
   const command =
     kind === 'thread'
       ? new ThreadCommand(db as any, registry as any, quota as any, controller.signal, async () =>

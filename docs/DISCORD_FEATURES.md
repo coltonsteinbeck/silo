@@ -41,3 +41,5 @@ Use `/admin quota-view`, `/admin quota-stats`, and `/admin quota-history` to ins
 ## Validation
 
 Run `bun run test:discord-regression` for the simulated gateway and command paths. `bun run radio:validate --offline` encodes and decodes a generated audio fixture. A live guild check is required for Discord command permissions, audible radio, and two-way voice. See the [regression guide](CONTRIBUTING.md) for the full suite.
+
+Server memory requires administrator permission. Shortening the server retention period also shortens existing memories. Personal memory defaults to 30 days and can be saved for up to one year. Each user can store up to 100 active memories totaling 128 KiB, with up to 4 KiB per entry.

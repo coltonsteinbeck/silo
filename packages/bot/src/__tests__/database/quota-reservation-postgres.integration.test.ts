@@ -234,6 +234,41 @@ async function lifecycle(
 }
 
 describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgres', () => {
+  test('concurrent overrides preserve the 24-hour admin cooldown during ordinary quota admission', async () => {
+    const pool = await openPool();
+    const guildId = 'override-concurrency-' + randomUUID();
+    const admin = new AdminAdapter(pool);
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      const [overrides, reservation] = await Promise.all([
+        Promise.allSettled([
+          admin.applyQuotaOverride(guildId, 'admin', 'member'),
+          admin.applyQuotaOverride(guildId, 'admin', 'member')
+        ]),
+        reserve(pool, {
+          key: randomUUID(),
+          guildId,
+          userId: 'member',
+          resource: 'images',
+          requested: 1,
+          minimum: 1
+        })
+      ]);
+      expect(reservation.allowed).toBe(true);
+      expect(overrides.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+      const rejected = overrides.find(result => result.status === 'rejected');
+      expect(rejected?.status === 'rejected' && String(rejected.reason)).toContain('cooldown');
+      expect(
+        (await pool.query('SELECT 1 FROM quota_override_audit WHERE guild_id = $1', [guildId]))
+          .rowCount
+      ).toBe(1);
+    } finally {
+      await pool.query('DELETE FROM quota_override_audit WHERE guild_id = $1', [guildId]);
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
+    }
+  });
+
   test('voice replay timeouts discard the stalled PostgreSQL connection', async () => {
     const pool = await openPool();
     const guildId = `quota-timeout-${randomUUID()}`;
@@ -3638,7 +3673,9 @@ test.skipIf(!RUN_DATABASE_TESTS)(
 );
 
 test.skipIf(!RUN_DATABASE_TESTS).each([
-  ['generated image', 'success', 'committed', 1, 1],
+  ['generated image', 'success', 'committed', 2, 1],
+  ['output rejected after generation', 'rejected-output', 'committed', 2, 1],
+  ['missing output verdict after generation', 'unknown-output', 'committed', 2, 1],
   ['unknown provider outcome', 'disconnect', 'attempted', 1, 0],
   ['provider rate limited', 'rate-limit', 'attempted', 1, 0],
   ['prompt denied', 'denied', undefined, 0, 0],
@@ -3672,6 +3709,13 @@ test.skipIf(!RUN_DATABASE_TESTS).each([
           input instanceof Request ? new Request(input, init) : new Request(String(input), init);
         const captured = { method: request.method, url: request.url, body: undefined as unknown };
         outbound.push(captured);
+        if (request.method === 'POST' && request.url === baseURL + '/moderations') {
+          captured.body = await request.json();
+          return Response.json({
+            results:
+              outcome === 'unknown-output' ? [] : [{ flagged: outcome === 'rejected-output' }]
+          });
+        }
         if (request.method !== 'POST' || request.url !== endpoint) {
           throw new Error('Unexpected SDK request in draw fixture');
         }
@@ -3716,6 +3760,16 @@ test.skipIf(!RUN_DATABASE_TESTS).each([
           url: endpoint,
           method: 'POST',
           body: { model: 'gpt-image-2.5-flare', prompt, size: '1024x1024', quality: 'auto', n: 1 }
+        });
+      }
+      if (expectedRequests === 2) {
+        expect(outbound[1]).toMatchObject({
+          method: 'POST',
+          url: baseURL + '/moderations',
+          body: {
+            model: 'omni-moderation-latest',
+            input: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + png } }]
+          }
         });
       }
       if (outcome === 'success') {

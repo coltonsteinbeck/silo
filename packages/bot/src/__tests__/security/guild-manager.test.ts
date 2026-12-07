@@ -186,7 +186,10 @@ test.each([false, true])('startup writes only the validated scope (aborted %s)',
   );
   const cache = new Map([['permitted-guild', { id: 'permitted-guild', name: 'Permitted' }]]);
   const channel = spyOn(manager, 'findWarningChannel').mockResolvedValue(null);
-  manager.init({ query } as unknown as Pool, { guilds: { cache } } as unknown as Client);
+  manager.init(
+    { query, connect: async () => ({ query, release() {} }) } as unknown as Pool,
+    { guilds: { cache } } as unknown as Client
+  );
   try {
     const pending = manager.ensureGuildsRegistered(['permitted-guild'], controller.signal);
     cache.set('new-guild', { id: 'new-guild', name: 'New' });

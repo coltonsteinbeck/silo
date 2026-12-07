@@ -2,20 +2,19 @@
 
 Docs: `https://langfuse.com/docs/api-and-data-platform/features/cli`
 
-## Run Without Installing
+## Run the installed CLI
 
 ```bash
-npx langfuse-cli api <resource> <action>
-bunx langfuse-cli api <resource> <action>
+./node_modules/.bin/langfuse-cli api <resource> <action>
 ```
 
 ## Discovery
 
 ```bash
-langfuse-cli api __schema
-langfuse-cli api <resource> --help
-langfuse-cli api <resource> <action> --help
-langfuse-cli api <resource> <action> --curl
+./node_modules/.bin/langfuse-cli api __schema
+./node_modules/.bin/langfuse-cli api <resource> --help
+./node_modules/.bin/langfuse-cli api <resource> <action> --help
+./node_modules/.bin/langfuse-cli api <resource> <action> --curl
 ```
 
 ## Credentials

@@ -70,6 +70,7 @@ describe('VideoCommand', () => {
   test('does not send a count option to provider', async () => {
     const generateVideo = mock(async () => ({
       url: 'https://example.com/video.mp4',
+      moderationPassed: true,
       model: 'grok-imagine-video',
       duration: 8
     }));
@@ -142,6 +143,7 @@ describe('VideoCommand', () => {
   test('blocks video prompt via moderation preflight before provider call', async () => {
     const generateVideo = mock(async () => ({
       url: 'https://example.com/video.mp4',
+      moderationPassed: true,
       model: 'grok-imagine-video',
       duration: 8
     }));
@@ -177,6 +179,7 @@ describe('VideoCommand', () => {
   test('uses moderation processedPrompt when invoking video provider', async () => {
     const generateVideo = mock(async () => ({
       url: 'https://example.com/video.mp4',
+      moderationPassed: true,
       model: 'grok-imagine-video',
       duration: 8
     }));
@@ -219,6 +222,7 @@ describe('VideoCommand', () => {
   test('does not expose prompt text or provider URL in generated video response', async () => {
     const generateVideo = mock(async () => ({
       url: 'https://example.com/video.mp4',
+      moderationPassed: true,
       model: 'grok-imagine-video',
       duration: 8
     }));
@@ -262,6 +266,7 @@ describe('VideoCommand', () => {
 
     const generateVideo = mock(async () => ({
       url: 'https://example.com/video.mp4',
+      moderationPassed: true,
       model: 'grok-imagine-video',
       duration: 8
     }));

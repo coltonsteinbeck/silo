@@ -226,10 +226,10 @@ build_db_url() {
   local suffix=""
 
   normalized=$(normalize_identifier "$identifier")
-  encoded_password=$(bun -e 'console.log(encodeURIComponent(process.argv[1]))' "$password")
+  encoded_password=$(DB_PASSWORD_INPUT="$password" bun --no-env-file -e 'console.log(encodeURIComponent(process.env.DB_PASSWORD_INPUT))')
 
   if bool_true "$ssl_enabled"; then
-    suffix='?sslmode=require'
+    suffix='?sslmode=verify-full'
   fi
 
   echo "postgresql://postgres:${encoded_password}@db.${normalized}:5432/postgres${suffix}"
@@ -241,7 +241,7 @@ require_cmd bun
 
 latest_migration() {
   local db_url="$1"
-  psql "$db_url" -q -tA -v ON_ERROR_STOP=1 <<'SQL'
+  SILO_CLIENT_URL="$db_url" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" remote psql -q -tA -v ON_ERROR_STOP=1 <<'SQL'
 CREATE OR REPLACE FUNCTION pg_temp.latest_migration_name()
 RETURNS text
 LANGUAGE plpgsql
@@ -480,7 +480,7 @@ ensure_sql_file_if_set "$POST_RESTORE_SQL_FILE" "POST_RESTORE_SQL_FILE"
 
 # Ensure target branch is reachable before dumping/restoring.
 echo "[check] Verifying target branch connectivity"
-target_version=$(psql "$BRANCH_DB_URL" -XAt -v ON_ERROR_STOP=1 -c 'SHOW server_version_num;')
+target_version=$(SILO_CLIENT_URL="$BRANCH_DB_URL" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" remote psql -XAt -v ON_ERROR_STOP=1 -c 'SHOW server_version_num;')
 dump_version=$(pg_dump --version)
 if ! [[ "$target_version" =~ ^[0-9]{6,}$ &&
   "$dump_version" =~ PostgreSQL[[:space:]]*\)[[:space:]]*([0-9]+)\. ]]; then
@@ -564,7 +564,7 @@ if [ -n "$EXCLUDE_TABLES" ]; then
 fi
 
 echo "Creating pre-refresh backup of target branch"
-pg_dump "$BRANCH_DB_URL" \
+SILO_CLIENT_URL="$BRANCH_DB_URL" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" remote pg_dump \
   --format=custom \
   --compress=9 \
   --no-owner \
@@ -589,7 +589,7 @@ if [ ${#EXCLUDE_TABLE_ARGS[@]} -gt 0 ]; then
 fi
 DATA_DUMP_ARGS+=(--file "$DATA_DUMP")
 
-pg_dump "$PROD_DB_URL" "${DATA_DUMP_ARGS[@]}"
+SILO_CLIENT_URL="$PROD_DB_URL" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" remote pg_dump "${DATA_DUMP_ARGS[@]}"
 test -s "$DATA_DUMP"
 
 restore_args=(--single-transaction -v ON_ERROR_STOP=1 -q)
@@ -613,10 +613,10 @@ elif [ -n "$SMOKE_SQL" ]; then
   restore_args+=(-c "$SMOKE_SQL")
 fi
 echo "Restoring selected data in one transaction"
-psql "$BRANCH_DB_URL" "${restore_args[@]}"
+SILO_CLIENT_URL="$BRANCH_DB_URL" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" remote psql "${restore_args[@]}"
 
 if bool_true "$POST_RESTORE_ANALYZE"; then
-  psql "$BRANCH_DB_URL" -v ON_ERROR_STOP=1 -c 'ANALYZE;' >/dev/null
+  SILO_CLIENT_URL="$BRANCH_DB_URL" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" remote psql -v ON_ERROR_STOP=1 -c 'ANALYZE;' >/dev/null
 fi
 
 echo "\nDone."

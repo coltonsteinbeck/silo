@@ -32,12 +32,10 @@ interface XAIImageEntry {
   respect_moderation?: boolean;
 }
 
-interface XAIImageResponse {
+interface XAIImageResponse extends XAIImageEntry {
   data?: XAIImageEntry[];
   images?: XAIImageEntry[];
   image?: XAIImageEntry;
-  url?: string;
-  model?: string;
 }
 
 interface XAIVideoStatusResponse {
@@ -264,13 +262,9 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
             { status: response.status, refused: true }
           );
         }
-
-        throw Object.assign(new Error(`xAI API error (${response.status}): ${parsedError}`), {
-          status: response.status
-        });
       }
 
-      throw Object.assign(new Error(`xAI API error (${response.status}): ${body.slice(0, 300)}`), {
+      throw Object.assign(new Error(`xAI API error (${response.status})`), {
         status: response.status
       });
     }
@@ -327,9 +321,8 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       180_000
     );
 
-    const imageEntry: XAIImageEntry | undefined =
-      response.data?.[0] || response.images?.[0] || response.image;
-    const url = imageEntry?.url || response.url;
+    const imageEntry = response.data?.[0] || response.images?.[0] || response.image || response;
+    const url = imageEntry.url;
 
     if (!url || typeof url !== 'string') {
       throw new Error('xAI image generation returned no URL');
@@ -342,7 +335,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       url,
       revisedPrompt: imageEntry?.revised_prompt,
       model: reportedModel?.trim() || payload.model,
-      moderationPassed: imageEntry?.respect_moderation ?? true
+      moderationPassed: imageEntry.respect_moderation === true
     };
   }
 
@@ -418,13 +411,12 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
           url,
           model: status.model || payload.model,
           duration: typeof video.duration === 'number' ? video.duration : undefined,
-          moderationPassed: video.respect_moderation ?? true
+          moderationPassed: video.respect_moderation === true
         };
       }
 
       if (state === 'failed') {
-        const message = typeof status.error === 'string' ? status.error : status.error?.message;
-        throw new Error(message || 'xAI video generation failed');
+        throw new Error('xAI video generation failed');
       }
 
       if (state === 'expired') {

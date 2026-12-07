@@ -18,10 +18,10 @@ loopback-only database and apply the migrations:
 
 ```bash
 docker compose up -d --wait postgres
-bun run migrate:local --db-url 'postgresql://silo:silo_dev@127.0.0.1:5432/silo'
+MIGRATE_ENV_FILE=.env.example bun run migrate:local
 ```
 
-The connection string above is for the disposable development database. See
+The example environment selects the disposable development database. See
 [Contributing](CONTRIBUTING.md) for development and review checks.
 
 ### Prerequisites
@@ -80,6 +80,8 @@ bun run setup  # Installs deps, starts Docker, runs migrations
 ```
 
 ### Setup with Supabase (or any Postgres)
+
+Remote migration and refresh clients verify the database hostname and certificate chain. Set `PGSSLROOTCERT` to the trusted CA bundle for your database. Supply connection URLs through the target environment variables.
 
 The bot holds one PostgreSQL session advisory lock per Discord application before migrations or login. Use a direct connection or session-mode pooler; transaction-mode pooling cannot preserve the runtime lease. Every instance of the same application must use the same database. The lease uses one dedicated connection in addition to the application pool, checks ownership every five seconds, and terminates the process on connection loss, a failed ownership check, or an expired ten-second heartbeat window. `/health` includes `leader.held` and requires it for healthy status. Stop the previous instance before starting its replacement.
 

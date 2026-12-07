@@ -840,21 +840,23 @@ export class PostgresAdapter implements DatabaseAdapter {
   // User Memory
   async getUserMemoryCount(userId: string): Promise<number> {
     const result = await this.pool.query(
-      'SELECT COUNT(*)::int AS count FROM user_memory WHERE user_id = $1',
+      'SELECT COUNT(*)::int AS count FROM user_memory WHERE expires_at > NOW() AND user_id = $1',
       [userId]
     );
     return result.rows[0]?.count ?? 0;
   }
 
   async getAllMemoryCount(): Promise<number> {
-    const result = await this.pool.query('SELECT COUNT(*)::int AS count FROM user_memory');
+    const result = await this.pool.query(
+      'SELECT COUNT(*)::int AS count FROM user_memory WHERE expires_at > NOW()'
+    );
     return result.rows[0]?.count ?? 0;
   }
 
   async getUserMemories(userId: string, contextType?: string, limit = 50): Promise<UserMemory[]> {
     const query = contextType
-      ? 'SELECT * FROM user_memory WHERE user_id = $1 AND context_type = $2 ORDER BY created_at DESC LIMIT $3'
-      : 'SELECT * FROM user_memory WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2';
+      ? 'SELECT * FROM user_memory WHERE expires_at > NOW() AND user_id = $1 AND context_type = $2 ORDER BY created_at DESC LIMIT $3'
+      : 'SELECT * FROM user_memory WHERE expires_at > NOW() AND user_id = $1 ORDER BY created_at DESC LIMIT $2';
 
     const params = contextType ? [userId, contextType, limit] : [userId, limit];
     const result = await this.pool.query<UserMemoryRow>(query, params);
@@ -873,8 +875,8 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   async getAllMemories(contextType?: string, limit = 50): Promise<UserMemory[]> {
     const query = contextType
-      ? 'SELECT * FROM user_memory WHERE context_type = $1 ORDER BY created_at DESC LIMIT $2'
-      : 'SELECT * FROM user_memory ORDER BY created_at DESC LIMIT $1';
+      ? 'SELECT * FROM user_memory WHERE expires_at > NOW() AND context_type = $1 ORDER BY created_at DESC LIMIT $2'
+      : 'SELECT * FROM user_memory WHERE expires_at > NOW() ORDER BY created_at DESC LIMIT $1';
 
     const params = contextType ? [contextType, limit] : [limit];
     const result = await this.pool.query<UserMemoryRow>(query, params);
@@ -978,7 +980,7 @@ export class PostgresAdapter implements DatabaseAdapter {
   async findUserMemoryByIdPrefix(userId: string, idPrefix: string): Promise<UserMemory | null> {
     const result = await this.pool.query<UserMemoryRow>(
       `SELECT * FROM user_memory 
-       WHERE user_id = $1 AND id::text LIKE $2
+       WHERE expires_at > NOW() AND user_id = $1 AND id::text LIKE $2
        LIMIT 1`,
       [userId, `${idPrefix}%`]
     );
@@ -1003,7 +1005,7 @@ export class PostgresAdapter implements DatabaseAdapter {
   async searchUserMemories(userId: string, query: string, limit = 20): Promise<UserMemory[]> {
     const result = await this.pool.query<UserMemoryRow>(
       `SELECT * FROM user_memory 
-       WHERE user_id = $1 AND memory_content ILIKE $2 
+       WHERE expires_at > NOW() AND user_id = $1 AND memory_content ILIKE $2
        ORDER BY created_at DESC LIMIT $3`,
       [userId, `%${query}%`, limit]
     );
@@ -1042,12 +1044,12 @@ export class PostgresAdapter implements DatabaseAdapter {
       const query = contextType
         ? `SELECT *, (1 - (embedding <=> $3::vector)) as similarity 
            FROM user_memory 
-           WHERE user_id = $1 AND context_type = $2 AND embedding IS NOT NULL 
+           WHERE expires_at > NOW() AND user_id = $1 AND context_type = $2 AND embedding IS NOT NULL
            ORDER BY embedding <=> $3::vector 
            LIMIT $4`
         : `SELECT *, (1 - (embedding <=> $2::vector)) as similarity 
            FROM user_memory 
-           WHERE user_id = $1 AND embedding IS NOT NULL 
+           WHERE expires_at > NOW() AND user_id = $1 AND embedding IS NOT NULL
            ORDER BY embedding <=> $2::vector 
            LIMIT $3`;
 
@@ -1102,9 +1104,11 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   async cleanupExpiredMemories(): Promise<number> {
     const result = await this.pool.query(
-      'DELETE FROM user_memory WHERE expires_at IS NOT NULL AND expires_at < NOW() RETURNING id'
+      `WITH expired_server AS (DELETE FROM server_memory WHERE expires_at <= NOW() RETURNING id),
+            expired_user AS (DELETE FROM user_memory WHERE expires_at <= NOW() RETURNING id)
+       SELECT (SELECT count(*) FROM expired_server) + (SELECT count(*) FROM expired_user) AS removed`
     );
-    return result.rowCount || 0;
+    return Number(result.rows[0]?.removed ?? 0);
   }
 
   /** Atomic ingress admission, including after a process restart. */
@@ -1424,6 +1428,19 @@ export class PostgresAdapter implements DatabaseAdapter {
     return result.rows.map(row => this.mapConversationMessageRow(row));
   }
 
+  async forgetConversationMessages(
+    guildId: string,
+    channelId: string,
+    ids: string[]
+  ): Promise<void> {
+    await this.pool.query(
+      `DELETE FROM conversation_messages WHERE guild_id = $1 AND channel_id = $2
+       AND (discord_message_id = ANY($3::text[]) OR turn_id IN
+         (SELECT turn_id FROM conversation_messages WHERE guild_id = $1 AND channel_id = $2 AND discord_message_id = ANY($3::text[])))`,
+      [guildId, channelId, ids]
+    );
+  }
+
   async getPromptContext(query: PromptContextQuery): Promise<PromptContextResult> {
     const requestedMaxTurns =
       typeof query.maxTurns === 'number' && Number.isFinite(query.maxTurns)
@@ -1431,6 +1448,11 @@ export class PostgresAdapter implements DatabaseAdapter {
         : 5;
     const maxTurns = Math.min(Math.max(requestedMaxTurns, 1), 5);
 
+    const requestedMaxAgeMs =
+      typeof query.maxAgeMs === 'number' && Number.isFinite(query.maxAgeMs)
+        ? Math.trunc(query.maxAgeMs)
+        : 30 * 60 * 1000;
+    const maxAgeMs = Math.min(Math.max(requestedMaxAgeMs, 60_000), 86_400_000);
     if (query.replyToMessageId) {
       const replyResult = await this.pool.query<ReplyPromptContextRow>(
         `WITH RECURSIVE eligible_turns AS (
@@ -1441,6 +1463,7 @@ export class PostgresAdapter implements DatabaseAdapter {
              AND prompt_hash = $4
              AND prompt_eligible = TRUE
              AND turn_id IS NOT NULL
+             AND created_at >= NOW() - ($6 * INTERVAL '1 millisecond')
            GROUP BY turn_id
            HAVING COUNT(*) FILTER (WHERE turn_sequence = 0 AND role = 'user') = 1
               AND COUNT(*) FILTER (WHERE turn_sequence = 1 AND role = 'assistant') = 1
@@ -1521,7 +1544,14 @@ export class PostgresAdapter implements DatabaseAdapter {
          JOIN conversation_messages message ON message.turn_id = selected_turns.turn_id
          WHERE message.prompt_eligible = TRUE
          ORDER BY selected_turns.depth DESC, message.turn_sequence ASC`,
-        [query.replyToMessageId, query.guildId, query.channelId, query.promptHash, maxTurns]
+        [
+          query.replyToMessageId,
+          query.guildId,
+          query.channelId,
+          query.promptHash,
+          maxTurns,
+          maxAgeMs
+        ]
       );
 
       if (replyResult.rows.length === 0) {
@@ -1551,11 +1581,6 @@ export class PostgresAdapter implements DatabaseAdapter {
       };
     }
 
-    const requestedMaxAgeMs =
-      typeof query.maxAgeMs === 'number' && Number.isFinite(query.maxAgeMs)
-        ? Math.trunc(query.maxAgeMs)
-        : 30 * 60 * 1000;
-    const maxAgeMs = Math.min(Math.max(requestedMaxAgeMs, 60_000), 86_400_000);
     const sameUserResult = await this.pool.query<PromptContextAggregateRow>(
       `WITH scoped_rows AS (
          SELECT message.*

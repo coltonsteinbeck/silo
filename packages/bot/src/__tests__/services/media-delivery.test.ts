@@ -15,7 +15,12 @@ describe('media delivery', () => {
     try {
       await expect(
         buildMediaReplyPayload(
-          { kind: 'image', url: 'https://cdn.example.com/image.png', prompt: 'a scene' },
+          {
+            kind: 'image',
+            moderationPassed: true,
+            url: 'https://cdn.example.com/image.png',
+            prompt: 'a scene'
+          },
           { signal: controller.signal }
         )
       ).rejects.toThrow('cancelled download');
@@ -28,6 +33,7 @@ describe('media delivery', () => {
     const payload = await buildMediaReplyPayload(
       {
         kind: 'image',
+        moderationPassed: true,
         url: `data:image/png;base64,${Buffer.from('ab').toString('base64')}`,
         prompt: 'a scene'
       },
@@ -50,6 +56,7 @@ describe('media delivery', () => {
     const payload = await buildMediaReplyPayload(
       {
         kind: 'image',
+        moderationPassed: true,
         url: 'https://cdn.example.com/generated.png',
         prompt: 'draw a thing'
       },
@@ -72,6 +79,7 @@ describe('media delivery', () => {
     const payload = await buildMediaReplyPayload(
       {
         kind: 'image',
+        moderationPassed: true,
         url: `data:image/png;base64,${Buffer.from('png-data').toString('base64')}`,
         prompt: 'draw a thing'
       },
@@ -97,6 +105,7 @@ describe('media delivery', () => {
     const payload = await buildMediaReplyPayload(
       {
         kind: 'video',
+        moderationPassed: true,
         url: 'https://cdn.example.com/generated.mp4',
         prompt: 'animate a thing'
       },
@@ -124,6 +133,7 @@ describe('media delivery', () => {
     const payload = await buildMediaReplyPayload(
       {
         kind: 'video',
+        moderationPassed: true,
         url: 'https://cdn.example.com/generated.mp4',
         prompt: 'animate a thing'
       },
@@ -146,6 +156,7 @@ describe('media delivery', () => {
     const payload = await buildMediaReplyPayload(
       {
         kind: 'image',
+        moderationPassed: true,
         url: 'https://cdn.example.com/generated.png',
         prompt: 'draw a thing'
       },
@@ -158,9 +169,22 @@ describe('media delivery', () => {
     expect(payload.content).not.toContain('https://cdn.example.com/generated.png');
   });
 
+  test('reports categorical fetch failures without serializing a media URL', async () => {
+    const secretUrl = 'https://example.org/image?signature=private-fixture';
+    const fetchImpl = mock(async () => {
+      throw new Error('error downloading ' + secretUrl);
+    }) as unknown as typeof fetch;
+    const failure = await buildMediaReplyPayload(
+      { kind: 'image', url: secretUrl, moderationPassed: true, prompt: 'scene' },
+      { fetchImpl }
+    );
+    expect(failure.failureReason).toBe('media download failed');
+    expect(JSON.stringify(failure)).not.toContain('private-fixture');
+  });
   test('suppresses media delivery when assistant output was blocked', () => {
     const media = {
       kind: 'image' as const,
+      moderationPassed: true,
       url: 'https://cdn.example.com/generated.png',
       prompt: 'draw a thing'
     };
@@ -171,21 +195,24 @@ describe('media delivery', () => {
 });
 
 for (const kind of ['image', 'video'] as const) {
-  test(`${kind} provider moderation failure blocks selection and download`, async () => {
-    const media = {
-      kind,
-      url: 'https://cdn.example.com/rejected',
-      prompt: 'scene',
-      moderationPassed: false
-    };
-    const fetchImpl = mock(async () => new Response(new Uint8Array([1])));
-    expect(resolveDeliverableMediaResult(media, false)).toBeNull();
-    const payload = await buildMediaReplyPayload(media, {
-      fetchImpl: fetchImpl as unknown as typeof fetch
-    });
-    expect(fetchImpl).not.toHaveBeenCalled();
-    expect(payload.uploaded).toBe(false);
-    expect(payload.files).toEqual([]);
-    expect(payload.content).not.toContain(media.url);
-  });
+  test.each([false, undefined])(
+    `${kind} rejects non-affirmative moderation %p`,
+    async moderationPassed => {
+      const media = {
+        kind,
+        url: 'https://cdn.example.com/rejected',
+        prompt: 'scene',
+        moderationPassed
+      };
+      const fetchImpl = mock(async () => new Response(new Uint8Array([1])));
+      expect(resolveDeliverableMediaResult(media, false)).toBeNull();
+      const payload = await buildMediaReplyPayload(media, {
+        fetchImpl: fetchImpl as unknown as typeof fetch
+      });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(payload.uploaded).toBe(false);
+      expect(payload.files).toEqual([]);
+      expect(payload.content).not.toContain(media.url);
+    }
+  );
 }

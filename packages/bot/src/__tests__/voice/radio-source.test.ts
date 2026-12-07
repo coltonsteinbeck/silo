@@ -96,7 +96,6 @@ describe('radio source validation', () => {
       is_live: false
     }));
     const resolver = new RadioSourceResolver({
-      playDl: { yt_validate: () => false } as never,
       runYtDlp: runYtDlp as never
     });
 
@@ -159,17 +158,16 @@ describe('radio source validation', () => {
     );
     const resolver = new RadioSourceResolver({
       fetchImpl: fetchImpl as never,
-      playDl: {
-        search: async () => [
+      runYtDlp: (async () => ({
+        entries: [
           {
-            url: `https://youtu.be/${VIDEO_ID}`,
+            id: VIDEO_ID,
             title: 'YouTube result',
-            channel: { name: 'Result Channel' },
-            durationInSec: 212,
-            thumbnails: [{ url: 'https://i.ytimg.com/result.jpg' }]
+            channel: 'Result Channel',
+            duration_string: '3:32'
           }
         ]
-      } as never
+      })) as never
     });
 
     const result = await resolver.resolve(`https://open.spotify.com/track/${SPOTIFY_ID}`);

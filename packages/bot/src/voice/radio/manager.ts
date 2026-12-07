@@ -130,7 +130,7 @@ export class RadioManager {
   private readonly idleDuringAdvance = new WeakSet<RadioQueue>();
   private readonly mutationLanes = new Map<string, Promise<unknown>>();
   private readonly pendingStartups = new Map<string, PendingStartup>();
-  private readonly pendingSourceResolutions = new Set<AbortController>();
+  private readonly pendingSourceResolutions = new Map<AbortController, string>();
   private readonly source: RadioSourceResolver;
   private readonly coordinator: GuildVoiceCoordinator;
   private readonly runtime: RadioRuntimeDependencies;
@@ -230,12 +230,30 @@ export class RadioManager {
         }
       }
 
+      if (!hasHumanListeners(channel)) {
+        throw new RadioError(
+          'PLAYBACK_CANCELLED',
+          'At least one non-bot user must be in the voice channel before starting radio.'
+        );
+      }
+      const guildPending = [...this.pendingSourceResolutions.values()].filter(
+        id => id === guildId
+      ).length;
+      if (this.pendingSourceResolutions.size >= 4 || guildPending >= 2) {
+        await interaction.editReply({
+          content: 'Radio is busy resolving tracks. Try again shortly.',
+          allowedMentions: noMentions
+        });
+        return;
+      }
       const resolutionController = new AbortController();
-      this.pendingSourceResolutions.add(resolutionController);
+      const resolutionTimeout = setTimeout(() => resolutionController.abort(), 30_000);
+      this.pendingSourceResolutions.set(resolutionController, guildId);
       let resolution: RadioSourceResolution;
       try {
         resolution = await this.source.resolve(link, resolutionController.signal);
       } finally {
+        clearTimeout(resolutionTimeout);
         this.pendingSourceResolutions.delete(resolutionController);
       }
       if (this.shutdownRequested || resolutionController.signal.aborted) {
@@ -1261,7 +1279,7 @@ export class RadioManager {
 
   async stopAll(reason = 'shutdown'): Promise<void> {
     this.shutdownRequested = true;
-    for (const controller of this.pendingSourceResolutions) controller.abort();
+    for (const controller of this.pendingSourceResolutions.keys()) controller.abort();
     const pending = [...this.pendingStartups.entries()];
     for (const [guildId] of pending) this.cancelPendingStartup(guildId);
     const queues = [...this.queues.entries()];

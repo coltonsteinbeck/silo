@@ -1955,6 +1955,23 @@ export class AdminAdapter {
     try {
       await client.query('BEGIN');
 
+      // The cooldown spans calendar days. Serialize it independently of daily usage rows.
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('quota-override:' || $1::text || ':' || $2::text, 0))",
+        [guildId, adminUserId]
+      );
+      await client.query(
+        `INSERT INTO guild_daily_usage (guild_id, usage_date)
+         VALUES ($1, ${QUOTA_LOCAL_DATE_SQL}) ON CONFLICT DO NOTHING`,
+        [guildId]
+      );
+      // Reservation and settlement also acquire the guild row before any user rows.
+      await client.query(
+        `SELECT guild_id FROM guild_daily_usage
+         WHERE guild_id = $1 AND usage_date = ${QUOTA_LOCAL_DATE_SQL} FOR UPDATE`,
+        [guildId]
+      );
+
       const cooldownResult = await client.query(
         `SELECT MAX(applied_at) as last_applied_at
          FROM quota_override_audit

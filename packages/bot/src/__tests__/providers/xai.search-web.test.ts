@@ -27,6 +27,7 @@ test('keeps the xAI image model reported on the response envelope', async () => 
       'grok-imagine-image'
     );
     expect(image.model).toBe('reported-image-fixture');
+    expect(image.moderationPassed).toBe(false);
   } finally {
     globalThis.fetch = previous;
   }

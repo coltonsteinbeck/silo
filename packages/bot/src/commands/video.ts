@@ -256,7 +256,7 @@ export class VideoCommand implements Command {
             output: {
               hasContent: Boolean(providerResult.url),
               duration: providerResult.duration || duration,
-              moderationPassed: providerResult.moderationPassed ?? true
+              moderationPassed: providerResult.moderationPassed === true
             },
             metadata: buildLangfuseTraceMetadata({
               ...generationMetadataInput,
@@ -288,8 +288,7 @@ export class VideoCommand implements Command {
         logger.warn('Video inline upload unavailable', {
           guildId: interaction.guildId,
           userId: interaction.user.id,
-          reason: inlineVideo.failureReason,
-          mediaUrl: result.url
+          reason: inlineVideo.failureReason
         });
         await interaction.editReply({
           content:

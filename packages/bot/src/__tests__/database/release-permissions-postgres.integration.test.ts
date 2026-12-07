@@ -1,7 +1,10 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { Pool } from 'pg';
+import type { Client } from 'discord.js';
+import { guildManager } from '../../security/guild-manager';
+import { deploymentDetector } from '../../security/deployment';
 import { AdminAdapter } from '../../database/admin-adapter';
 
 const databaseUrl = process.env.SILO_RELEASE_DB_TEST_DATABASE_URL;
@@ -96,6 +99,70 @@ test.skipIf(!databaseUrl)(
     } finally {
       await client.query('ROLLBACK');
       client.release();
+      await pool.end();
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'hosted waitlist promotion is single-use and concurrent claimants respect capacity',
+  async () => {
+    const pool = openPool();
+    const manager = new (guildManager.constructor as new () => typeof guildManager)();
+    manager.init(pool, {} as Client);
+    const guilds = Array.from({ length: 3 }, () => ({
+      guildId: randomUUID(),
+      guildName: 'test',
+      ownerId: 'owner',
+      memberCount: 2,
+      warningChannelId: null
+    }));
+    const mode = deploymentDetector.getConfig();
+    const config = spyOn(deploymentDetector, 'getConfig').mockReturnValue({
+      ...mode,
+      mode: 'hosted',
+      isSelfHosted: false,
+      isHosted: true,
+      maxGuilds: (await manager.getActiveGuildCount()) + 1
+    });
+    try {
+      for (const guild of guilds) {
+        await pool.query(
+          `INSERT INTO guild_waitlist(guild_id,guild_name,owner_id,status,expires_at)
+        VALUES ($1,'test','owner','notified',NOW()+interval '48 hours')`,
+          [guild.guildId]
+        );
+        expect(await manager.admitsGuild(guild.guildId)).toBe(false);
+        expect(await manager.registerGuild(guild, 'hosted')).toBe(false);
+      }
+      const [a, b, expired] = guilds as [
+        (typeof guilds)[number],
+        (typeof guilds)[number],
+        (typeof guilds)[number]
+      ];
+      await pool.query('UPDATE guild_waitlist SET expires_at = NOW() WHERE guild_id=$1', [
+        expired.guildId
+      ]);
+      expect(await manager.registerGuild(expired, 'hosted', true)).toBe(false);
+      const results = await Promise.all([
+        manager.registerGuild(a, 'hosted', true),
+        manager.registerGuild(b, 'hosted', true)
+      ]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      const joined = results[0] ? a : b,
+        waiting = results[0] ? b : a;
+      expect(await manager.admitsGuild(joined.guildId)).toBe(true);
+      expect(await manager.admitsGuild(waiting.guildId)).toBe(false);
+      expect(await manager.registerGuild(joined, 'hosted', true)).toBe(false);
+      expect(
+        (await pool.query('SELECT status FROM guild_waitlist WHERE guild_id=$1', [waiting.guildId]))
+          .rows[0].status
+      ).toBe('notified');
+    } finally {
+      config.mockRestore();
+      const ids = guilds.map(g => g.guildId);
+      await pool.query('DELETE FROM guild_registry WHERE guild_id=ANY($1::text[])', [ids]);
+      await pool.query('DELETE FROM guild_waitlist WHERE guild_id=ANY($1::text[])', [ids]);
       await pool.end();
     }
   }

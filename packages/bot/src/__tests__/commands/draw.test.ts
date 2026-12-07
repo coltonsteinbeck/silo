@@ -447,6 +447,7 @@ describe('DrawCommand', () => {
         isConfigured: () => true,
         generateImage: mock(async () => ({
           url: 'https://example.com/image.png',
+          moderationPassed: true,
           revisedPrompt: 'A beautiful sunset over mountains'
         }))
       };
@@ -637,7 +638,8 @@ describe('DrawCommand', () => {
         name: 'openai',
         isConfigured: () => true,
         generateImage: mock(async () => ({
-          url: 'https://example.com/image.png'
+          url: 'https://example.com/image.png',
+          moderationPassed: true
         }))
       };
       mockRegistry.getImageProvider = mock(() => mockProvider);
@@ -667,7 +669,8 @@ describe('DrawCommand', () => {
         name: 'openai',
         isConfigured: () => true,
         generateImage: mock(async () => ({
-          url: 'https://example.com/image.png'
+          url: 'https://example.com/image.png',
+          moderationPassed: true
         }))
       };
       mockRegistry.getImageProvider = mock(() => mockProvider);
@@ -698,7 +701,8 @@ describe('DrawCommand', () => {
         name: 'openai',
         isConfigured: () => true,
         generateImage: mock(async () => ({
-          url: 'https://example.com/image.png'
+          url: 'https://example.com/image.png',
+          moderationPassed: true
         }))
       };
       mockRegistry.getImageProvider = mock(() => mockProvider);
@@ -729,6 +733,7 @@ describe('DrawCommand', () => {
         isConfigured: () => true,
         generateImage: mock(async () => ({
           url: 'https://example.com/image.png',
+          moderationPassed: true,
           revisedPrompt: 'Enhanced: A beautiful sunset with vibrant colors'
         }))
       };
@@ -755,6 +760,7 @@ describe('DrawCommand', () => {
         isConfigured: () => true,
         generateImage: mock(async () => ({
           url: 'https://example.com/image.png',
+          moderationPassed: true,
           revisedPrompt: '@everyone review this image'
         }))
       };
@@ -781,7 +787,8 @@ describe('DrawCommand', () => {
         name: 'openai',
         isConfigured: () => true,
         generateImage: mock(async () => ({
-          url: 'https://example.com/image.png'
+          url: 'https://example.com/image.png',
+          moderationPassed: true
         }))
       };
       mockRegistry.getImageProvider = mock(() => mockProvider);

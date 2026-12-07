@@ -46,12 +46,22 @@ export async function resolveReplyContext(
 
     let referenced: Message<boolean>;
     try {
-      referenced = await cursor.fetchReference();
+      if (cursor.reference.channelId && cursor.reference.channelId !== message.channelId) break;
+      referenced = await cursor.channel.messages.fetch({
+        message: cursor.reference.messageId,
+        force: true,
+        cache: false
+      });
     } catch {
       break;
     }
 
-    if (!referenced) {
+    if (
+      !referenced ||
+      referenced.id !== cursor.reference.messageId ||
+      referenced.channelId !== message.channelId ||
+      referenced.guildId !== message.guildId
+    ) {
       break;
     }
 

@@ -32,7 +32,6 @@
     "mediaplex": "1.0.0",
     "openai": "^7.65.0",
     "pg": "^8.13.1",
-    "play-dl": "1.9.7",
     "sodium-native": "5.2.2",
     "tweetnacl": "1.0.3",
     "ws": "^8.23.0",

@@ -1,3 +1,5 @@
+import { createTimedAbortSignal } from '../runtime/abort-signals';
+import { runAuxiliaryText, type AuxiliaryQuota } from '../middleware/auxiliary-quota';
 import OpenAI from 'openai';
 import { logger } from '@silo/core';
 
@@ -16,7 +18,8 @@ export interface SentimentClassification {
 interface RuntimeOverrides {
   classifyWithAi?: (
     text: string,
-    context: 'prompt' | 'response'
+    context: 'prompt' | 'response',
+    signal: AbortSignal
   ) => Promise<SentimentClassification | null>;
 }
 
@@ -171,10 +174,12 @@ export function classifyPromptDeterministic(text: string): SentimentClassificati
 
 async function classifyWithAi(
   text: string,
-  context: 'prompt' | 'response'
+  context: 'prompt' | 'response',
+  signal: AbortSignal,
+  quota?: AuxiliaryQuota
 ): Promise<SentimentClassification | null> {
   if (runtimeOverrides.classifyWithAi) {
-    return runtimeOverrides.classifyWithAi(text, context);
+    return runtimeOverrides.classifyWithAi(text, context, signal);
   }
 
   if (!process.env.OPENAI_API_KEY) {
@@ -185,18 +190,30 @@ async function classifyWithAi(
   const system =
     'Classify sentiment and tone. Return strict JSON with keys: label, score, confidence, urgency, frustration, confusion. label must be one of negative, neutral, positive, mixed. score in [-1,1]. other numeric fields in [0,1].';
 
-  const completion = await getOpenAiClient().chat.completions.create({
-    model,
-    temperature: 0,
-    messages: [
-      { role: 'system', content: system },
-      {
-        role: 'user',
-        content: `context=${context}\ntext=${text.slice(0, 1200)}`
-      }
-    ],
-    response_format: { type: 'json_object' }
-  });
+  const completion = await runAuxiliaryText(
+    quota && { ...quota, signal },
+    'sentiment',
+    128,
+    () =>
+      getOpenAiClient().chat.completions.create(
+        {
+          max_completion_tokens: 128,
+          model,
+          temperature: 0,
+          messages: [
+            { role: 'system', content: system },
+            {
+              role: 'user',
+              content: `context=${context}\ntext=${text.slice(0, 1200)}`
+            }
+          ],
+          response_format: { type: 'json_object' }
+        },
+        { signal, maxRetries: 0 }
+      ),
+    result => result.usage?.completion_tokens ?? 128
+  );
+  if (!completion) return null;
 
   const content = completion.choices[0]?.message?.content;
   if (!content) {
@@ -209,8 +226,8 @@ async function classifyWithAi(
   } catch (error) {
     logger.warn('Sentiment AI JSON parse failed; expected SentimentClassification JSON', {
       context,
-      rawContent: content,
-      error
+      responseCharacters: content.length,
+      errorType: error instanceof Error ? error.name : 'unknown'
     });
     return null;
   }
@@ -233,7 +250,8 @@ async function classifyWithAi(
 
 async function classify(
   text: string,
-  context: 'prompt' | 'response'
+  context: 'prompt' | 'response',
+  quota?: AuxiliaryQuota
 ): Promise<SentimentClassification | null> {
   if (!isSentimentEnabled()) {
     return null;
@@ -254,22 +272,25 @@ async function classify(
     return heuristic;
   }
 
-  const timeoutMs = getTimeoutMs();
-  const timeoutPromise = new Promise<null>(resolve => {
-    const timer = setTimeout(() => resolve(null), timeoutMs);
-    timer.unref?.();
-  });
-
+  const signal = createTimedAbortSignal(getTimeoutMs(), quota?.signal);
+  let onAbort: (() => void) | undefined;
   try {
-    const aiResult = await Promise.race([classifyWithAi(trimmed, context), timeoutPromise]);
+    signal.throwIfAborted();
+    const aborted = new Promise<null>(resolve => {
+      onAbort = () => resolve(null);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    const aiResult = await Promise.race([classifyWithAi(trimmed, context, signal, quota), aborted]);
     if (aiResult) {
       return aiResult;
     }
   } catch (error) {
     logger.warn('Sentiment AI classification failed; using heuristic fallback', {
       context,
-      error
+      errorType: error instanceof Error ? error.name : 'unknown'
     });
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
   }
 
   return heuristic;
@@ -304,6 +325,6 @@ export function buildSentimentStyleInstruction(
 }
 
 export const sentimentClassifier = {
-  classifyPrompt: (text: string) => classify(text, 'prompt'),
+  classifyPrompt: (text: string, quota?: AuxiliaryQuota) => classify(text, 'prompt', quota),
   classifyResponse: (text: string) => classify(text, 'response')
 };

@@ -87,7 +87,6 @@ interface DrawGeneration {
   files: AttachmentBuilder[];
   uploaded: boolean;
   failureReason?: string;
-  mediaUrl?: string;
 }
 
 interface DrawUrlSecurityOptions {
@@ -506,7 +505,7 @@ export class DrawCommand implements Command {
           output: {
             hasContent: Boolean(providerResult.url),
             revisedPromptApplied: Boolean(providerResult.revisedPrompt),
-            moderationPassed: providerResult.moderationPassed ?? true,
+            moderationPassed: providerResult.moderationPassed === true,
             referenceCount: session.references.length
           },
           metadata: buildLangfuseTraceMetadata({
@@ -536,8 +535,7 @@ export class DrawCommand implements Command {
       content: mediaReply.content,
       files: mediaReply.files,
       uploaded: mediaReply.uploaded,
-      failureReason: mediaReply.failureReason,
-      mediaUrl: result.url
+      failureReason: mediaReply.failureReason
     };
   }
 
@@ -681,8 +679,7 @@ export class DrawCommand implements Command {
           guildId: interaction.guildId,
           userId: interaction.user.id,
           model,
-          reason: generation.failureReason,
-          mediaUrl: generation.mediaUrl
+          reason: generation.failureReason
         });
         await interaction.editReply({
           content:
@@ -835,8 +832,7 @@ export class DrawCommand implements Command {
           guildId: interaction.guildId,
           userId: interaction.user.id,
           sessionId: session.id,
-          reason: generation.failureReason,
-          mediaUrl: generation.mediaUrl
+          reason: generation.failureReason
         });
         await interaction.followUp({
           content:
@@ -966,8 +962,7 @@ export class DrawCommand implements Command {
           guildId: interaction.guildId,
           userId: interaction.user.id,
           sessionId: session.id,
-          reason: generation.failureReason,
-          mediaUrl: generation.mediaUrl
+          reason: generation.failureReason
         });
         await interaction.editReply({
           content:

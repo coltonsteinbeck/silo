@@ -50,6 +50,8 @@ const calls: string[] = [];
 const commandWrites: Array<{ route: string; body: Array<{ name: string; type: number }> }> = [];
 const claims = new Set<string>();
 const persisted: unknown[] = [];
+const deletedTurns: unknown[] = [];
+const previousRows: Array<Record<string, unknown>> = [];
 const modelInputs: unknown[] = [];
 let moderationUnavailable = false;
 
@@ -102,6 +104,7 @@ mock.module(source('database/postgres.ts'), () => ({
     pool = {
       options: { connectionString: databaseUrl },
       query: async (sql: string, values?: unknown[]) => {
+        if (sql.includes('DELETE FROM conversation_messages')) deletedTurns.push(values);
         if (!sql.includes('INSERT INTO assistant_message_ingress')) return { rows: [] };
         const id = String(values?.[0]);
         if (claims.has(id)) return { rows: [], rowCount: 0 };
@@ -124,7 +127,18 @@ mock.module(source('database/postgres.ts'), () => ({
     ) {
       return PostgresAdapter.prototype.claimAssistantMessage.call(this, message);
     }
-    async getPromptContext() {
+    forgetConversationMessages(guild: string, channel: string, ids: string[]) {
+      return PostgresAdapter.prototype.forgetConversationMessages.call(this, guild, channel, ids);
+    }
+    async getPromptContext(query: { replyToMessageId?: string }) {
+      if (query.replyToMessageId && previousRows.length)
+        return {
+          messages: [...previousRows],
+          scope: 'reply_chain',
+          selectedTurnCount: 1,
+          excludedTurnCount: 0,
+          exclusionReasons: {}
+        };
       return {
         messages: [],
         scope: 'none',
@@ -273,6 +287,8 @@ if (regression) sanitizer.prewarmRuntime = async () => {};
 mock.module(source('security/index.ts'), () => ({
   ...security,
   guildManager: {
+    admitsGuild: async (id: string) => id === guildId,
+    acceptWaitlistPromotion: async () => false,
     init: () => calls.push('guild-manager-init-mocked'),
     updateActivity: async () => {},
     setClient: () => calls.push('guild-manager-client-mocked'),
@@ -337,6 +353,8 @@ try {
       calls,
       claims,
       persisted,
+      deletedTurns,
+      previousRows,
       modelInputs,
       commandWrites,
       searchEnabled,

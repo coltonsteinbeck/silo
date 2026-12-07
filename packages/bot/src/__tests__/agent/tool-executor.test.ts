@@ -151,6 +151,7 @@ test('reports image counters from the provider that generated the agent image', 
   const onImageUsage = mock();
   const generateImage = mock(async (_prompt: string, _options: unknown) => ({
     url: 'https://example.test/image',
+    moderationPassed: true,
     model: 'image-snapshot',
     imageUsage: usage
   }));

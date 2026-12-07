@@ -2,7 +2,6 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import { createAudioResource, StreamType } from '@discordjs/voice';
 import { logger } from '@silo/core';
-import playdl from 'play-dl';
 import youtubeDlExec, { type Flags, type Payload } from 'youtube-dl-exec';
 import { resolveYtDlpExecutable } from '../../runtime/yt-dlp';
 import { withLangfuseSpan } from '../../telemetry/langfuse-client';
@@ -63,8 +62,7 @@ export interface RadioSourceDependencies {
   fetchImpl: typeof fetch;
   spawnProcess: typeof spawn;
   resolveExecutable: () => string;
-  playDl: typeof playdl;
-  runYtDlp: (url: string, flags?: Flags) => Promise<Payload>;
+  runYtDlp: (url: string, flags?: Flags, signal?: AbortSignal) => Promise<Payload>;
 }
 
 const cleanText = (value: unknown, fallback: string): string => {
@@ -195,18 +193,6 @@ const requireYouTubeUrl = (
 export const canonicalYouTubeVideoUrl = (videoId: string): string =>
   `https://www.youtube.com/watch?v=${videoId}`;
 
-const formatDuration = (seconds: number | undefined): string => {
-  if (!seconds || seconds <= 0 || !Number.isFinite(seconds)) return 'Unknown';
-  const totalSeconds = Math.floor(seconds);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const remainder = totalSeconds % 60;
-  if (hours > 0) {
-    return `${hours}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;
-  }
-  return `${minutes}:${String(remainder).padStart(2, '0')}`;
-};
-
 const decodeBasicHtmlEntities = (value: string): string =>
   value
     .replaceAll('&amp;', '&')
@@ -226,8 +212,8 @@ const createDefaultDependencies = (): RadioSourceDependencies => {
     fetchImpl: fetch,
     spawnProcess: spawn,
     resolveExecutable: resolveYtDlpExecutable,
-    playDl: playdl,
-    runYtDlp: async (url, flags) => getRunner()(url, flags)
+    runYtDlp: async (url, flags, signal) =>
+      getRunner()(url, flags, { signal, timeout: 30_000, killSignal: 'SIGKILL' })
   };
 };
 
@@ -272,8 +258,8 @@ export class RadioSourceResolver {
             const analysis = analyzeYouTubeUrl(value);
             result =
               analysis.type === 'playlist'
-                ? await this.resolveYouTubePlaylist(analysis)
-                : await this.resolveYouTubeVideo(analysis);
+                ? await this.resolveYouTubePlaylist(analysis, signal)
+                : await this.resolveYouTubeVideo(analysis, signal);
           } else {
             throw new RadioError(
               'INVALID_MEDIA_URL',
@@ -303,12 +289,15 @@ export class RadioSourceResolver {
     );
   }
 
-  private async resolveYouTubeVideo(analysis: YouTubeUrlAnalysis): Promise<RadioSourceResolution> {
+  private async resolveYouTubeVideo(
+    analysis: YouTubeUrlAnalysis,
+    signal?: AbortSignal
+  ): Promise<RadioSourceResolution> {
     if (!analysis.videoId) {
       throw new RadioError('INVALID_MEDIA_URL', 'Invalid YouTube video URL.');
     }
     const canonicalUrl = canonicalYouTubeVideoUrl(analysis.videoId);
-    const info = await this.getVideoInfo(canonicalUrl);
+    const info = await this.getVideoInfo(canonicalUrl, signal);
     return {
       kind: 'youtube-video',
       displayName: info.title,
@@ -326,7 +315,10 @@ export class RadioSourceResolver {
     };
   }
 
-  private async getVideoInfo(url: string): Promise<{
+  private async getVideoInfo(
+    url: string,
+    signal?: AbortSignal
+  ): Promise<{
     title: string;
     channel: string;
     duration: string;
@@ -334,50 +326,43 @@ export class RadioSourceResolver {
     isLive: boolean;
   }> {
     requireYouTubeUrl(url, ['video', 'livestream']);
-    try {
-      if (this.dependencies.playDl.yt_validate(url) !== 'video') {
-        throw new Error('play-dl rejected the canonical URL');
-      }
-      const info = await this.dependencies.playDl.video_info(url);
-      const details = info.video_details;
-      return {
-        title: cleanText(details.title, 'Unknown Title'),
-        channel: cleanText(details.channel?.name, 'Unknown'),
-        duration: formatDuration(details.durationInSec),
-        thumbnail: cleanOptionalText(details.thumbnails[0]?.url),
-        isLive: Boolean(details.live)
-      };
-    } catch {
-      logger.warn('[RadioSourceResolver] play-dl metadata lookup failed; using yt-dlp');
-      const info = await this.dependencies.runYtDlp(url, {
+    const info = await this.dependencies.runYtDlp(
+      url,
+      {
         dumpSingleJson: true,
         noWarnings: true,
         skipDownload: true
-      });
-      return {
-        title: cleanText(info.title, 'Unknown Title'),
-        channel: cleanText(info.uploader || info.channel, 'Unknown'),
-        duration: cleanText(info.duration_string, 'Unknown'),
-        thumbnail: cleanOptionalText(info.thumbnail),
-        isLive: Boolean(info.is_live)
-      };
-    }
+      },
+      signal
+    );
+    return {
+      title: cleanText(info.title, 'Unknown Title'),
+      channel: cleanText(info.uploader || info.channel, 'Unknown'),
+      duration: cleanText(info.duration_string, 'Unknown'),
+      thumbnail: cleanOptionalText(info.thumbnail),
+      isLive: Boolean(info.is_live)
+    };
   }
 
   private async resolveYouTubePlaylist(
-    analysis: YouTubeUrlAnalysis
+    analysis: YouTubeUrlAnalysis,
+    signal?: AbortSignal
   ): Promise<RadioSourceResolution> {
     if (!analysis.playlistId) {
       throw new RadioError('INVALID_MEDIA_URL', 'Invalid YouTube playlist URL.');
     }
     const canonicalUrl = `https://www.youtube.com/playlist?list=${analysis.playlistId}`;
-    const payload = (await this.dependencies.runYtDlp(canonicalUrl, {
-      dumpSingleJson: true,
-      noWarnings: true,
-      flatPlaylist: true,
-      playlistEnd: MAX_RADIO_QUEUE_TRACKS + 1,
-      skipDownload: true
-    })) as unknown as YtDlpCollection;
+    const payload = (await this.dependencies.runYtDlp(
+      canonicalUrl,
+      {
+        dumpSingleJson: true,
+        noWarnings: true,
+        flatPlaylist: true,
+        playlistEnd: MAX_RADIO_QUEUE_TRACKS + 1,
+        skipDownload: true
+      },
+      signal
+    )) as unknown as YtDlpCollection;
     const entries = Array.isArray(payload.entries) ? (payload.entries as YtDlpEntry[]) : [];
     if (entries.length > MAX_RADIO_QUEUE_TRACKS) {
       throw new RadioError('MUSIC_QUEUE_CAPACITY', RADIO_QUEUE_CAPACITY_MESSAGE);
@@ -481,7 +466,7 @@ export class RadioSourceResolver {
     }
 
     const query = [artist, title].filter(Boolean).join(' ');
-    const result = (await this.searchYouTube(query, 1))[0];
+    const result = (await this.searchYouTube(query, 1, metadataSignal))[0];
     if (!result) {
       throw new RadioError(
         'INVALID_MEDIA_URL',
@@ -504,52 +489,38 @@ export class RadioSourceResolver {
     };
   }
 
-  private async searchYouTube(query: string, limit: number): Promise<RadioTrack[]> {
-    try {
-      const results = await this.dependencies.playDl.search(query, {
-        limit,
-        source: { youtube: 'video' }
-      });
-      return results.flatMap<RadioTrack>(video => {
-        const analysis = analyzeYouTubeUrl(video.url);
-        if (!analysis.isValid || !analysis.videoId || analysis.type === 'playlist') return [];
-        return [
-          {
-            url: canonicalYouTubeVideoUrl(analysis.videoId),
-            title: cleanText(video.title, 'Unknown Title'),
-            channel: cleanText(video.channel?.name, 'Unknown'),
-            duration: formatDuration(video.durationInSec),
-            thumbnail: cleanOptionalText(video.thumbnails[0]?.url),
-            isSpotifyTrack: false
-          }
-        ];
-      });
-    } catch {
-      logger.warn('[RadioSourceResolver] play-dl search failed; using yt-dlp');
-      const result = (await this.dependencies.runYtDlp(`ytsearch${limit}:${query}`, {
+  private async searchYouTube(
+    query: string,
+    limit: number,
+    signal?: AbortSignal
+  ): Promise<RadioTrack[]> {
+    const result = (await this.dependencies.runYtDlp(
+      `ytsearch${limit}:${query}`,
+      {
         dumpSingleJson: true,
         noWarnings: true,
         skipDownload: true,
         flatPlaylist: true
-      })) as unknown as YtDlpCollection;
-      const entries = Array.isArray(result.entries)
-        ? (result.entries as YtDlpEntry[])
-        : ([result] as YtDlpEntry[]);
-      return entries.flatMap<RadioTrack>(entry => {
-        const videoId = typeof entry.id === 'string' ? entry.id : '';
-        if (!YOUTUBE_VIDEO_ID_PATTERN.test(videoId)) return [];
-        return [
-          {
-            url: canonicalYouTubeVideoUrl(videoId),
-            title: cleanText(entry.title, 'Unknown Title'),
-            channel: cleanText(entry.uploader || entry.channel, 'Unknown'),
-            duration: cleanText(entry.duration_string, 'Unknown'),
-            thumbnail: cleanOptionalText(entry.thumbnail),
-            isSpotifyTrack: false
-          }
-        ];
-      });
-    }
+      },
+      signal
+    )) as unknown as YtDlpCollection;
+    const entries = Array.isArray(result.entries)
+      ? (result.entries as YtDlpEntry[])
+      : ([result] as YtDlpEntry[]);
+    return entries.flatMap<RadioTrack>(entry => {
+      const videoId = typeof entry.id === 'string' ? entry.id : '';
+      if (!YOUTUBE_VIDEO_ID_PATTERN.test(videoId)) return [];
+      return [
+        {
+          url: canonicalYouTubeVideoUrl(videoId),
+          title: cleanText(entry.title, 'Unknown Title'),
+          channel: cleanText(entry.uploader || entry.channel, 'Unknown'),
+          duration: cleanText(entry.duration_string, 'Unknown'),
+          thumbnail: cleanOptionalText(entry.thumbnail),
+          isSpotifyTrack: false
+        }
+      ];
+    });
   }
 
   async preparePlayback(

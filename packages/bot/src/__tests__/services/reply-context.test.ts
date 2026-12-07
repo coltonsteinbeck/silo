@@ -52,11 +52,17 @@ function createMockMessage(opts: {
     mentions: { users, members },
     reference: opts.referenceMessageId ? { messageId: opts.referenceMessageId } : null,
     attachments: createAttachmentCollection(opts.attachments || []),
-    fetchReference: async () => {
-      if (opts.throwOnFetch) {
-        throw new Error('fetch failed');
+    channel: {
+      messages: {
+        fetch: async (options: { force: boolean; cache: boolean }) => {
+          expect(options.force).toBe(true);
+          expect(options.cache).toBe(false);
+          if (opts.throwOnFetch) {
+            throw new Error('fetch failed');
+          }
+          return opts.referenced as Message<boolean>;
+        }
       }
-      return opts.referenced as Message<boolean>;
     }
   } as unknown as Message<boolean>;
 }

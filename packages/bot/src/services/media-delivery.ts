@@ -29,7 +29,7 @@ export function resolveDeliverableMediaResult(
   media: AgentMediaResult | null | undefined,
   outputBlockedBySafety: boolean
 ): AgentMediaResult | null {
-  if (outputBlockedBySafety || media?.moderationPassed === false) {
+  if (outputBlockedBySafety || media?.moderationPassed !== true) {
     return null;
   }
 
@@ -127,7 +127,7 @@ export async function buildMediaReplyPayload(
   options: MediaDeliveryOptions = {}
 ): Promise<MediaReplyPayload> {
   options.signal?.throwIfAborted();
-  if (media.moderationPassed === false) {
+  if (media.moderationPassed !== true) {
     return {
       content: 'Media generation was blocked by safety checks.',
       files: [],
@@ -228,12 +228,13 @@ export async function buildMediaReplyPayload(
       ],
       uploaded: true
     };
-  } catch (error) {
+  } catch {
+    options.signal?.throwIfAborted();
     return {
       content: failureMessage(media.kind),
       files: [],
       uploaded: false,
-      failureReason: error instanceof Error ? error.message : 'unknown media download error'
+      failureReason: 'media download failed'
     };
   }
 }

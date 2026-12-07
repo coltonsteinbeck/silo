@@ -4,7 +4,7 @@
 # Multi-stage build for minimal image size
 
 # Stage 1: Install dependencies
-FROM oven/bun:1.4.5 AS dependencies
+FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS dependencies
 WORKDIR /app
 
 ENV YOUTUBE_DL_HOST=https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp
@@ -34,7 +34,7 @@ RUN echo "1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6  pack
     && packages/bot/node_modules/youtube-dl-exec/bin/yt-dlp --version | grep -Fx "2026.08.19"
 
 # Stage 2: Production image
-FROM oven/bun:1.4.5-slim AS production
+FROM oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS production
 WORKDIR /app
 
 # Install runtime dependencies for voice (opus)

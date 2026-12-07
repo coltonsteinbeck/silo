@@ -85,13 +85,6 @@ export function toOpenAIImageSize(size: string | undefined): OpenAIImageSize {
   }
 }
 
-function redactSecrets(value: string): string {
-  return value
-    .replace(/\bsk-[A-Za-z0-9_-]+\b/g, '[redacted-key]')
-    .replace(/\bxai-[A-Za-z0-9_-]+\b/g, '[redacted-key]')
-    .replace(/\bBearer\s+[A-Za-z0-9_.-]+\b/gi, 'Bearer [redacted-token]');
-}
-
 type OpenAIReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh';
 
 const MAX_OPENAI_OUTPUT_TOKENS = 16000;
@@ -267,6 +260,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       ]);
       signal.throwIfAborted();
       const requestOptions = { signal, maxRetries: 0 };
+      let failureReason: string;
       try {
         const response = references.length
           ? await client.images.edit(
@@ -301,34 +295,53 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
           outputTokens: usage.output_tokens
         };
 
-        // GPT image models return base64-encoded images, not URLs
-        if (image.b64_json) {
-          return {
-            url: `data:image/png;base64,${image.b64_json}`,
-            revisedPrompt: image.revised_prompt,
-            model,
-            ...(imageUsage && { imageUsage })
-          };
+        if (!image.b64_json && !image.url) throw new Error('No image URL from OpenAI');
+        let approvedImage = '';
+        try {
+          // Moderate and deliver the same bytes, including for legacy URL responses.
+          const bytes = await downloadMedia(
+            image.b64_json ? `data:image/png;base64,${image.b64_json}` : image.url!,
+            { maxBytes: 20 * 1024 * 1024, signal }
+          );
+          if (['image/png', 'image/jpeg', 'image/webp'].includes(bytes.contentType)) {
+            const dataUrl = `data:${bytes.contentType};base64,${bytes.bytes.toString('base64')}`;
+            const moderation = await client.moderations.create(
+              {
+                model: 'omni-moderation-latest',
+                input: [{ type: 'image_url', image_url: { url: dataUrl } }]
+              },
+              requestOptions
+            );
+            if (moderation.results?.length === 1 && moderation.results[0]?.flagged === false) {
+              approvedImage = dataUrl;
+            }
+          }
+        } catch {
+          // Generation completed. Withhold the artifact and retain its billable usage.
+          logger.warn('Generated image output moderation unavailable');
         }
-
-        // dall-e models return URLs
-        if (!image.url) {
-          throw new Error('No image URL from OpenAI');
-        }
-
         return {
-          url: image.url,
-          revisedPrompt: image.revised_prompt,
+          url: approvedImage,
+          moderationPassed: Boolean(approvedImage),
           model,
+          ...(approvedImage && image.revised_prompt && { revisedPrompt: image.revised_prompt }),
           ...(imageUsage && { imageUsage })
         };
       } catch (error) {
         const rejectedModel = classifyOpenAIImageModelRejection(error);
         if (rejectedModel) throw rejectedModel;
-        const message = redactSecrets(error instanceof Error ? error.message : String(error));
-        logger.error('[OpenAI] Image generation failed:', message);
-        throw new Error(`OpenAI image generation failed: ${message}`, { cause: error });
+        failureReason =
+          error instanceof Error &&
+          [
+            'No image data from OpenAI',
+            'No image in response',
+            'No image URL from OpenAI'
+          ].includes(error.message)
+            ? error.message
+            : 'provider request failed';
       }
+      logger.error('OpenAI image generation failed', { reason: failureReason });
+      throw new Error('OpenAI image generation failed: ' + failureReason);
     };
   }
 

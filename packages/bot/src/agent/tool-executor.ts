@@ -139,7 +139,7 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         });
         context.signal?.throwIfAborted();
 
-        if (result.moderationPassed === false) {
+        if (result.moderationPassed !== true) {
           return {
             name: 'image_generation',
             status: 'error',
@@ -200,7 +200,7 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         });
         context.signal?.throwIfAborted();
 
-        if (result.moderationPassed === false) {
+        if (result.moderationPassed !== true) {
           return {
             name: 'video_generation',
             status: 'error',

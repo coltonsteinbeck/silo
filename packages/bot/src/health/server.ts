@@ -4,6 +4,7 @@
  * Lightweight HTTP server for Docker healthchecks and healthchecks.io integration
  */
 
+import { networkInterfaces } from 'node:os';
 import { Client, TextChannel } from 'discord.js';
 import { PostgresAdapter } from '../database/postgres';
 import { AdminAdapter } from '../database/admin-adapter';
@@ -35,6 +36,7 @@ export class HealthServer {
   private resourceSampleInterval: Timer | null = null;
   private adminDb: AdminAdapter | null = null;
   private startTime = Date.now();
+  private httpHealth?: { until: number; pending: Promise<HealthStatus> };
   private lastHealthchecksStatus: 'healthy' | 'unhealthy' | null = null;
   private consecutiveUnhealthyChecks = 0;
   private discordConsecutiveUnhealthyChecks = 0;
@@ -63,18 +65,37 @@ export class HealthServer {
 
   async start(): Promise<void> {
     // Try to start server, with fallback ports if primary is in use
+    const loopback = Object.values(networkInterfaces())
+      .flat()
+      .find(entry => entry?.internal && entry.family === 'IPv4');
+    if (!loopback) throw new Error('Health server requires a loopback interface');
     const ports = [this.port, this.port + 1, this.port + 2, 0]; // 0 = random available port
 
     for (const port of ports) {
       try {
         this.server = Bun.serve({
           port,
+          hostname: loopback.address,
           fetch: async req => {
             const url = new URL(req.url);
 
+            if (url.pathname === '/live') return new Response(null, { status: 204 });
             if (url.pathname === '/health') {
-              const health = await this.getHealthStatus();
-              const status = health.status === 'healthy' ? 200 : 503;
+              if (req.method !== 'GET' && req.method !== 'HEAD')
+                return new Response(null, { status: 405 });
+              if (!this.httpHealth || Date.now() >= this.httpHealth.until) {
+                this.httpHealth = {
+                  until: Infinity,
+                  pending: this.getHealthStatus().finally(() => {
+                    if (this.httpHealth) this.httpHealth.until = Date.now() + 1000;
+                  })
+                };
+              }
+              const health = await this.httpHealth.pending;
+              const ready =
+                this.hasLeaderLease() && this.hasCompletedStartup() && this.client.isReady();
+              const status = ready && health.status === 'healthy' ? 200 : 503;
+              if (!ready) return Response.json({ status: 'unhealthy' }, { status });
 
               return new Response(JSON.stringify(health, null, 2), {
                 status,

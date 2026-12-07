@@ -1,3 +1,5 @@
+import { interactionAuxiliaryQuota, runAuxiliaryText } from '../../middleware/auxiliary-quota';
+import type { QuotaMiddleware } from '../../middleware/quota';
 import { ChatInputCommandInteraction, MessageFlags, SlashCommandBuilder } from 'discord.js';
 import { Command } from '../types';
 import { DatabaseAdapter, UserMemory, logger } from '@silo/core';
@@ -57,7 +59,11 @@ export class UserMemorySetCommand implements Command {
     .setName('user-memory-set')
     .setDescription('Store a new memory for yourself')
     .addStringOption(option =>
-      option.setName('content').setDescription('The memory content to store').setRequired(true)
+      option
+        .setName('content')
+        .setMaxLength(4096)
+        .setDescription('The memory content to store')
+        .setRequired(true)
     )
     .addStringOption(option =>
       option
@@ -84,7 +90,8 @@ export class UserMemorySetCommand implements Command {
 
   constructor(
     private db: DatabaseAdapter,
-    private registry?: ProviderRegistry
+    private registry?: ProviderRegistry,
+    private quota?: QuotaMiddleware
   ) {}
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -188,7 +195,8 @@ export class UserMemorySetCommand implements Command {
     }
 
     const entities = userMemorySetInternals.extractLoreEntities(content);
-    const sentiment = await sentimentClassifier.classifyPrompt(content);
+    const quota = interactionAuxiliaryQuota(interaction, this.quota);
+    const sentiment = await sentimentClassifier.classifyPrompt(content, quota);
     const sentimentMetadata =
       sentiment && shouldApplySentiment(sentiment)
         ? {
@@ -238,7 +246,12 @@ export class UserMemorySetCommand implements Command {
 
         try {
           const embeddingProvider = this.registry.getEmbeddingProvider();
-          const embeddings = await embeddingProvider.generateEmbeddings([content]);
+          const embeddings = await runAuxiliaryText(
+            quota,
+            'embedding',
+            Math.max(1, Math.ceil(Buffer.byteLength(content) / 4)),
+            () => embeddingProvider.generateEmbeddings([content])
+          );
           const generatedEmbedding =
             embeddings && embeddings.length > 0 && embeddings[0] ? embeddings[0] : undefined;
 
@@ -281,8 +294,8 @@ export class UserMemorySetCommand implements Command {
       `Memory created: scope=user, id=${memory.id}, actor=${interaction.user.id}, type=${contextType}, entities=${metadata.entities.length}, embedding=${embedding ? 'yes' : 'no'}`
     );
 
-    const expiresText = expiresAt
-      ? ` (expires <t:${Math.floor(expiresAt.getTime() / 1000)}:R>)`
+    const expiresText = memory.expiresAt
+      ? ` (expires <t:${Math.floor(memory.expiresAt.getTime() / 1000)}:R>)`
       : '';
     const ragStatus = embedding ? ' 🔍' : '';
 

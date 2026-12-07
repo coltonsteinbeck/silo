@@ -345,7 +345,7 @@ async function toolPlanningNode(state: State): Promise<StateUpdate> {
     {
       name: 'agent.tool-planning',
       input: {
-        requestedTools: state.requestedTools || [],
+        requestedTools: state.requestedTools?.map(tool => tool.name) || [],
         toolsAllowed: state.toolsAllowed
       },
       metadata: buildNodeMetadata(state, 'tool_planning'),
@@ -380,7 +380,7 @@ async function toolExecutionNode(state: State): Promise<StateUpdate> {
     {
       name: 'agent.tool-execution',
       input: {
-        requestedTools: state.requestedTools || [],
+        requestedTools: state.requestedTools?.map(tool => tool.name) || [],
         toolsAllowed: state.toolsAllowed
       },
       metadata: buildNodeMetadata(state, 'tool_execution'),
@@ -404,7 +404,7 @@ async function toolExecutionNode(state: State): Promise<StateUpdate> {
       observation?.update({
         output: {
           toolsCalled: execution.toolsCalled,
-          toolResults: execution.toolResults,
+          toolResults: execution.toolResults.map(({ name, status }) => ({ name, status })),
           citationCount: citations.length,
           mediaKind: mediaResult?.kind || null
         },

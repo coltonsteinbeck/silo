@@ -1,4 +1,5 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { networkInterfaces } from 'node:os';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { HealthServer } from '../../health/server';
 
 function buildHealth(status: 'healthy' | 'unhealthy') {
@@ -278,4 +279,62 @@ describe('HealthServer Discord health notifications', () => {
       await notifying;
     }
   });
+});
+
+test('HTTP health binds to loopback and shares in-flight and recently completed probes', async () => {
+  const { server } = createHealthServer(['healthy'], false);
+  const result = Promise.withResolvers<ReturnType<typeof buildHealth>>();
+  const probe = mock(() => result.promise);
+  let leader = true;
+  Object.assign(server, {
+    getHealthStatus: probe,
+    hasLeaderLease: () => leader,
+    recordRuntimeResources: () => {},
+    healthchecksUrl: null
+  });
+  let handler: ((req: globalThis.Request) => Promise<Response>) | undefined;
+  let hostname: string | undefined;
+  const serve = spyOn(Bun, 'serve').mockImplementation(((options: {
+    hostname: string;
+    fetch: (req: globalThis.Request) => Promise<Response>;
+  }) => {
+    hostname = options.hostname;
+    handler = options.fetch;
+    return { port: 3000, stop() {} };
+  }) as unknown as typeof Bun.serve);
+  const start = Date.now();
+  const now = spyOn(Date, 'now').mockReturnValue(start);
+  try {
+    await server.start();
+    expect(
+      Object.values(networkInterfaces())
+        .flat()
+        .some(entry => entry?.internal && entry.address === hostname)
+    ).toBe(true);
+    const request = (method = 'GET') =>
+      handler!(new globalThis.Request('https://health.example/health', { method }));
+    expect((await request('POST')).status).toBe(405);
+    expect(probe).not.toHaveBeenCalled();
+    const first = request();
+    now.mockReturnValue(start + 5_000);
+    const second = request('HEAD');
+    expect(probe).toHaveBeenCalledTimes(1);
+    result.resolve(buildHealth('healthy'));
+    expect((await first).status).toBe(200);
+    expect((await second).status).toBe(200);
+    await request();
+    leader = false;
+    expect((await request()).status).toBe(503);
+    leader = true;
+    expect(probe).toHaveBeenCalledTimes(1);
+    probe.mockResolvedValue(buildHealth('unhealthy'));
+    now.mockReturnValue(start + 6_001);
+    expect((await request()).status).toBe(503);
+    expect(probe).toHaveBeenCalledTimes(2);
+  } finally {
+    result.resolve(buildHealth('healthy'));
+    await server.stop();
+    now.mockRestore();
+    serve.mockRestore();
+  }
 });

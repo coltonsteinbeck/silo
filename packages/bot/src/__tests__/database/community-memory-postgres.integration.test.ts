@@ -4,23 +4,31 @@ import { randomUUID } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { Pool } from 'pg';
 import { CommunityMemoryStore } from '../../database/community-memory';
+import { PostgresAdapter } from '../../database/postgres';
 
 const input = process.env.SILO_COMMUNITY_TEST_DATABASE_URL;
+
+function disposableMemoryDatabase(): string {
+  const url = new URL(input!);
+  const loopback = Object.values(networkInterfaces())
+    .flat()
+    .some(
+      address => address?.internal && address.family === 'IPv4' && address.address === url.hostname
+    );
+  if (!loopback || !url.port || !/^\/silo_regression_[a-f0-9]{32}$/.test(url.pathname)) {
+    throw new Error('Community memory integration requires a disposable test database');
+  }
+
+  return url.href;
+}
 
 test.skipIf(!input)(
   'community memory defaults eligible sources on and durably honors member opt-out',
   async () => {
-    const url = new URL(input!);
-    const loopback = Object.values(networkInterfaces())
-      .flat()
-      .some(
-        address =>
-          address?.internal && address.family === 'IPv4' && address.address === url.hostname
-      );
-    if (!loopback || !url.port || !/^\/silo_regression_[a-f0-9]{32}$/.test(url.pathname)) {
-      throw new Error('Community memory integration requires a disposable test database');
-    }
-    const pool = new Pool({ connectionString: input, connectionTimeoutMillis: 3000 });
+    const pool = new Pool({
+      connectionString: disposableMemoryDatabase(),
+      connectionTimeoutMillis: 3000
+    });
     const store = new CommunityMemoryStore(pool);
     const guildId = randomUUID();
     const channelId = 'eligible-channel';
@@ -160,6 +168,119 @@ test.skipIf(!input)(
         guildId
       ]);
       await pool.end();
+    }
+  }
+);
+
+test.skipIf(!input)(
+  'personal memory enforces count and UTF-8 byte caps across concurrent writes',
+  async () => {
+    const db = new PostgresAdapter(disposableMemoryDatabase());
+    const byCount = randomUUID();
+    const byBytes = randomUUID();
+    const insert = (user: string, content: string, count = 1) =>
+      db.pool.query(
+        `INSERT INTO user_memory (user_id, memory_content, context_type)
+     SELECT $1, $2, 'preference' FROM generate_series(1,$3::integer)`,
+        [user, content, count]
+      );
+    try {
+      await insert(byCount, 'short memory', 99);
+      const writes = await Promise.allSettled([
+        insert(byCount, 'first'),
+        insert(byCount, 'second')
+      ]);
+      expect(writes.filter(w => w.status === 'fulfilled')).toHaveLength(1);
+      expect(writes.find(w => w.status === 'rejected')).toMatchObject({
+        status: 'rejected',
+        reason: { code: '23514' }
+      });
+      expect(await db.getUserMemoryCount(byCount)).toBe(100);
+      await expect(insert(byBytes, 'é'.repeat(2049))).rejects.toMatchObject({ code: '23514' });
+      await insert(byBytes, 'é'.repeat(2048), 32);
+      await expect(insert(byBytes, 'x')).rejects.toMatchObject({ code: '23514' });
+      expect(await db.getUserMemoryCount(byBytes)).toBe(32);
+    } finally {
+      await db.pool.query('DELETE FROM user_memory WHERE user_id = ANY($1::text[])', [
+        [byCount, byBytes]
+      ]);
+      await db.disconnect();
+    }
+  }
+);
+
+test.skipIf(!input)(
+  'memory reads and cleanup honor personal expiry and a shortened server policy',
+  async () => {
+    const db = new PostgresAdapter(disposableMemoryDatabase());
+    const userId = randomUUID(),
+      guildId = randomUUID();
+    try {
+      const personal = await db.pool.query(
+        `INSERT INTO user_memory(user_id, memory_content, context_type, created_at,expires_at)
+       VALUES ($1, 'normal', 'preference', now(), NULL),
+              ($1, 'maximum', 'preference', now(), now() + interval '400 days'),
+              ($1, 'expired', 'preference', now() - interval '31 days', NULL)
+       RETURNING memory_content, (expires_at::date - created_at::date) AS days`,
+        [userId]
+      );
+      expect(personal.rows).toEqual([
+        { memory_content: 'normal', days: 30 },
+        { memory_content: 'maximum', days: 365 },
+        { memory_content: 'expired', days: 30 }
+      ]);
+      await db.pool.query(
+        'INSERT INTO server_config(guild_id,memory_retention_days) VALUES ($1,30)',
+        [guildId]
+      );
+      const server = await db.pool.query(
+        `INSERT INTO server_memory
+      (server_id,user_id,memory_content,created_at,expires_at)
+      VALUES ($1,$2,'previously visible',now() - interval '10 days',now() + interval '300 days'),
+             ($1,$2,'current',now(),NULL)
+      RETURNING (expires_at::date - created_at::date) AS days`,
+        [guildId, userId]
+      );
+      expect(server.rows).toEqual([{ days: 30 }, { days: 30 }]);
+      await db.pool.query(
+        'UPDATE server_config SET memory_retention_days = 3 WHERE guild_id = $1',
+        [guildId]
+      );
+      await db.pool.query(
+        'UPDATE server_config SET memory_retention_days = 90 WHERE guild_id = $1',
+        [guildId]
+      );
+      const shortened = await db.pool.query(
+        'SELECT (expires_at::date - created_at::date) AS days FROM server_memory WHERE server_id = $1',
+        [guildId]
+      );
+      expect(shortened.rows).toEqual([{ days: 3 }, { days: 3 }]);
+      expect((await db.getServerMemories(guildId)).map(m => m.memoryContent)).toEqual(['current']);
+      expect(await db.getUserMemoryCount(userId)).toBe(2);
+      expect((await db.getUserMemories(userId)).map(m => m.memoryContent).sort()).toEqual([
+        'maximum',
+        'normal'
+      ]);
+      await db.cleanupExpiredMemories();
+      expect(
+        (
+          await db.pool.query('SELECT count(*)::int AS n FROM user_memory WHERE user_id=$1', [
+            userId
+          ])
+        ).rows[0].n
+      ).toBe(2);
+      expect(
+        (
+          await db.pool.query('SELECT count(*)::int AS n FROM server_memory WHERE server_id=$1', [
+            guildId
+          ])
+        ).rows[0].n
+      ).toBe(1);
+    } finally {
+      await db.pool.query('DELETE FROM user_memory WHERE user_id=$1', [userId]);
+      await db.pool.query('DELETE FROM server_memory WHERE server_id=$1', [guildId]);
+      await db.pool.query('DELETE FROM server_config WHERE guild_id=$1', [guildId]);
+      await db.disconnect();
     }
   }
 );

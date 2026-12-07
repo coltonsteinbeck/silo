@@ -52,8 +52,8 @@ describe('Langfuse trace text privacy', () => {
     expect(preview).not.toContain('123456789012345678');
     expect(preview).not.toContain('@private.handle');
     expect(preview).not.toContain('192.168.1.20');
-    expect(preview).toContain('[email]');
-    expect(preview).toContain('[discord-id]');
+    expect(preview).toMatch(/^\[\d+ characters\]$/);
+    expect(preview).not.toContain('Contact');
   });
 
   test('redacts hyphenated provider credentials from free text', () => {
@@ -77,15 +77,15 @@ describe('Langfuse trace text privacy', () => {
     );
 
     expect(preview).not.toContain('late.identifier@example.com');
-    expect(preview).toContain('[email]');
+    expect(preview).toMatch(/^\[\d+ characters\]$/);
   });
 
-  test('retains only the hostname for URLs', () => {
+  test('omits hostnames and paths from content summaries', () => {
     const preview = summarizeTextForTrace(
       'See https://example.com/private/path?email=person@example.com for details.'
     );
 
-    expect(preview).toContain('[url:example.com]');
+    expect(preview).not.toContain('example.com');
     expect(preview).not.toContain('/private/path');
     expect(preview).not.toContain('person@example.com');
   });

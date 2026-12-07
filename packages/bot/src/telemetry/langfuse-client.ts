@@ -258,7 +258,7 @@ export function summarizeTextForTrace(
     return '';
   }
 
-  return truncate(sanitizeTraceString(value), maxLength);
+  return truncate(`[${value.length} characters]`, maxLength);
 }
 
 export function initializeLangfuseTracing(config: Config): void {

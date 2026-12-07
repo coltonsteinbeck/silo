@@ -134,7 +134,7 @@ describe('XAIProvider.generateVideo', () => {
 
     const provider = new XAIProvider('xai-key');
     await expect(provider.generateVideo('make a sunrise timelapse')).rejects.toThrow(
-      'generation failed upstream'
+      'xAI video generation failed'
     );
   });
 

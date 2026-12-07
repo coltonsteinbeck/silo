@@ -1,3 +1,5 @@
+import { interactionAuxiliaryQuota, runAuxiliaryText } from '../../middleware/auxiliary-quota';
+import type { QuotaMiddleware } from '../../middleware/quota';
 import { ChatInputCommandInteraction, MessageFlags, SlashCommandBuilder } from 'discord.js';
 import { Command } from '../types';
 import { DatabaseAdapter, logger } from '@silo/core';
@@ -92,7 +94,8 @@ export class ServerMemorySetCommand implements Command {
   constructor(
     private db: DatabaseAdapter,
     private permissions: PermissionManager,
-    private registry?: ProviderRegistry
+    private registry?: ProviderRegistry,
+    private quota?: QuotaMiddleware
   ) {}
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -104,15 +107,15 @@ export class ServerMemorySetCommand implements Command {
     }
 
     const member = await interaction.guild.members.fetch(interaction.user.id);
-    const canModerate = await this.permissions.canModerate(
+    const isAdmin = await this.permissions.isAdmin(
       interaction.guildId,
       interaction.user.id,
       member
     );
 
-    if (!canModerate) {
+    if (!isAdmin) {
       await interaction.editReply(
-        'You need moderator permissions to store server-scoped memories.'
+        'You need administrator permissions to store server-scoped memories.'
       );
       return;
     }
@@ -216,7 +219,8 @@ export class ServerMemorySetCommand implements Command {
 
     const entities = serverMemorySetInternals.extractLoreEntities(content);
     const normalizedContextType = contextType.toLowerCase();
-    const sentiment = await sentimentClassifier.classifyPrompt(content);
+    const quota = interactionAuxiliaryQuota(interaction, this.quota);
+    const sentiment = await sentimentClassifier.classifyPrompt(content, quota);
     const sentimentMetadata =
       sentiment && shouldApplySentiment(sentiment)
         ? {
@@ -232,7 +236,7 @@ export class ServerMemorySetCommand implements Command {
         : {};
     const metadata = {
       entities,
-      source: 'server_moderator_command',
+      source: 'server_admin_command',
       sourcePriority: serverMemorySetInternals.SERVER_CONTEXT_PRIORITY[normalizedContextType] ?? 80,
       trustScore: serverMemorySetInternals.SERVER_CONTEXT_TRUST[normalizedContextType] ?? 0.74,
       verified: true,
@@ -270,7 +274,12 @@ export class ServerMemorySetCommand implements Command {
 
         try {
           const embeddingProvider = this.registry.getEmbeddingProvider();
-          const embeddings = await embeddingProvider.generateEmbeddings([content]);
+          const embeddings = await runAuxiliaryText(
+            quota,
+            'embedding',
+            Math.max(1, Math.ceil(Buffer.byteLength(content) / 4)),
+            () => embeddingProvider.generateEmbeddings([content])
+          );
           const generatedEmbedding =
             embeddings && embeddings.length > 0 && embeddings[0] ? embeddings[0] : undefined;
 
@@ -315,8 +324,8 @@ export class ServerMemorySetCommand implements Command {
       `Memory created: scope=server, id=${memory.id}, guild=${interaction.guildId}, actor=${interaction.user.id}, type=${contextType}, entities=${metadata.entities.length}, embedding=${embedding ? 'yes' : 'no'}`
     );
 
-    const expiresText = expiresAt
-      ? ` (expires <t:${Math.floor(expiresAt.getTime() / 1000)}:R>)`
+    const expiresText = memory.expiresAt
+      ? ` (expires <t:${Math.floor(memory.expiresAt.getTime() / 1000)}:R>)`
       : '';
     const ragStatus = embedding ? ' 🔍' : '';
 

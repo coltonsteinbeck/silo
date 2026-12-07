@@ -1,3 +1,9 @@
+import { AssistantAdmission } from './middleware/assistant-admission';
+import {
+  withGuardrailQuota,
+  interactionAuxiliaryQuota,
+  type AuxiliaryQuota
+} from './middleware/auxiliary-quota';
 import { performance } from 'node:perf_hooks';
 import { toLangfuseUsage } from './telemetry/langfuse-usage';
 import {
@@ -744,6 +750,10 @@ export async function startBot(): Promise<void> {
 
   // Create commands
   const commandLimiter = new RateLimiter(config.rateLimits.commandsPerUser);
+  const assistantAdmission = new AssistantAdmission(
+    config.rateLimits.commandsPerUser,
+    config.rateLimits.aiRequestsPerGuild
+  );
   const commands = createCommands(
     db,
     providers,
@@ -987,10 +997,29 @@ export async function startBot(): Promise<void> {
       !admitsEvent(interaction.guildId)
     )
       return;
+    const waitlistAction =
+      interaction.isButton() &&
+      ['waitlist_check_position', 'waitlist_activate'].includes(interaction.customId);
+    if (
+      !waitlistAction &&
+      interaction.guildId &&
+      !(await guildManager.admitsGuild(interaction.guildId))
+    )
+      return;
     if (interaction.isChatInputCommand() || interaction.isMessageContextMenuCommand()) {
       if (!commandLimiter.check(interaction.user.id).allowed) {
         await interaction.reply({
           content: 'Command limit reached. Please try again in a minute.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+      if (
+        interaction.guildId &&
+        !assistantAdmission.allowCommand(interaction.commandName, interaction.guildId)
+      ) {
+        await interaction.reply({
+          content: 'This server has reached its AI request limit. Try again in a minute.',
           flags: MessageFlags.Ephemeral
         });
         return;
@@ -1040,7 +1069,11 @@ export async function startBot(): Promise<void> {
           metadata: buildLangfuseTraceMetadata(metadataInput),
           tags: buildLangfuseTags(metadataInput)
         },
-        async () => fn()
+        async () =>
+          withGuardrailQuota(() => {
+            const quota = interactionAuxiliaryQuota(options.interactionTarget, quotaMiddleware);
+            return quota && { ...quota, signal: commandShutdown.signal };
+          }, fn)
       );
     };
 
@@ -1344,7 +1377,10 @@ export async function startBot(): Promise<void> {
     if (!admitsEvent(message.guildId)) return;
     void captures
       .run(message.id, async () => {
-        if (await verifyCommunityEvent(message.guildId)) {
+        if (
+          (await verifyCommunityEvent(message.guildId)) &&
+          (await guildManager.admitsGuild(message.guildId!))
+        ) {
           await captureCommunityMessage(communityMemory, message, true, () =>
             acceptsCommunityEvent(message.guildId)
           );
@@ -1355,9 +1391,12 @@ export async function startBot(): Promise<void> {
   client.on(Events.MessageDelete, async message => {
     try {
       if (await verifyCommunityEvent(message.guildId)) {
-        await forgetCommunityMessage(communityMemory, message, () =>
-          acceptsCommunityEvent(message.guildId)
-        );
+        await Promise.all([
+          db.forgetConversationMessages(message.guildId!, message.channelId, [message.id]),
+          forgetCommunityMessage(communityMemory, message, () =>
+            acceptsCommunityEvent(message.guildId)
+          )
+        ]);
       }
     } catch (error) {
       logCommunityEventError(error);
@@ -1366,12 +1405,15 @@ export async function startBot(): Promise<void> {
   client.on(Events.MessageBulkDelete, async (messages, channel) => {
     try {
       if (await verifyCommunityEvent(channel.guildId)) {
-        await forgetCommunityMessages(
-          communityMemory,
-          messages.values(),
-          () => acceptsCommunityEvent(channel.guildId),
-          logCommunityEventError
-        );
+        await Promise.all([
+          db.forgetConversationMessages(channel.guildId, channel.id, [...messages.keys()]),
+          forgetCommunityMessages(
+            communityMemory,
+            messages.values(),
+            () => acceptsCommunityEvent(channel.guildId),
+            logCommunityEventError
+          )
+        ]);
       }
     } catch (error) {
       logCommunityEventError(error);
@@ -1384,6 +1426,7 @@ export async function startBot(): Promise<void> {
     if (!message.guildId) return;
     const botUserId = client.user?.id;
     if (!botUserId || !admitsEvent(message.guildId)) return;
+    if (!(await guildManager.admitsGuild(message.guildId))) return;
     const recall = communityRecallQuery(message.content, botUserId);
     const admitted = verifyCommunityEvent(message.guildId);
     if (!recall && message.channel.type === ChannelType.GuildText) {
@@ -1474,7 +1517,14 @@ export async function startBot(): Promise<void> {
       return;
     }
 
-    await withLangfuseRootTrace(
+    if (!assistantAdmission.allowMessage(message.author.id, guildId)) return;
+    let requestQuota: AuxiliaryQuota | undefined;
+    const withMentionTrace: typeof withLangfuseRootTrace = (options, fn) =>
+      withGuardrailQuota(
+        () => requestQuota,
+        () => withLangfuseRootTrace(options, fn)
+      );
+    await withMentionTrace(
       {
         name: 'discord.message.mention',
         traceName: 'discord.message.mention',
@@ -1531,10 +1581,47 @@ export async function startBot(): Promise<void> {
             memberPromise,
             adminDb.getServerRuntimeConfig(guildId)
           ]);
+          const auxiliaryQuota = {
+            middleware: quotaMiddleware,
+            guildId,
+            userId: message.author.id,
+            member,
+            operationKey: `message:${message.id}`,
+            signal: commandShutdown.signal
+          };
+          requestQuota = auxiliaryQuota;
           const { systemPrompt: systemPromptResult } = runtimeConfig;
           const managedPersona = resolveManagedGuildPersonaPolicy(guildId);
           const managedAllowMildProfanity = Boolean(managedPersona?.allowMildAssistantProfanity);
 
+          // Decline exhausted requests before remote moderation or optional enrichment.
+          const hasVisionInput =
+            currentImageUrls.length > 0 ||
+            replyContext.chain.some(item => item.imageUrls.length > 0);
+          if (
+            hasVisionInput ||
+            (!deterministicRangeRequest && !isCurrentDateQuestion(userContent))
+          ) {
+            const admission = await quotaMiddleware.checkQuota(
+              guildId,
+              message.author.id,
+              member,
+              hasVisionInput ? 'vision_tokens' : 'text_tokens',
+              1
+            );
+            if (!admission.allowed || admission.remaining <= 0) {
+              await quotaMiddleware.markForResetNotification(
+                guildId,
+                message.author.id,
+                message.channelId
+              );
+              await message.reply({
+                content: 'Your request could not be admitted. Check your quota privately.',
+                allowedMentions: { parse: [], repliedUser: false }
+              });
+              return;
+            }
+          }
           const moderationResult = await withLangfuseGuardrail(
             {
               name: 'input-guardrail',
@@ -1713,7 +1800,7 @@ export async function startBot(): Promise<void> {
             isCurrentStatusQuestion(processedContent) ||
             isCurrentStatusFollowup(processedContent)
               ? classifyPromptDeterministic(processedContent)
-              : await sentimentClassifier.classifyPrompt(processedContent);
+              : await sentimentClassifier.classifyPrompt(processedContent, auxiliaryQuota);
           const sentimentApplied = shouldApplySentiment(promptSentiment);
           logger.info('Sentiment classification for prompt', {
             guildId,
@@ -1783,7 +1870,6 @@ export async function startBot(): Promise<void> {
           }
 
           let estimatedTokens = 0;
-          let visionUserLimit: number | undefined;
           const configuredTextResponseTokens =
             textRoute.options.maxTokens || DEFAULT_MAX_TEXT_RESPONSE_TOKENS;
           let maxTextResponseTokens = configuredTextResponseTokens;
@@ -1810,8 +1896,6 @@ export async function startBot(): Promise<void> {
               });
               return;
             }
-
-            visionUserLimit = visionQuotaCheck.max;
           } else if (!deterministicRangeRequest && !deterministicDateRequest) {
             const quotaStatus = await quotaMiddleware.checkQuota(
               guildId,
@@ -2004,6 +2088,7 @@ export async function startBot(): Promise<void> {
             : (async () => {
                 try {
                   const selection = await selectMemoryContext({
+                    quota: auxiliaryQuota,
                     db,
                     registry: providers,
                     config,
@@ -2116,6 +2201,46 @@ export async function startBot(): Promise<void> {
             memoryPromise,
             urlContextPromise
           ]);
+          if (
+            promptContext.scope === 'reply_chain' &&
+            promptContext.messages.some(row => row.requesterUserId !== message.author.id)
+          ) {
+            const channel = message.channel;
+            const canRead =
+              member &&
+              !channel.isDMBased() &&
+              channel
+                .permissionsFor(member)
+                ?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory]);
+            const visible =
+              canRead &&
+              (
+                await Promise.all(
+                  promptContext.messages.map(async row => {
+                    if (!row.discordMessageId || row.channelId !== message.channelId) return false;
+                    try {
+                      const source = await channel.messages.fetch({
+                        message: row.discordMessageId,
+                        force: true
+                      });
+                      return (
+                        source.id === row.discordMessageId &&
+                        source.channelId === row.channelId &&
+                        source.guildId === guildId
+                      );
+                    } catch {
+                      return false;
+                    }
+                  })
+                )
+              ).every(Boolean);
+            if (!visible) {
+              promptContext.messages = [];
+              promptContext.scope = 'none';
+              promptContext.excludedTurnCount += promptContext.selectedTurnCount;
+              promptContext.selectedTurnCount = 0;
+            }
+          }
           const personaResolution = managedPersona
             ? resolvePersonaState({
                 enabled: managedPersona.alternatePersonaEnabled,
@@ -2578,9 +2703,26 @@ export async function startBot(): Promise<void> {
                     ...(effectiveUserPrompt ? [`User text: ${effectiveUserPrompt}`] : [])
                   ].join('\n');
 
-                  const visionResult = await visionProvider.analyzeImage(target.url, visionPrompt, {
-                    maxTokens: 140
+                  const reserved = await quotaMiddleware.executeReserved({
+                    operationKey: `message:${message.id}:vision:${index}`,
+                    guildId,
+                    userId: message.author.id,
+                    member,
+                    usageType: 'vision_tokens',
+                    requestedAmount: 1000,
+                    signal: commandShutdown.signal,
+                    execute: () =>
+                      visionProvider.analyzeImage!(target.url, visionPrompt, {
+                        maxTokens: 140
+                      }),
+                    getActualAmount: result =>
+                      result.usage?.totalTokens ||
+                      result.usage?.completionTokens ||
+                      result.usage?.promptTokens ||
+                      120
                   });
+                  if (!reserved.allowed) throw new Error('Vision quota reservation denied');
+                  const visionResult = reserved.value;
 
                   const normalizedSummary = visionResult.content.replace(/\s+/g, ' ').trim();
                   const imageSummarySafety = await evaluateSafetyDecision(normalizedSummary, {
@@ -3592,8 +3734,7 @@ export async function startBot(): Promise<void> {
                 guildId,
                 userId: message.author.id,
                 kind: mediaResult.kind,
-                reason: mediaReply.failureReason,
-                mediaUrl: mediaResult.url
+                reason: mediaReply.failureReason
               });
               responseContent =
                 mediaReply.content ||
@@ -3685,19 +3826,6 @@ export async function startBot(): Promise<void> {
           const actualTokens = isDeterministicGeneration
             ? 0
             : quotaMiddleware.getChargeableTextTokens(response.usage, responseContent);
-          if (usedVision) {
-            const safeVisionUserLimit = Number.isFinite(visionUserLimit)
-              ? visionUserLimit
-              : undefined;
-            await quotaMiddleware.recordUsage(
-              guildId,
-              message.author.id,
-              'vision_tokens',
-              visionTokensUsed,
-              safeVisionUserLimit
-            );
-          }
-
           const finalSafetyCategories = Array.from(
             new Set([
               ...(inputSafetyDecision?.categories || moderation.flaggedCategories),
@@ -4031,7 +4159,12 @@ export async function startBot(): Promise<void> {
 
   // Handle message reactions for feedback
   client.on(Events.MessageReactionAdd, async (reaction, user) => {
-    if (!admitsEvent(reaction.message.guildId)) return;
+    if (
+      !admitsEvent(reaction.message.guildId) ||
+      !reaction.message.guildId ||
+      !(await guildManager.admitsGuild(reaction.message.guildId))
+    )
+      return;
     await handleReactionFeedback({ reaction, user, client, adminDb, permissions, log: logger });
   });
 
@@ -4104,6 +4237,16 @@ async function handleButtonInteraction(interaction: ButtonInteraction): Promise<
         return;
       }
 
+      if (
+        interaction.guild?.ownerId !== interaction.user.id &&
+        !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)
+      ) {
+        await interaction.reply({
+          content: 'A server administrator must accept the invitation.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
       const success = await guildManager.acceptWaitlistPromotion(interaction.guildId);
 
       if (success) {

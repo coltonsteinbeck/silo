@@ -131,28 +131,30 @@ describe('sentiment-classifier', () => {
   test('times out AI path and falls back to heuristic', async () => {
     cleanup = withEnv({
       SENTIMENT_ENABLED: 'true',
-      SENTIMENT_MODE: 'hybrid',
+      SENTIMENT_MODE: 'ai',
       OPENAI_API_KEY: 'test-key',
       SENTIMENT_TIMEOUT_MS: '150'
     });
 
+    let cancelled = false;
     setSentimentRuntimeForTests({
-      classifyWithAi: async () => {
-        await new Promise(resolve => setTimeout(resolve, 300));
-        return {
-          label: 'negative',
-          score: -0.5,
-          confidence: 0.9,
-          urgency: 0.6,
-          frustration: 0.7,
-          confusion: 0.2,
-          source: 'ai'
-        };
+      classifyWithAi: async (_text, _context, signal) => {
+        return new Promise<null>(resolve => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              cancelled = true;
+              resolve(null);
+            },
+            { once: true }
+          );
+        });
       }
     });
 
     const result = await sentimentClassifier.classifyPrompt('I am angry');
 
+    expect(cancelled).toBe(true);
     expect(result?.source).toBe('heuristic');
   });
 

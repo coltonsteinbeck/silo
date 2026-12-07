@@ -1,3 +1,4 @@
+import { runAuxiliaryText, type AuxiliaryQuota } from '../middleware/auxiliary-quota';
 import {
   type Config,
   type DatabaseAdapter,
@@ -436,7 +437,8 @@ async function loadSemanticCandidates(
   serverId: string,
   userId: string,
   query: string,
-  limit: number
+  limit: number,
+  quota?: AuxiliaryQuota
 ): Promise<(MemoryType & { similarity: number })[]> {
   try {
     if (!registry.hasEmbeddingProvider()) {
@@ -444,8 +446,13 @@ async function loadSemanticCandidates(
     }
 
     const embeddingProvider = registry.getEmbeddingProvider();
-    const vectors = await embeddingProvider.generateEmbeddings([query]);
-    const queryEmbedding = vectors[0];
+    const vectors = await runAuxiliaryText(
+      quota,
+      'embedding',
+      Math.max(1, Math.ceil(Buffer.byteLength(query) / 4)),
+      () => embeddingProvider.generateEmbeddings([query])
+    );
+    const queryEmbedding = vectors?.[0];
 
     if (!queryEmbedding) {
       return [];
@@ -464,6 +471,7 @@ async function loadSemanticCandidates(
 }
 
 export async function selectMemoryContext(params: {
+  quota?: AuxiliaryQuota;
   db: DatabaseAdapter;
   registry: ProviderRegistry;
   config: Config;
@@ -495,7 +503,7 @@ export async function selectMemoryContext(params: {
   const allowFallback = hasCue || isIdentityQuery;
 
   const [semanticCandidates, serverLexicalCandidates, userLexicalCandidates] = await Promise.all([
-    loadSemanticCandidates(db, registry, serverId, userId, content, candidateLimit),
+    loadSemanticCandidates(db, registry, serverId, userId, content, candidateLimit, params.quota),
     db.searchServerMemories(serverId, content, candidateLimit),
     db.searchUserMemories(userId, content, candidateLimit)
   ]);

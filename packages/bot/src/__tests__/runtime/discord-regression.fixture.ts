@@ -18,6 +18,8 @@ export async function runDiscordRegression({
   calls,
   claims,
   persisted,
+  deletedTurns,
+  previousRows,
   modelInputs,
   commandWrites,
   searchEnabled,
@@ -31,6 +33,8 @@ export async function runDiscordRegression({
   calls: string[];
   claims: Set<string>;
   persisted: unknown[];
+  deletedTurns: unknown[];
+  previousRows: Array<Record<string, unknown>>;
   modelInputs: unknown[];
   commandWrites: Array<{ route: string; body: Array<{ name: string; type: number }> }>;
   searchEnabled: boolean;
@@ -104,6 +108,64 @@ export async function runDiscordRegression({
   const memberId = syntheticDiscordId(4);
   const adminId = syntheticDiscordId(5);
   const aliceId = syntheticDiscordId(6);
+
+  const { spyOn } = await import('bun:test');
+  const { guildManager } = await import('../../security');
+  const admission = spyOn(guildManager, 'admitsGuild').mockResolvedValue(false);
+  const promotion = spyOn(guildManager, 'acceptWaitlistPromotion').mockResolvedValue(true);
+  try {
+    await onMessage({
+      guildId,
+      author: { bot: false },
+      get content() {
+        throw new Error('waitlisted message reached content processing');
+      }
+    });
+    await onInteraction({
+      guildId,
+      isButton: () => false,
+      get commandName() {
+        throw new Error('waitlisted command reached dispatch');
+      },
+      isChatInputCommand: () => {
+        throw new Error('waitlisted command reached dispatch');
+      }
+    });
+    assert.equal(admission.mock.calls.length, 2);
+    for (const [userId, admin, accepted] of [
+      [memberId, false, false],
+      [adminId, true, true],
+      [aliceId, false, true]
+    ] as const) {
+      const replies: Replies = [];
+      await onInteraction({
+        id: userId,
+        guildId,
+        channelId,
+        guild: { ownerId: aliceId },
+        user: { id: userId },
+        memberPermissions: new discord.PermissionsBitField(
+          admin ? discord.PermissionFlagsBits.Administrator : 0n
+        ),
+        customId: 'waitlist_activate',
+        isButton: () => true,
+        isModalSubmit: () => false,
+        isChatInputCommand: () => false,
+        isMessageContextMenuCommand: () => false,
+        reply: async (reply: Replies[number]) => replies.push(reply)
+      });
+      assert.equal(replies.length, 1);
+      if (accepted) assert.match(replies[0]?.content ?? '', /Activated/);
+      else {
+        assert.equal(promotion.mock.calls.length, 0);
+        assert.equal(replies[0]?.flags, discord.MessageFlags.Ephemeral);
+      }
+    }
+    assert.deepEqual(promotion.mock.calls, [[guildId], [guildId]]);
+  } finally {
+    promotion.mockRestore();
+    admission.mockRestore();
+  }
 
   for (const [userId, isAdmin] of [
     [memberId, false],
@@ -256,12 +318,106 @@ export async function runDiscordRegression({
     assert.equal(responses.length, 2);
     assert.equal(persisted.length, 2);
 
+    const [onBulkDelete] = appClient.listeners(discord.Events.MessageBulkDelete);
+    assert(onBulkDelete);
+    const channel = sdk.channels.cache.get(channelId);
+    assert(channel?.isTextBased() && !channel.isDMBased());
+    const originalId = syntheticDiscordId(19);
+    const survivingId = syntheticDiscordId(20);
+    const originalText = 'My imaginary garden grows cobalt lilies.';
+    const original = Reflect.get(channel.messages, '_add').call(channel.messages, {
+      ...packet,
+      id: originalId,
+      content: originalText
+    });
+    const surviving = Reflect.get(channel.messages, '_add').call(channel.messages, {
+      ...packet,
+      id: survivingId,
+      content: 'Thanks for sharing.',
+      author: bot,
+      message_reference: { message_id: originalId, channel_id: channelId, guild_id: guildId }
+    });
+    previousRows.push(
+      ...[original, surviving].map((msg, index) => ({
+        guildId,
+        channelId,
+        userId: msg.author.id,
+        requesterUserId: memberId,
+        content: msg.content,
+        role: index === 0 ? 'user' : 'assistant',
+        createdAt: new Date(),
+        discordMessageId: msg.id,
+        sourceMessageId: originalId,
+        turnId: 'handoff',
+        turnSequence: index,
+        promptEligible: true
+      }))
+    );
+    let sourceExists = true;
+    const checked: string[] = [];
+    Object.defineProperty(channel, 'permissionsFor', {
+      configurable: true,
+      value: () => ({ has: () => true })
+    });
+    Object.defineProperty(channel.messages, 'fetch', {
+      configurable: true,
+      value: async (param: string | { message: string; force?: boolean }) => {
+        const id = typeof param === 'string' ? param : param.message;
+        const forced = typeof param !== 'string' && param.force;
+        if (forced) checked.push(id);
+        if (id === originalId && forced && !sourceExists) throw new Error('Unknown message');
+        return id === originalId ? original : surviving;
+      }
+    });
+    const handoff = {
+      ...packet,
+      content: `<@${appId}> Explain that in more detail please.`,
+      author: alice,
+      mentions: [bot],
+      message_reference: { message_id: survivingId, channel_id: channelId, guild_id: guildId }
+    };
+    sdkIngress.handle({ ...handoff, id: syntheticDiscordId(21) });
+    await Promise.all(pending);
+    assert(
+      checked.includes(originalId),
+      'a cross-member handoff must check the original at Discord'
+    );
+    assert(
+      JSON.stringify(modelInputs.at(-1)).includes(originalText),
+      'an accessible handoff should retain eligible context'
+    );
+
+    const deleted = new discord.Collection([
+      [originalId, original],
+      [syntheticDiscordId(25), { ...original, id: syntheticDiscordId(25), inGuild: () => true }]
+    ]);
+    await onBulkDelete(deleted, channel);
+    assert.deepEqual(deletedTurns.at(-1), [
+      guildId,
+      channelId,
+      [originalId, syntheticDiscordId(25)]
+    ]);
+    // Keep the persisted and SDK snapshots stale to exercise the read-time privacy boundary independently.
+    sourceExists = false;
+    checked.length = 0;
+    sdkIngress.handle({ ...handoff, id: syntheticDiscordId(22) });
+    await Promise.all(pending);
+    assert(checked.includes(originalId));
+    assert.equal(modelInputs.length, 4);
+    assert(
+      !JSON.stringify(modelInputs.at(-1)).includes(originalText),
+      'a surviving bot reply must not restore the deleted prompt'
+    );
+    assert(
+      !JSON.stringify(persisted.at(-1)).includes(originalText),
+      'the handoff must not persist a stale copy of the deleted source'
+    );
     disableModeration();
     sdkIngress.handle({ ...packet, id: syntheticDiscordId(10) });
     await Promise.all(pending);
-    assert.equal(modelInputs.length, 2, 'safety outage must prevent generation');
-    assert.equal(responses.length, 3, 'safety outage must return one controlled reply');
-    const outageResponse = responses[2];
+    assert.equal(modelInputs.length, 4, 'safety outage must prevent generation');
+    assert.equal(responses.length, 5, 'safety outage must return one controlled reply');
+    const outageResponse = responses.at(-1);
     assert(outageResponse);
     assert.notEqual(outageResponse.content, 'The chain transfers power.');
     assert.deepEqual(outageResponse.allowedMentions, { repliedUser: false, parse: [] });
