@@ -179,6 +179,8 @@ import { handleReactionFeedback } from './runtime/reaction-feedback';
 import { CommunityMemoryStore } from './database/community-memory';
 import {
   captureCommunityMessage,
+  CommunityCaptureQueue,
+  forgetCommunityMessages,
   communityMemoryCommand,
   communityRecallQuery,
   findCommunitySourceLinks,
@@ -650,23 +652,21 @@ export async function startBot(): Promise<void> {
       process.exit(1);
     }
   };
-  const runtimeLease = await retryDatabaseStartup(
-    () => {
-      const leaseClient = new PostgresClient({
-        ...db.pool.options,
-        connectionTimeoutMillis: 5000,
-        application_name: 'silo-runtime-leader'
-      });
-      assertSessionLeaseTarget(leaseClient);
-      return RuntimeLeaderLease.acquire(leaseClient, config.discord.clientId, () =>
-        onLeaderLost(leaseClient)
-      );
-    },
-    (reason, delayMs) =>
-      logger.warn('PostgreSQL unavailable during startup. Retrying.', { reason, delayMs })
-  );
+  const logDatabaseRetry = (reason: string, delayMs: number) =>
+    logger.warn('PostgreSQL unavailable during startup. Retrying.', { reason, delayMs });
+  const runtimeLease = await retryDatabaseStartup(() => {
+    const leaseClient = new PostgresClient({
+      ...db.pool.options,
+      connectionTimeoutMillis: 5000,
+      application_name: 'silo-runtime-leader'
+    });
+    assertSessionLeaseTarget(leaseClient);
+    return RuntimeLeaderLease.acquire(leaseClient, config.discord.clientId, () =>
+      onLeaderLost(leaseClient)
+    );
+  }, logDatabaseRetry);
   logger.info('Runtime leader lease acquired');
-  await db.connect();
+  await retryDatabaseStartup(() => db.connect(), logDatabaseRetry);
   await initializeManagedGuildPolicyRegistry(db.pool, [
     ...(config.providers.openai?.apiKey ? ['openai'] : []),
     ...(config.providers.xai?.apiKey ? ['xai'] : [])
@@ -933,7 +933,10 @@ export async function startBot(): Promise<void> {
           return;
         purgingCommunityMemory = true;
         void communityMemory
-          .purgeExpired(reconcileGuildId)
+          .purgeExpired(
+            reconcileGuildId,
+            () => runtimeLease.isHeld() && !commandShutdown.signal.aborted
+          )
           .catch(error =>
             logger.warn('Community memory expiry failed', {
               errorType: error instanceof Error ? error.name : 'unknown'
@@ -969,6 +972,12 @@ export async function startBot(): Promise<void> {
       })();
   });
 
+  const recordGuildActivity = (guildId: string) => {
+    void guildManager
+      .updateActivity(guildId)
+      .catch(err => logger.error('Failed to update guild activity:', err));
+  };
+
   // Handle slash command interactions
   client.on(Events.InteractionCreate, async interaction => {
     // Application commands can reach the app without bot membership in the caller's guild.
@@ -978,6 +987,16 @@ export async function startBot(): Promise<void> {
       !admitsEvent(interaction.guildId)
     )
       return;
+    if (interaction.isChatInputCommand() || interaction.isMessageContextMenuCommand()) {
+      if (!commandLimiter.check(interaction.user.id).allowed) {
+        await interaction.reply({
+          content: 'Command limit reached. Please try again in a minute.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+      if (interaction.guildId) recordGuildActivity(interaction.guildId);
+    }
     if (
       'commandName' in interaction &&
       ((interaction.commandName === communityMemoryCommand.name &&
@@ -1138,21 +1157,6 @@ export async function startBot(): Promise<void> {
             ephemeral: true
           });
           return;
-        }
-
-        if (!commandLimiter.check(interaction.user.id).allowed) {
-          await interaction.reply({
-            content: 'Command limit reached. Please try again in a minute.',
-            ephemeral: true
-          });
-          return;
-        }
-
-        // Update guild activity on any command
-        if (interaction.guildId) {
-          guildManager.updateActivity(interaction.guildId).catch(err => {
-            logger.error('Failed to update guild activity:', err);
-          });
         }
 
         let execution: Promise<void> | undefined;
@@ -1335,16 +1339,18 @@ export async function startBot(): Promise<void> {
   const verifyCommunityEvent = async (guildId: string | null) =>
     admitsEvent(guildId) && (await runtimeLease.verify()) && acceptsCommunityEvent(guildId);
 
-  client.on(Events.MessageUpdate, async (_prior, message) => {
-    try {
-      if (await verifyCommunityEvent(message.guildId)) {
-        await captureCommunityMessage(communityMemory, message, true, () =>
-          acceptsCommunityEvent(message.guildId)
-        );
-      }
-    } catch (error) {
-      logCommunityEventError(error);
-    }
+  const captures = new CommunityCaptureQueue();
+  client.on(Events.MessageUpdate, (_prior, message) => {
+    if (!admitsEvent(message.guildId)) return;
+    void captures
+      .run(message.id, async () => {
+        if (await verifyCommunityEvent(message.guildId)) {
+          await captureCommunityMessage(communityMemory, message, true, () =>
+            acceptsCommunityEvent(message.guildId)
+          );
+        }
+      })
+      .catch(logCommunityEventError);
   });
   client.on(Events.MessageDelete, async message => {
     try {
@@ -1360,11 +1366,12 @@ export async function startBot(): Promise<void> {
   client.on(Events.MessageBulkDelete, async (messages, channel) => {
     try {
       if (await verifyCommunityEvent(channel.guildId)) {
-        for (const message of messages.values()) {
-          await forgetCommunityMessage(communityMemory, message, () =>
-            acceptsCommunityEvent(channel.guildId)
-          );
-        }
+        await forgetCommunityMessages(
+          communityMemory,
+          messages.values(),
+          () => acceptsCommunityEvent(channel.guildId),
+          logCommunityEventError
+        );
       }
     } catch (error) {
       logCommunityEventError(error);
@@ -1375,19 +1382,21 @@ export async function startBot(): Promise<void> {
   client.on(Events.MessageCreate, async message => {
     if (message.author.bot) return;
     if (!message.guildId) return;
-    if (
-      !admitsEvent(message.guildId) ||
-      !(await runtimeLease.verify()) ||
-      !admitsEvent(message.guildId)
-    )
-      return;
-    if (message.channel.type === ChannelType.GuildText) {
-      void captureCommunityMessage(communityMemory, message, false, () =>
-        acceptsCommunityEvent(message.guildId)
-      ).catch(logCommunityEventError);
-    }
     const botUserId = client.user?.id;
-    if (!botUserId) return;
+    if (!botUserId || !admitsEvent(message.guildId)) return;
+    const recall = communityRecallQuery(message.content, botUserId);
+    const admitted = verifyCommunityEvent(message.guildId);
+    if (!recall && message.channel.type === ChannelType.GuildText) {
+      void captures
+        .run(message.id, async () => {
+          if (await admitted)
+            await captureCommunityMessage(communityMemory, message, false, () =>
+              acceptsCommunityEvent(message.guildId)
+            );
+        })
+        .catch(logCommunityEventError);
+    }
+    if (!(await admitted) || !acceptsCommunityEvent(message.guildId)) return;
     if (!(await shouldHandleAssistantMessage(message, botUserId)) || !admitsEvent(message.guildId))
       return;
 
@@ -1433,7 +1442,7 @@ export async function startBot(): Promise<void> {
       return;
     }
 
-    const recall = communityRecallQuery(message.content, botUserId);
+    recordGuildActivity(guildId);
     if (recall && message.inGuild()) {
       try {
         const links = await findCommunitySourceLinks(
@@ -1464,11 +1473,6 @@ export async function startBot(): Promise<void> {
       }
       return;
     }
-
-    // Update guild activity
-    guildManager.updateActivity(guildId).catch(err => {
-      logger.error('Failed to update guild activity:', err);
-    });
 
     await withLangfuseRootTrace(
       {

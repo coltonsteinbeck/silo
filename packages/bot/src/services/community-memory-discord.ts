@@ -17,7 +17,7 @@ import {
 } from 'discord.js';
 import { logger } from '@silo/core';
 import type { CommunityMemoryStore } from '../database/community-memory';
-import { evaluateExactFinalDeliveryText } from './final-delivery-safety';
+import { classifyAssistantOutputSafetyDeterministic } from '../security/prompt-safety';
 
 export const communityMemoryCommand = new SlashCommandBuilder()
   .setName('community-memory')
@@ -46,7 +46,12 @@ export const communityMemoryCommand = new SlashCommandBuilder()
           .setRequired(true)
       )
       .addBooleanOption(option =>
-        option.setName('enabled').setDescription('Enable manual saves.').setRequired(true)
+        option
+          .setName('enabled')
+          .setDescription(
+            'Enable saves and automatic capture by default, or disable and clear this channel.'
+          )
+          .setRequired(true)
       )
       .addBooleanOption(option =>
         option
@@ -103,7 +108,7 @@ async function accessibleChannel(
   return channel;
 }
 
-async function eligibleText(message: Message<true>): Promise<boolean> {
+function eligibleText(message: Message<true>): boolean {
   if (
     message.author.bot ||
     message.webhookId ||
@@ -112,11 +117,7 @@ async function eligibleText(message: Message<true>): Promise<boolean> {
     !message.content.trim()
   )
     return false;
-  const safety = await evaluateExactFinalDeliveryText(message.content, message.content, {
-    guildId: message.guildId,
-    moderationMode: 'deterministic_only'
-  });
-  return safety?.action !== 'block';
+  return classifyAssistantOutputSafetyDeterministic(message.content).allowed;
 }
 
 function sourceKey(message: Message<true> | PartialMessage<true>) {
@@ -126,6 +127,20 @@ function sourceKey(message: Message<true> | PartialMessage<true>) {
     messageId: message.id,
     createdAt: new Date(SnowflakeUtil.timestampFrom(message.id))
   };
+}
+
+// Discord dispatches updates while the initial capture can still be waiting on I/O.
+export class CommunityCaptureQueue {
+  private readonly pending = new Map<string, Promise<void>>();
+
+  run(messageId: string, capture: () => Promise<void>) {
+    const prior = this.pending.get(messageId);
+    const next = (prior ?? Promise.resolve()).then(capture, capture);
+    this.pending.set(messageId, next);
+    return next.finally(() => {
+      if (this.pending.get(messageId) === next) this.pending.delete(messageId);
+    });
+  }
 }
 
 export async function captureCommunityMessage(
@@ -143,8 +158,11 @@ export async function captureCommunityMessage(
   const channel = await accessibleChannel(complete.guild, complete.channelId, complete.author.id);
   const fresh = await channel?.messages.fetch({ message: complete.id, force: true, cache: false });
   if (!accepting()) return;
-  if (!fresh || !(await eligibleText(fresh))) {
-    if (editing && accepting()) await store.forgetSource(key);
+  if (!fresh || !eligibleText(fresh) || communityRecallQuery(fresh.content, fresh.client.user.id)) {
+    if (editing) {
+      const revision = fresh ?? complete;
+      await store.clearRevision(key, revision.editedAt ?? revision.createdAt);
+    }
     return;
   }
   if (accepting())
@@ -165,6 +183,28 @@ export async function forgetCommunityMessage(
   accepting: () => boolean
 ) {
   if (message.inGuild() && accepting()) await store.forgetSource(sourceKey(message));
+}
+
+export async function forgetCommunityMessages(
+  store: CommunityMemoryStore,
+  messages: Iterable<Message | PartialMessage>,
+  accepting: () => boolean,
+  onFailure: (error: unknown) => void
+) {
+  const retry: (Message | PartialMessage)[] = [];
+  for (const message of messages) {
+    if (!accepting()) return;
+    try {
+      await forgetCommunityMessage(store, message, accepting);
+    } catch (error) {
+      onFailure(error);
+      retry.push(message);
+    }
+  }
+  for (const message of retry) {
+    if (!accepting()) return;
+    await forgetCommunityMessage(store, message, accepting).catch(onFailure);
+  }
 }
 
 export function communityRecallQuery(
@@ -198,7 +238,8 @@ export async function findCommunitySourceLinks(
       if (
         message?.guildId === guild.id &&
         message.channelId === channelId &&
-        timestamp === candidate.source_revision.getTime()
+        timestamp === candidate.source_revision.getTime() &&
+        eligibleText(message)
       )
         return message;
     })
@@ -240,7 +281,7 @@ export async function handleCommunityMemoryCommand(
         force: true,
         cache: false
       });
-      if (!message || !accepting() || !(await eligibleText(message))) {
+      if (!message || !accepting() || !eligibleText(message)) {
         await reply('This message is not eligible for community memory.');
         return;
       }
@@ -290,11 +331,23 @@ export async function handleCommunityMemoryCommand(
       const selected = interaction.options.getChannel('channel', true);
       const enabled = interaction.options.getBoolean('enabled', true);
       const automatic = interaction.options.getBoolean('automatic') !== false;
-      if (enabled && !(await accessibleChannel(guild, selected.id, interaction.user.id))) {
-        await reply(
-          'Choose a public, non-age-restricted text channel with message history access.'
-        );
-        return;
+      if (enabled) {
+        const channel = await accessibleChannel(guild, selected.id, interaction.user.id);
+        if (!channel) {
+          await reply(
+            'Choose a public, non-age-restricted text channel with message history access.'
+          );
+          return;
+        }
+        if (!accepting()) return;
+        await channel.send({
+          content:
+            (automatic
+              ? 'Community memory will automatically save eligible messages here.'
+              : 'Members can manually save eligible messages here.') +
+            ' Saved messages expire after 30 days. Use /community-memory consent enabled:false to opt out and remove your saved messages.',
+          allowedMentions: NO_MENTIONS
+        });
       }
       if (!accepting()) return;
       await store.setChannel(

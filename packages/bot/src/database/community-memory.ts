@@ -1,3 +1,4 @@
+import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import type { Pool } from 'pg';
 
 type SourceKey = {
@@ -138,6 +139,15 @@ export class CommunityMemoryStore {
     return result.rowCount === 1;
   }
 
+  async clearRevision(source: SourceKey, revision: Date) {
+    await this.pool.query(
+      `UPDATE app_private.community_memory_sources SET body = NULL, source_revision = $4
+       WHERE guild_id = $1 AND channel_id = $2 AND message_id = $3
+         AND author_id IS NOT NULL AND source_revision <= $4`,
+      [source.guildId, source.channelId, source.messageId, revision]
+    );
+  }
+
   async forgetSource(source: SourceKey) {
     // Retain only the key until the source could no longer be admitted.
     await this.pool.query(
@@ -167,17 +177,25 @@ export class CommunityMemoryStore {
     return result.rows;
   }
 
-  async purgeExpired(guildId?: string): Promise<number> {
-    const result = await this.pool.query(
-      `DELETE FROM app_private.community_memory_sources
+  async purgeExpired(guildId?: string, accepting = () => true): Promise<number> {
+    const batchSize = 250;
+    let total = 0;
+    while (accepting()) {
+      const result = await this.pool.query(
+        `DELETE FROM app_private.community_memory_sources
        WHERE (guild_id, channel_id, message_id) IN (
          SELECT guild_id, channel_id, message_id
          FROM app_private.community_memory_sources
          WHERE expires_at <= now() AND ($1::text IS NULL OR guild_id = $1) ORDER BY expires_at
-         LIMIT 250 FOR UPDATE SKIP LOCKED
+         LIMIT $2 FOR UPDATE SKIP LOCKED
        )`,
-      [guildId ?? null]
-    );
-    return result.rowCount ?? 0;
+        [guildId ?? null, batchSize]
+      );
+      const deleted = result.rowCount ?? 0;
+      total += deleted;
+      if (deleted < batchSize) break;
+      await yieldToEvents();
+    }
+    return total;
   }
 }

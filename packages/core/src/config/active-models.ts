@@ -1,4 +1,4 @@
-import { ProviderConfigSchema } from './schema';
+import { defaultImageModels, ProviderConfigSchema } from './schema';
 
 /**
  * Models Silo can send, plus snapshot ids an API response may report.
@@ -25,11 +25,11 @@ export const billedModelIds = [
 export const defaultModels = {
   openai: {
     text: openai.model,
-    image: openai.imageModel
+    image: defaultImageModels.openai
   },
   xai: {
     text: xai.model,
-    image: xai.imageModel,
+    image: defaultImageModels.xai,
     video: xai.videoModel,
     baseURL: xai.baseURL
   }

@@ -15,6 +15,11 @@ const TRANSIENT_STARTUP_CODES = new Set([
   '57P03'
 ]);
 
+const connectionErrors = new Map([
+  ['timeout expired', 'ETIMEDOUT'],
+  ['Connection terminated unexpectedly', 'ECONNRESET']
+]);
+
 export async function retryDatabaseStartup<T>(
   attempt: () => Promise<T>,
   onRetry: (reason: string, delayMs: number) => void,
@@ -28,8 +33,8 @@ export async function retryDatabaseStartup<T>(
     } catch (error) {
       const code = error instanceof Error && 'code' in error ? String(error.code) : '';
       const reason =
-        error instanceof Error && error.message === 'timeout expired' ? 'ETIMEDOUT' : code;
-      if (!TRANSIENT_STARTUP_CODES.has(reason)) throw error;
+        code || (error instanceof Error ? connectionErrors.get(error.message) : undefined);
+      if (!reason || !TRANSIENT_STARTUP_CODES.has(reason)) throw error;
       onRetry(reason, delayMs);
       await wait(delayMs);
       delayMs = Math.min(delayMs * 2, 30_000);

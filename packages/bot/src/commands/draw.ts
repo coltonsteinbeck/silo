@@ -37,7 +37,7 @@ import { summarizeTextForTrace, withLangfuseGeneration } from '../telemetry/lang
 import { buildLangfuseTags, buildLangfuseTraceMetadata } from '../telemetry/langfuse-metadata';
 
 const DRAW_MODEL_CONFIG = {
-  'gpt-image-2.5-flare': {
+  [defaultModels.openai.image]: {
     provider: 'openai',
     maxReferences: 2,
     supportsQuality: true,
@@ -45,7 +45,7 @@ const DRAW_MODEL_CONFIG = {
     supportsAspectRatio: false,
     supportsResolution: false
   },
-  'grok-imagine-image': {
+  [defaultModels.xai.image]: {
     provider: 'xai',
     maxReferences: 2,
     supportsQuality: false,

@@ -71,6 +71,16 @@ test.skipIf(!input)(
       expect(await store.searchSourceIds(guildId, channelId, 'apricot')).toEqual([]);
       expect(await store.searchSourceIds(guildId, channelId, 'pear')).toHaveLength(1);
 
+      // Late edits cannot erase a newer revision. Redaction can recover, deletion is final.
+      await store.clearRevision(source, source.revision);
+      expect(await store.searchSourceIds(guildId, channelId, 'pear')).toHaveLength(1);
+      await store.clearRevision(source, edit.revision);
+      expect(await store.searchSourceIds(guildId, channelId, 'pear')).toEqual([]);
+      expect(await store.capture(edit, 'manual')).toBe(false);
+      expect(await store.captureMode(source, authorId, true)).toBe('manual');
+      expect(
+        await store.capture({ ...edit, revision: new Date(+edit.revision + 1) }, 'manual')
+      ).toBe(true);
       await store.forgetSource(source);
       expect(await store.capture(edit, 'automatic')).toBe(false);
       expect(await store.searchSourceIds(guildId, channelId, 'pear')).toEqual([]);
@@ -111,12 +121,12 @@ test.skipIf(!input)(
       await pool.query(
         `INSERT INTO app_private.community_memory_sources
        (guild_id, channel_id, message_id, source_created_at, source_revision, expires_at)
-       VALUES ($1, $2, 'expired', now() - interval '721 hours', now() - interval '721 hours',
-         now() - interval '1 hour')`,
+       SELECT $1, $2, 'expired-' || n, now() - interval '721 hours', now() - interval '721 hours',
+         now() - interval '1 hour' FROM generate_series(1, 601) AS n`,
         [guildId, channelId]
       );
       expect(await store.purgeExpired('another-guild')).toBe(0);
-      expect(await store.purgeExpired(guildId)).toBe(1);
+      expect(await store.purgeExpired(guildId)).toBe(601);
       const privileges = await pool.query<{ exposed: boolean }>(`
       SELECT bool_or(has_table_privilege(role.oid, relation.oid, 'SELECT,INSERT,UPDATE,DELETE')
         OR has_any_column_privilege(role.oid, relation.oid, 'SELECT,INSERT,UPDATE')) AS exposed

@@ -1,11 +1,16 @@
 import { z } from 'zod';
 
+export const defaultImageModels = {
+  openai: 'gpt-image-2.5-flare',
+  xai: 'grok-imagine-image'
+} as const;
+
 export const ProviderConfigSchema = z.object({
   openai: z
     .object({
       apiKey: z.string().optional(),
       model: z.string().default('gpt-6-luna'),
-      imageModel: z.string().default('gpt-image-2.5-flare'),
+      imageModel: z.string().default(defaultImageModels.openai),
       baseURL: z.string().url().optional()
     })
     .optional(),
@@ -13,7 +18,7 @@ export const ProviderConfigSchema = z.object({
     .object({
       apiKey: z.string().optional(),
       model: z.string().default('grok-4.20-non-reasoning'),
-      imageModel: z.string().default('grok-imagine-image'),
+      imageModel: z.string().default(defaultImageModels.xai),
       videoModel: z.string().default('grok-imagine-video'),
       baseURL: z.string().url().default('https://api.x.ai/v1')
     })

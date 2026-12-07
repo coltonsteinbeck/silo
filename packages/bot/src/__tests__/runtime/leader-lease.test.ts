@@ -90,6 +90,14 @@ describe('runtime leader lease', () => {
     expect(onRetry).toHaveBeenCalledTimes(11);
   });
 
+  test('retries an uncoded PostgreSQL connection loss', async () => {
+    const attempt = mock(async () => 'connected');
+    attempt.mockRejectedValueOnce(new Error('Connection terminated unexpectedly'));
+    const retry = mock(() => {});
+    expect(await retryDatabaseStartup(attempt, retry, async () => {})).toBe('connected');
+    expect(retry).toHaveBeenCalledWith('ECONNRESET', 1000);
+  });
+
   test('startup fails immediately on invalid credentials or lease contention', async () => {
     const invalid = harness().client;
     invalid.connect.mockImplementationOnce(async () => {
