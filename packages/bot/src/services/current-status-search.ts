@@ -199,7 +199,11 @@ export function createCurrentStatusSearch(options: {
                   contentCharacters: result.content.length,
                   citations: result.citations.length
                 },
-                metadata: { provider: provider.name, searchCalls: result.searchCalls ?? null }
+                metadata: {
+                  provider: provider.name,
+                  requestedModel: result.requestedModel,
+                  searchCalls: result.searchCalls ?? null
+                }
               });
               return result;
             }
@@ -215,6 +219,9 @@ export function createCurrentStatusSearch(options: {
               inputTokens: response.usage?.promptTokens,
               outputTokens: response.usage?.completionTokens,
               tokensUsed: response.usage?.totalTokens,
+              ...(response.requestedModel && {
+                metadata: { requestedModel: response.requestedModel }
+              }),
               success: !response.refused && (response.searchCalls ?? 0) > 0
             })
             ?.catch(error => {

@@ -10,6 +10,8 @@ import {
   AnalyticsEvent,
   UserRole,
   ResponseFeedback,
+  defaultModels,
+  reportedModelIds,
   logger
 } from '@silo/core';
 import { hashPrompt } from '../security/prompt-policy';
@@ -868,11 +870,14 @@ export class AdminAdapter {
     const model = params.model || 'unknown';
     const isFlare =
       provider === 'openai' &&
-      (model === 'gpt-image-2.5-flare' || model === 'gpt-image-2.5-flare-2026-09-08');
+      (model === defaultModels.openai.image || model === reportedModelIds.openaiImage);
     const input = params.inputTokens ?? 0;
     const output = params.outputTokens ?? 0;
     const images = params.images ?? 0;
     const voice = params.voiceMinutes ?? 0;
+    if (params.inputTokens == null && params.outputTokens == null && images === 0 && voice === 0) {
+      return null;
+    }
 
     const pricingDate = (params.occurredAt ?? new Date()).toISOString().slice(0, 10);
     const priceResult = await this.pool.query(
@@ -882,48 +887,56 @@ export class AdminAdapter {
           AND effective_from <= $3::date
           AND (effective_to IS NULL OR effective_to >= $3::date)
         ORDER BY effective_from DESC
-        LIMIT 1`,
+        LIMIT 2`,
       [provider, model, pricingDate]
     );
 
-    if (priceResult.rows.length === 0) {
-      logger.warn('Provider pricing row is missing', { provider, model });
+    if (priceResult.rows.length !== 1) {
+      logger.warn(
+        priceResult.rows.length === 0
+          ? 'Provider pricing row is missing'
+          : 'Provider pricing rows overlap',
+        { provider, model }
+      );
       return null;
     }
 
     const price = priceResult.rows[0];
+    const imageInput = params.imageInputTokens ?? 0;
+    const imageTokenPricing =
+      images > 0 && (isFlare || price.image_input_cost_per_1k != null || imageInput > 0);
     if (
-      images > 0 &&
-      isFlare &&
-      (price.input_cost_per_1k == null ||
-        price.image_input_cost_per_1k == null ||
-        price.output_cost_per_1k == null)
+      ![input, imageInput, output, images].every(
+        value => Number.isSafeInteger(value) && value >= 0
+      ) ||
+      !Number.isFinite(voice) ||
+      voice < 0 ||
+      imageInput > input ||
+      (imageTokenPricing &&
+        (params.inputTokens == null || params.imageInputTokens == null || output === 0))
     ) {
       return null;
     }
-    if (
-      images > 0 &&
-      price.image_input_cost_per_1k != null &&
-      (params.inputTokens == null ||
-        params.imageInputTokens == null ||
-        params.outputTokens == null ||
-        ![input, params.imageInputTokens, output].every(
-          tokens => Number.isSafeInteger(tokens) && tokens >= 0
-        ) ||
-        params.imageInputTokens > input ||
-        output === 0)
-    ) {
-      return null;
-    }
-    const imageInput = price.image_input_cost_per_1k != null ? (params.imageInputTokens ?? 0) : 0;
-    const costTokens =
-      ((input - imageInput) / 1000) * (price.input_cost_per_1k || 0) +
-      (imageInput / 1000) * (price.image_input_cost_per_1k || 0) +
-      (output / 1000) * (price.output_cost_per_1k || 0);
-    const costImages = images * (price.image_cost || 0);
-    const costVoice = voice * (price.voice_cost_per_minute || 0);
 
-    return Number((costTokens + costImages + costVoice).toFixed(6));
+    const charges = [
+      [(input - imageInput) / 1000, price.input_cost_per_1k, imageTokenPricing],
+      [imageInput / 1000, price.image_input_cost_per_1k, imageTokenPricing],
+      [output / 1000, price.output_cost_per_1k, imageTokenPricing],
+      [imageTokenPricing && price.image_cost == null ? 0 : images, price.image_cost, false],
+      [voice, price.voice_cost_per_minute, false]
+    ] as const;
+    let cost = 0;
+    for (const [units, rate, required] of charges) {
+      if (!required && units === 0) continue;
+      const amount =
+        typeof rate === 'number' || (typeof rate === 'string' && rate.trim()) ? Number(rate) : NaN;
+      if (!Number.isFinite(amount) || amount < 0) {
+        logger.warn('Provider pricing rate is missing or invalid', { provider, model });
+        return null;
+      }
+      cost += units * amount;
+    }
+    return Number.isFinite(cost) ? Number(cost.toFixed(6)) : null;
   }
 
   // User Roles

@@ -478,7 +478,7 @@ async function modelGenerationNode(state: State): Promise<StateUpdate> {
       const generationMessages = toolContextMessage
         ? [...state.messages, toolContextMessage]
         : state.messages;
-      const response =
+      const response: TextGenerationResponse =
         state.intent === 'clarify'
           ? {
               content:
@@ -506,7 +506,7 @@ async function modelGenerationNode(state: State): Promise<StateUpdate> {
             ...state,
             metadata: {
               ...state.metadata,
-              provider: state.provider.providerName,
+              provider: response.provider || state.provider.providerName,
               model: response.model || model
             }
           },

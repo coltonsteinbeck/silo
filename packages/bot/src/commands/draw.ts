@@ -14,7 +14,13 @@ import {
   TextInputBuilder,
   TextInputStyle
 } from 'discord.js';
-import { logger } from '@silo/core';
+import {
+  defaultModels,
+  legacyOpenAIImageModels,
+  logger,
+  reportedModelIds,
+  resolveActiveOpenAIImageModel
+} from '@silo/core';
 import { Command } from './types';
 import { executeCommandMedia, MediaQuotaDeniedError } from './media-execution';
 import { ImageModelRejectedBeforeGenerationError } from '../providers/image-rejection';
@@ -47,7 +53,17 @@ const DRAW_MODEL_CONFIG = {
     supportsAspectRatio: true,
     supportsResolution: true
   }
-} as const;
+} as const satisfies Record<
+  typeof defaultModels.openai.image | typeof defaultModels.xai.image,
+  {
+    provider: 'openai' | 'xai';
+    maxReferences: number;
+    supportsQuality: boolean;
+    supportsSize: boolean;
+    supportsAspectRatio: boolean;
+    supportsResolution: boolean;
+  }
+>;
 
 type DrawModelName = keyof typeof DRAW_MODEL_CONFIG;
 
@@ -104,8 +120,8 @@ export class DrawCommand implements Command {
         .setDescription('Image model')
         .setRequired(false)
         .addChoices(
-          { name: 'OpenAI GPT Image 2.5 Flare', value: 'gpt-image-2.5-flare' },
-          { name: 'xAI Grok Imagine Image', value: 'grok-imagine-image' }
+          { name: 'OpenAI GPT Image 2.5 Flare', value: defaultModels.openai.image },
+          { name: 'xAI Grok Imagine Image', value: defaultModels.xai.image }
         )
     )
     .addStringOption(option =>
@@ -271,17 +287,9 @@ export class DrawCommand implements Command {
   }
 
   private resolveModel(raw: string | null): DrawModelName | null {
-    if (!raw) {
-      return 'gpt-image-2.5-flare';
-    }
-
-    // Backward compatibility for older command payloads/sessions.
-    if (raw === 'gpt-image-1' || raw === 'gpt-image-1.5') {
-      return 'gpt-image-2.5-flare';
-    }
-
-    if (Object.hasOwn(DRAW_MODEL_CONFIG, raw)) {
-      return raw as DrawModelName;
+    const candidate = raw ? resolveActiveOpenAIImageModel(raw) : defaultModels.openai.image;
+    if (Object.hasOwn(DRAW_MODEL_CONFIG, candidate)) {
+      return candidate as DrawModelName;
     }
 
     return null;
@@ -306,15 +314,15 @@ export class DrawCommand implements Command {
     const config = DRAW_MODEL_CONFIG[model];
     const configured = this.registry.getConfiguredImageModel(config.provider);
     if (config.provider === 'openai') {
-      if (configured === 'gpt-image-2.5-flare-2026-09-08') return configured;
-      if (!configured || this.resolveModel(configured) === 'gpt-image-2.5-flare') {
-        return 'gpt-image-2.5-flare';
+      if (configured === reportedModelIds.openaiImage) return configured;
+      if (!configured || this.resolveModel(configured) === defaultModels.openai.image) {
+        return defaultModels.openai.image;
       }
       logger.error('Unsupported OpenAI image model configuration', {
-        expectedModel: 'gpt-image-2.5-flare'
+        expectedModel: defaultModels.openai.image
       });
       throw new Error(
-        'Unsupported OpenAI image model configuration. Set OPENAI_IMAGE_MODEL to gpt-image-2.5-flare.'
+        `Unsupported OpenAI image model configuration. Set OPENAI_IMAGE_MODEL to ${defaultModels.openai.image}.`
       );
     }
     return configured || model;
@@ -396,7 +404,7 @@ export class DrawCommand implements Command {
   private async generateImage(
     session: {
       prompt: string;
-      model: DrawModelName | 'gpt-image-1' | 'gpt-image-1.5';
+      model: DrawModelName | (typeof legacyOpenAIImageModels)[number];
       size: string;
       quality: string;
       aspectRatio: string;
@@ -486,6 +494,7 @@ export class DrawCommand implements Command {
                 provider: provider.name,
                 model: image.model || requestedModel,
                 success: true,
+                metadata: { requestedModel },
                 ...image.imageUsage
               });
             }
@@ -541,8 +550,8 @@ export class DrawCommand implements Command {
     const availableProviders = this.registry.getAvailableProviders().image;
     const defaultModel =
       availableProviders.includes('xai') && !availableProviders.includes('openai')
-        ? 'grok-imagine-image'
-        : 'gpt-image-2.5-flare';
+        ? defaultModels.xai.image
+        : defaultModels.openai.image;
     const model = this.resolveModel(interaction.options.getString('model') ?? defaultModel);
     if (!model) {
       await interaction.reply({

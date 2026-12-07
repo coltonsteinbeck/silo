@@ -1,4 +1,5 @@
 import OpenAI from 'openai';
+import { defaultModels } from '@silo/core';
 import type {
   TextProvider,
   ImageProvider,
@@ -36,6 +37,7 @@ interface XAIImageResponse {
   images?: XAIImageEntry[];
   image?: XAIImageEntry;
   url?: string;
+  model?: string;
 }
 
 interface XAIVideoStatusResponse {
@@ -154,10 +156,10 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
 
   constructor(
     apiKey?: string,
-    model: string = 'grok-4.20-non-reasoning',
-    imageModel: string = 'grok-imagine-image',
-    videoModel: string = 'grok-imagine-video',
-    baseURL: string = 'https://api.x.ai/v1'
+    model: string = defaultModels.xai.text,
+    imageModel: string = defaultModels.xai.image,
+    videoModel: string = defaultModels.xai.video,
+    baseURL: string = defaultModels.xai.baseURL
   ) {
     this.defaultModel = model;
     this.defaultImageModel = imageModel;
@@ -333,10 +335,13 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       throw new Error('xAI image generation returned no URL');
     }
 
+    const reportedModel = [imageEntry?.model, response.model].find(
+      model => typeof model === 'string' && model.trim()
+    );
     return {
       url,
       revisedPrompt: imageEntry?.revised_prompt,
-      model: imageEntry?.model || payload.model,
+      model: reportedModel?.trim() || payload.model,
       moderationPassed: imageEntry?.respect_moderation ?? true
     };
   }
@@ -491,7 +496,8 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       ),
       searchCalls: response.output?.filter(item => item.type === 'web_search_call').length,
       citations,
-      model: response.model || options?.model || this.defaultModel,
+      model: response.model || request.model,
+      requestedModel: request.model,
       usage: normalizeXAIUsage(response.usage)
     };
   }

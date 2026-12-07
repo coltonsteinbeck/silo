@@ -51,7 +51,7 @@ describe('OpenAIProvider.searchWeb', () => {
       requestBody = request;
       return {
         output_text: 'Latest answer',
-        model: 'gpt-5.4-search',
+        model: 'reported-search-fixture',
         usage: {
           input_tokens: 11,
           output_tokens: 7,
@@ -89,7 +89,8 @@ describe('OpenAIProvider.searchWeb', () => {
       refused: false,
       searchCalls: undefined,
       citations: [],
-      model: 'gpt-5.4-search',
+      model: 'reported-search-fixture',
+      requestedModel: 'gpt-5.4-search',
       usage: {
         promptTokens: 11,
         completionTokens: 7,

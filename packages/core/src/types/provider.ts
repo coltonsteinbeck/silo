@@ -30,6 +30,8 @@ export interface TextGenerationResponse {
     cacheReadTokens?: number; // Tokens read from cache
   };
   model: string;
+  provider?: string;
+  requestedModel?: string;
   finishReason?: TextGenerationFinishReason;
   providerFinishReason?: string;
   thinking?: string; // Internal reasoning for models with extended thinking
@@ -117,6 +119,7 @@ export interface WebSearchResponse {
   content: string;
   citations: WebSearchCitation[];
   model?: string;
+  requestedModel?: string;
   usage?: TextGenerationResponse['usage'];
 }
 

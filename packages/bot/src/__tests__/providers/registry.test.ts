@@ -450,9 +450,18 @@ describe('bounded text availability fallback', () => {
     const { registry, primary, fallback } = setup(
       Object.assign(new Error('Unavailable'), { status: 503 })
     );
+    fallback.mockResolvedValueOnce({
+      content: 'Available answer',
+      usage: { promptTokens: 10, completionTokens: 20, totalTokens: 30 },
+      model: 'reported-fallback-snapshot'
+    });
     const { context, rows } = quotaContext();
     const route = registry.getTextRoute('routine', undefined, context);
-    expect((await route.provider.generateText([], { maxTokens: 16000 })).model).toBe('fallback');
+    expect(await route.provider.generateText([], { maxTokens: 16000 })).toMatchObject({
+      provider: 'xai',
+      requestedModel: 'fallback',
+      model: 'reported-fallback-snapshot'
+    });
     expect(primary).toHaveBeenCalledTimes(1);
     expect(fallback).toHaveBeenCalledTimes(1);
     expect(fallback.mock.calls[0]?.[1]).toMatchObject({

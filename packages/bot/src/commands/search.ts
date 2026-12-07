@@ -227,6 +227,7 @@ export class SearchCommand {
                         },
                         metadata: {
                           provider: provider.name,
+                          requestedModel: result.requestedModel,
                           attempt: attempts,
                           refused: result.refused ?? false,
                           searchCalls: result.searchCalls,

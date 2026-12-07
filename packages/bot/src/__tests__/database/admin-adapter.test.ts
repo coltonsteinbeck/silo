@@ -179,6 +179,29 @@ describe('AdminAdapter cost helpers', () => {
     expect(await adapter.calculateEventCost(usage)).toBe(0);
   });
 
+  test.each([
+    ['missing input', [{ input_cost_per_1k: null, output_cost_per_1k: '0.001' }]],
+    ['negative input', [{ input_cost_per_1k: '-0.005', output_cost_per_1k: '0.001' }]],
+    ['non-finite input', [{ input_cost_per_1k: 'NaN', output_cost_per_1k: '0.001' }]],
+    [
+      'overlapping rates',
+      [
+        { input_cost_per_1k: '0.007', output_cost_per_1k: '0.001' },
+        { input_cost_per_1k: '0.005', output_cost_per_1k: '0.001' }
+      ]
+    ]
+  ] as const)('does not calculate a cost with %s', async (_scenario, rows) => {
+    pool._setQueryResults([{ rows: [...rows], rowCount: rows.length }]);
+    expect(
+      await adapter.calculateEventCost({
+        provider: 'fixture',
+        model: 'text',
+        inputTokens: 1000,
+        outputTokens: 1000
+      })
+    ).toBeNull();
+  });
+
   test('prices direct image usage by input modality and keeps missing usage unknown', async () => {
     const row = {
       input_cost_per_1k: '0.005',

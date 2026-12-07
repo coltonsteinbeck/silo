@@ -10,6 +10,28 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+test('keeps the xAI image model reported on the response envelope', async () => {
+  const previous = globalThis.fetch;
+  const fetchResponse = mock(async (_input: unknown, _init?: FetchInit) =>
+    jsonResponse({
+      model: 'reported-image-fixture',
+      data: [{ url: 'https://example.com/image.png' }]
+    })
+  );
+  globalThis.fetch = fetchResponse as unknown as typeof fetch;
+  try {
+    const image = await new XAIProvider('test').generateImage('scene', {
+      model: 'grok-imagine-image'
+    });
+    expect(JSON.parse(String(fetchResponse.mock.calls[0]?.[1]?.body)).model).toBe(
+      'grok-imagine-image'
+    );
+    expect(image.model).toBe('reported-image-fixture');
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
 describe('XAIProvider.searchWeb', () => {
   test.each(['search', 'image'])(
     'preserves the %s deadline with a supplied cancellation signal',
@@ -87,6 +109,7 @@ describe('XAIProvider.searchWeb', () => {
       searchCalls: undefined,
       citations: [],
       model: 'grok-search',
+      requestedModel: 'grok-4.20-non-reasoning',
       usage: {
         promptTokens: 5,
         completionTokens: 7,

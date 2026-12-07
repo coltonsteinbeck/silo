@@ -3,7 +3,9 @@ import { classifyOpenAIImageModelRejection } from './image-rejection';
 import { downloadMedia } from '../services/media-download';
 import type { ResponseCreateParamsNonStreaming } from 'openai/resources/responses/responses';
 import {
+  defaultModels,
   logger,
+  resolveActiveOpenAIImageModel,
   type TextProvider,
   type ImageProvider,
   type Message,
@@ -83,10 +85,6 @@ export function toOpenAIImageSize(size: string | undefined): OpenAIImageSize {
   }
 }
 
-function resolveOpenAIImageModel(model: string): string {
-  return ['gpt-image-1', 'gpt-image-1.5'].includes(model) ? 'gpt-image-2.5-flare' : model;
-}
-
 function redactSecrets(value: string): string {
   return value
     .replace(/\bsk-[A-Za-z0-9_-]+\b/g, '[redacted-key]')
@@ -133,9 +131,13 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
   private defaultModel: string;
   private defaultImageModel: string;
 
-  constructor(apiKey?: string, model: string = 'gpt-6-luna', imageModel: string = 'gpt-image-1') {
+  constructor(
+    apiKey?: string,
+    model: string = defaultModels.openai.text,
+    imageModel: string = defaultModels.openai.image
+  ) {
     this.defaultModel = model;
-    this.defaultImageModel = resolveOpenAIImageModel(imageModel);
+    this.defaultImageModel = resolveActiveOpenAIImageModel(imageModel);
     if (apiKey) {
       this.client = new OpenAI({ apiKey });
     }
@@ -228,7 +230,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
     if (references.length > this.capabilities.maxImageReferences)
       throw new Error('Too many reference images');
     const params = {
-      model: resolveOpenAIImageModel(options?.model || this.defaultImageModel),
+      model: resolveActiveOpenAIImageModel(options?.model || this.defaultImageModel),
       prompt,
       n: 1,
       size: toOpenAIImageSize(options?.size),
@@ -287,6 +289,11 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
         if (!image) {
           throw new Error('No image in response');
         }
+        const reportedModel =
+          'model' in response && typeof response.model === 'string'
+            ? response.model.trim()
+            : undefined;
+        const model = reportedModel || params.model;
         const usage = response.usage;
         const imageUsage = usage?.input_tokens_details && {
           inputTokens: usage.input_tokens,
@@ -299,7 +306,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
           return {
             url: `data:image/png;base64,${image.b64_json}`,
             revisedPrompt: image.revised_prompt,
-            model: params.model,
+            model,
             ...(imageUsage && { imageUsage })
           };
         }
@@ -312,7 +319,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
         return {
           url: image.url,
           revisedPrompt: image.revised_prompt,
-          model: params.model,
+          model,
           ...(imageUsage && { imageUsage })
         };
       } catch (error) {
@@ -390,7 +397,8 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       ),
       searchCalls: response.output?.filter(item => item.type === 'web_search_call').length,
       citations,
-      model: response.model || options?.model || this.defaultModel,
+      model: response.model || model,
+      requestedModel: model,
       usage: response.usage
         ? {
             promptTokens: response.usage.input_tokens || 0,

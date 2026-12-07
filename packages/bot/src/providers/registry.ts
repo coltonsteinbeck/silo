@@ -161,7 +161,7 @@ export class ProviderRegistry {
                     usageKnown: Boolean(response.usage)
                   }
                 });
-                return response;
+                return { ...response, provider: target.name, requestedModel: params.model };
               }
             );
           };

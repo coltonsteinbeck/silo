@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
+import { billedModelIds, defaultModels, reportedModelIds } from '@silo/core';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -631,6 +632,94 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('prices each catalog alias and reported snapshot from migrated PostgreSQL', async () => {
+    const pool = await openPool();
+    const store = new AdminAdapter(pool);
+    const occurredAt = new Date('2026-12-06T12:00:00Z');
+    try {
+      for (const { provider, model, pricing } of billedModelIds) {
+        const usage =
+          pricing === 'image_tokens'
+            ? { images: 1, inputTokens: 1500, imageInputTokens: 500, outputTokens: 1000 }
+            : pricing === 'image'
+              ? { images: 1 }
+              : { inputTokens: 1000, outputTokens: 1000 };
+        const expected =
+          pricing === 'image_tokens'
+            ? 0.039
+            : pricing === 'image'
+              ? 0.02
+              : provider === 'openai'
+                ? 0.0006
+                : 0.00375;
+        expect(await store.calculateEventCost({ provider, model, occurredAt, ...usage })).toBe(
+          expected
+        );
+        expect(await store.calculateEventCost({ provider, model, ...usage })).not.toBeNull();
+      }
+    } finally {
+      await pool.end();
+    }
+  });
+
+  test('requires one effective and complete price after migration replay', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const store = new AdminAdapter(client as unknown as Pool);
+    const occurredAt = new Date('2026-12-06T12:00:00Z');
+    const provider = 'pricing-fixture';
+    const usage = { provider, occurredAt, inputTokens: 1000, outputTokens: 1000 };
+    const insert = (
+      model: string,
+      input: string | null,
+      from = '2026-10-01',
+      to: string | null = null
+    ) =>
+      client.query(
+        `INSERT INTO provider_pricing
+           (provider, model, input_cost_per_1k, output_cost_per_1k, effective_from, effective_to)
+         VALUES ($1, $2, $3, 0.001, $4::date, $5::date)`,
+        [provider, model, input, from, to]
+      );
+    try {
+      await client.query('BEGIN');
+      await insert('future', '0.005', '2027-01-01');
+      await insert('expired', '0.005', '2026-10-01', '2026-11-01');
+      await insert('deleted', '0.005');
+      await client.query('DELETE FROM provider_pricing WHERE provider = $1 AND model = $2', [
+        provider,
+        'deleted'
+      ]);
+      await client.query(`
+        SELECT 1;
+        -- INSERT INTO provider_pricing (provider, model, input_cost_per_1k, output_cost_per_1k)
+        -- VALUES ('pricing-fixture', 'comment-only', 0.005, 0.001);
+      `);
+      await insert('conflict', '0.005');
+      await insert('conflict', '0.007', '2026-11-01');
+      await insert('missing-rate', null);
+      await insert('negative', '-0.005');
+      await insert('nan', 'NaN');
+      const models = [
+        'future',
+        'expired',
+        'deleted',
+        'comment-only',
+        'conflict',
+        'missing-rate',
+        'negative',
+        'nan'
+      ];
+      for (const model of models) {
+        expect(await store.calculateEventCost({ ...usage, model })).toBeNull();
+      }
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
   test('prices analytics at the event date and retains unknown costs in the summary', async () => {
     const pool = await openPool();
     const client = await pool.connect();
@@ -685,6 +774,62 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         [guildId]
       );
       expect(summary.rows).toEqual([{ image_cost_usd: '0.0685', unknown_cost_events: '1' }]);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
+  test('analytics prices the reported provider and model and counts unknown snapshots', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const store = new AdminAdapter(client as unknown as Pool);
+    const guildId = randomUUID();
+    const event = {
+      guildId,
+      userId: randomUUID(),
+      eventType: 'provider_usage',
+      provider: 'xai',
+      inputTokens: 1000,
+      outputTokens: 1000,
+      success: true,
+      metadata: { requestedModel: defaultModels.xai.text }
+    } as const;
+    const unknown = [
+      { command: 'chat', model: 'fixture-unpriced-text-snapshot' },
+      { command: 'current-status-search', model: 'fixture-unpriced-search-snapshot' },
+      { command: 'draw', model: 'fixture-unpriced-image-snapshot' }
+    ];
+    try {
+      await client.query('BEGIN');
+      await store.logEvent({ ...event, command: 'chat', model: reportedModelIds.xaiText });
+      for (const entry of unknown) {
+        await store.logEvent({
+          ...event,
+          ...entry,
+          metadata: {
+            requestedModel:
+              entry.command === 'draw' ? defaultModels.xai.image : defaultModels.xai.text
+          }
+        });
+      }
+      const events = await store.getAnalytics(guildId, new Date(Date.now() - 60_000));
+      expect(events).toHaveLength(4);
+      expect(events.find(entry => entry.model === reportedModelIds.xaiText)).toMatchObject({
+        provider: 'xai',
+        estimatedCostUsd: 0.00375,
+        metadata: { requestedModel: defaultModels.xai.text }
+      });
+      for (const { model } of unknown) {
+        const entry = events.find(observed => observed.model === model);
+        expect(entry).toBeDefined();
+        expect(entry?.estimatedCostUsd).toBeUndefined();
+      }
+      expect(await store.getGuildCostAggregate(guildId)).toMatchObject({
+        totalCost: 0.00375,
+        unknownCostEvents: 3
+      });
     } finally {
       await client.query('ROLLBACK');
       client.release();

@@ -192,6 +192,18 @@ describe('OpenAIProvider.generateImage error handling', () => {
 });
 
 describe('OpenAIProvider image editing', () => {
+  test('keeps the reported image model even when the request used a priced alias', async () => {
+    const provider = new OpenAIProvider('sk-test');
+    const generate = mock(async (_body: Record<string, unknown>) => ({
+      model: 'reported-image-fixture',
+      data: [{ b64_json: 'generated-image' }]
+    }));
+    (provider as any).client = { images: { generate } };
+    const result = await provider.generateImage('draw cat');
+    expect(generate.mock.calls[0]?.[0].model).toBe('gpt-image-2.5-flare');
+    expect(result.model).toBe('reported-image-fixture');
+  });
+
   test('uses Flare for default generation with supported options', async () => {
     const provider = new OpenAIProvider('sk-test');
     const generate = mock(

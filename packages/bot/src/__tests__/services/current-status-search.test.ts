@@ -14,6 +14,7 @@ const sourced = {
   citations: [{ url: 'https://example.org/releases/sample-game' }],
   searchCalls: 1,
   model: 'fixture-search-model',
+  requestedModel: 'configured-search-fixture',
   usage: { promptTokens: 25, completionTokens: 40, totalTokens: 65 }
 };
 
@@ -293,6 +294,7 @@ describe('bounded current-status search', () => {
       inputTokens: 25,
       outputTokens: 40,
       tokensUsed: 65,
+      metadata: { requestedModel: 'configured-search-fixture' },
       success: true
     });
   });

@@ -16,7 +16,7 @@ import {
 } from 'discord.js';
 import dns from 'node:dns';
 import { randomUUID } from 'node:crypto';
-import { ConfigLoader, logger, RateLimiter } from '@silo/core';
+import { ConfigLoader, logger, RateLimiter, type TextGenerationResponse } from '@silo/core';
 import {
   acceptsScopedGuildEvent,
   admitsScopedDiscordIngress,
@@ -2469,7 +2469,7 @@ export async function startBot(): Promise<void> {
           const directOutputAssessment: { current: DirectCandidateAssessment | null } = {
             current: null
           };
-          const response = await withLangfuseSpan(
+          const response = await withLangfuseSpan<TextGenerationResponse>(
             {
               name: 'generate-assistant-response',
               tags: buildLangfuseTags(generationMetadataInput),
@@ -3944,14 +3944,17 @@ export async function startBot(): Promise<void> {
             userId: message.author.id,
             eventType: 'message_response',
             command: undefined,
-            provider: isDeterministicGeneration ? undefined : textProvider.name,
+            provider: isDeterministicGeneration
+              ? undefined
+              : response.provider || textProvider.name,
             model: isDeterministicGeneration ? undefined : response.model || undefined,
-            inputTokens: response.usage?.promptTokens || 0,
-            outputTokens: response.usage?.completionTokens || actualTokens,
-            tokensUsed: response.usage?.totalTokens || actualTokens,
+            inputTokens: response.usage?.promptTokens,
+            outputTokens: response.usage?.completionTokens,
+            tokensUsed: response.usage?.totalTokens ?? actualTokens,
             responseTimeMs: Date.now() - llmStart,
             success: true,
             metadata: {
+              requestedModel: response.requestedModel ?? requestedTextModel,
               sentiment: {
                 applied: sentimentApplied,
                 source: promptSentiment?.source || null
