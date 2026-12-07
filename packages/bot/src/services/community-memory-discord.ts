@@ -203,13 +203,13 @@ export async function findCommunitySourceLinks(
         return message;
     })
   );
-  if (!(await accessibleChannel(guild, channelId, requesterId))) return [];
   const current = new Map(
     (await store.searchSourceIds(guild.id, channelId, query)).map(source => [
       source.message_id,
       source.source_revision.getTime()
     ])
   );
+  if (!(await accessibleChannel(guild, channelId, requesterId))) return [];
   return messages.flatMap(message =>
     message && current.get(message.id) === (message.editedTimestamp ?? message.createdTimestamp)
       ? [message.url]

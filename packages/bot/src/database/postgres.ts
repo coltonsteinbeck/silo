@@ -17,6 +17,8 @@ const QUOTA_SKIP_LOCKED = '20261130220500_skip_locked_quota_reservations.sql';
 const QUOTA_GRANTORS = '20261130221000_record_voice_provider_quota_grantors.sql';
 const IMAGE_GRANTORS = '20261130231100_record_image_rejection_grantors.sql';
 const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
+  // Replaying this policy migration would revoke the quota recovery schema grant.
+  '20261002232142_managed_guild_policies.sql': ['20261129235900_confirm_quota_recovery.sql'],
   '027_atomic_quota_reservations.sql': [
     '20261129235900_confirm_quota_recovery.sql',
     '20261130130000_lock_quota_guild_before_user.sql',

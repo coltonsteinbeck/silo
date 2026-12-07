@@ -42,18 +42,12 @@ jobs:
             echo "Secret scan found a match or failed. Investigate with redacted local output."
             exit 1
           fi
-          for mode in production full; do
-            if [ "$mode" = production ]; then
-              set -- --production
-            else
-              set --
-            fi
-            if ! bun --no-env-file audit --json "$@" > "$scan_dir/audit.json" ||
-                ! jq -e 'type == "object" and length == 0' "$scan_dir/audit.json" >/dev/null; then
-              echo "Dependency audit found findings or could not complete."
-              exit 1
-            fi
-          done
+          mkdir "$scan_dir/fixture"
+          printf 'const token = "%s_%s";\n' 'ghp' 'KwVpbu47OJP62NvKZLRPiATBM4013Q6MO70l' > "$scan_dir/fixture/source.js"
+          fixture_result=0
+          "$scan_dir/gitleaks" dir --no-banner --redact=100 --exit-code 23 "$scan_dir/fixture" >/dev/null 2>&1 || fixture_result=$?
+          test "$fixture_result" -eq 23
+          bun --no-env-file scripts/verify-dependency-audit.ts
 
   safety-regression:
     runs-on: ubuntu-latest

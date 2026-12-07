@@ -70,6 +70,18 @@ test('community search discards revised sources and consent revoked during looku
   expect(await revoked.search()).toEqual([]);
 });
 
+test('community search rechecks channel access after the final database lookup', async () => {
+  const { search, fetch, channel, searchSourceIds, message } = fixture();
+  fetch.mockImplementationOnce(async () => {
+    searchSourceIds.mockImplementationOnce(async () => {
+      channel.permissionsFor.mockReturnValue(new PermissionsBitField());
+      return [{ message_id: 'source', source_revision: new Date(message.createdTimestamp) }];
+    });
+    return message;
+  });
+  expect(await search()).toEqual([]);
+});
+
 test('chat recall requires an explicit, bounded request to this bot', () => {
   const bot = '7'.repeat(18);
   expect(communityRecallQuery(`<@!${bot}> recall: release notes`, bot)).toBe('release notes');

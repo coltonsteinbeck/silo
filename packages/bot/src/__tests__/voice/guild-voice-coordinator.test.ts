@@ -40,13 +40,21 @@ describe('GuildVoiceCoordinator', () => {
     expect(coordinator.getActiveActivity('guild')).toBeNull();
   });
 
-  test('failed startup release immediately permits the other activity', () => {
+  test('hands off both ways and ignores cleanup from previous owners', () => {
     const coordinator = new GuildVoiceCoordinator();
     const radio = coordinator.reserveExclusive('guild', 'radio', 'music');
     if (!radio.acquired) throw new Error('reservation failed');
 
     expect(coordinator.release('guild', radio.token)).toBe(true);
-    expect(coordinator.reserveExclusive('guild', 'speech', 'voice').acquired).toBe(true);
+    const speech = coordinator.reserveExclusive('guild', 'speech', 'voice');
+    if (!speech.acquired) throw new Error('speech handoff failed');
+    expect(coordinator.release('guild', radio.token)).toBe(false);
+    expect(coordinator.getActiveActivity('guild')?.type).toBe('speech');
+
+    expect(coordinator.release('guild', speech.token)).toBe(true);
+    expect(coordinator.reserveExclusive('guild', 'radio', 'music').acquired).toBe(true);
+    expect(coordinator.release('guild', speech.token)).toBe(false);
+    expect(coordinator.getActiveActivity('guild')?.type).toBe('radio');
   });
 
   test('expires abandoned reservations after the startup TTL', () => {

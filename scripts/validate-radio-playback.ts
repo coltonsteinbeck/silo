@@ -1,4 +1,5 @@
 import { spawn, type SpawnOptions } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { RadioSourceResolver } from '../packages/bot/src/voice/radio/source';
 import {
   PINNED_RADIO_FIXTURE_ID,
@@ -64,7 +65,7 @@ try {
     title: offline ? 'Generated radio validation fixture' : 'Pinned radio validation fixture'
   });
 
-  const encodedBytes = await new Promise<number>((resolve, reject) => {
+  const packet = await new Promise<Buffer>((resolve, reject) => {
     let settled = false;
     let packetTimeout: ReturnType<typeof setTimeout> | null = null;
     const finish = (callback: () => void) => {
@@ -77,7 +78,7 @@ try {
       resource?.playStream.off('close', onEnd);
       callback();
     };
-    const onData = (chunk: Buffer) => finish(() => resolve(Buffer.byteLength(chunk)));
+    const onData = (chunk: Buffer) => finish(() => resolve(chunk));
     const onError = () => finish(() => reject(new Error('audio_transform_failed')));
     const onEnd = () => finish(() => reject(new Error('audio_transform_ended')));
     packetTimeout = setTimeout(() => {
@@ -91,12 +92,25 @@ try {
     resource?.playStream.once('close', onEnd);
   });
 
-  if (encodedBytes <= 0) throw new Error('empty_audio_packet');
+  if (!packet.length) throw new Error('empty_audio_packet');
+  if (offline) {
+    const requireBotDependency = createRequire(
+      new URL('../packages/bot/package.json', import.meta.url)
+    );
+    const { OpusEncoder } = requireBotDependency('@discordjs/opus');
+    const decoded = Buffer.from(new OpusEncoder(48_000, 2).decode(packet));
+    let peak = 0;
+    for (let offset = 0; offset + 1 < decoded.length; offset += 2) {
+      peak = Math.max(peak, Math.abs(decoded.readInt16LE(offset)));
+    }
+    if (peak < 100) throw new Error('generated_audio_decoded_as_silence');
+  }
   console.log(
     `Radio transport ready: fixture=${offline ? 'generated-pcm' : 'pinned'} ` +
       (offline ? '' : `media_id=${PINNED_RADIO_FIXTURE_ID} `) +
       `bun=${Bun.version} node=${process.versions.node} yt_dlp=${PINNED_YTDLP_VERSION} ` +
-      `source=${offline ? 'synthetic-pcm' : 'yt-dlp'} input=arbitrary encoded_bytes=${encodedBytes}`
+      `source=${offline ? 'synthetic-pcm' : 'yt-dlp'} input=arbitrary encoded_bytes=${packet.length}` +
+      (offline ? ' decoded_non_silent=true' : '')
   );
 } catch {
   console.error(

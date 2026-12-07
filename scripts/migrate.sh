@@ -531,6 +531,9 @@ assert_quota_replay_safe() {
     local successor
     local -a successors
     case "$filename" in
+        20261002232142_managed_guild_policies.sql)
+            successors=(20261129235900_confirm_quota_recovery.sql)
+            ;;
         027_atomic_quota_reservations.sql)
             successors=(
                 20261129235900_confirm_quota_recovery.sql

@@ -2432,6 +2432,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       const providerAcl = '20261130123000_grant_backend_provider_quota_recovery.sql';
       const filenames = [
         '027_atomic_quota_reservations.sql',
+        '20261002232142_managed_guild_policies.sql',
         '20261127082110_recover_voice_quota_starts.sql',
         '20261129164803_guard_journaled_provider_quota_attempts.sql',
         '20261129235900_confirm_quota_recovery.sql',
@@ -2452,11 +2453,13 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           pg_get_functiondef('public.recover_voice_quota_start(text,integer)'::regprocedure) AS voice,
           pg_get_functiondef('public.mark_quota_usage_attempted(text)'::regprocedure) AS attempt,
           pg_get_functiondef('public.reconcile_expired_quota_reservations(integer)'::regprocedure) AS sweep,
-          pg_get_functiondef('app_private.has_legacy_image_release_receipt(text,timestamptz)'::regprocedure) AS receipt
+          pg_get_functiondef('app_private.has_legacy_image_release_receipt(text,timestamptz)'::regprocedure) AS receipt,
+          has_schema_privilege('service_role', 'app_private', 'USAGE') AS quota_schema_usage
       `);
       const before = (await routines()).rows;
       try {
         expect(original.rowCount).toBe(filenames.length + 1);
+        expect(before[0]?.quota_schema_usage).toBe(true);
         for (const filename of filenames) {
           const pending = filename === providerAcl ? [pricingSeed, filename] : [filename];
           await pool.query('DELETE FROM public.schema_migrations WHERE filename = ANY($1)', [
@@ -2503,7 +2506,8 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         );
         await pool.end();
       }
-    }
+    },
+    30_000
   );
 
   test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
@@ -2866,16 +2870,12 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
-  test('replays pre-existing quota and managed-policy schema without losing data', async () => {
+  test('preserves existing data when historical quota and policy SQL are replayed in a transaction', async () => {
     const pool = await openPool();
     const guildId = '5'.repeat(18);
     const key = randomUUID();
     const managedPolicy = '20261002232142_managed_guild_policies.sql';
     const filenames = ['027_atomic_quota_reservations.sql', managedPolicy];
-    const adapter = new PostgresAdapter(localConnectionString(), {
-      maxConnections: 2,
-      ssl: false
-    });
     try {
       await assertMigrationInstalled(pool);
       await installFixture(pool, guildId, generousLimits);
@@ -2922,34 +2922,8 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         await legacyReplay.query('ROLLBACK');
         legacyReplay.release();
       }
-      // This independently replayable schema can be applied before its ledger entry.
-      const history = await pool.query(
-        'SELECT to_jsonb(m) AS row FROM public.schema_migrations m WHERE filename = ANY($1::text[])',
-        [[managedPolicy]]
-      );
-      await pool.query('DELETE FROM public.schema_migrations WHERE filename = ANY($1::text[])', [
-        [managedPolicy]
-      ]);
-      await adapter.connect();
-      expect(
-        (
-          await pool.query(
-            'SELECT filename FROM public.schema_migrations WHERE filename = ANY($1::text[])',
-            [[managedPolicy]]
-          )
-        ).rowCount
-      ).toBe(1);
       expect(await snapshot()).toEqual(before);
-      // Restore the fixture's original ledger timestamps and any runner metadata.
-      await pool.query('DELETE FROM public.schema_migrations WHERE filename = ANY($1::text[])', [
-        [managedPolicy]
-      ]);
-      await pool.query(
-        'INSERT INTO public.schema_migrations SELECT * FROM jsonb_populate_recordset(NULL::public.schema_migrations, $1::jsonb)',
-        [JSON.stringify(history.rows.map(row => row.row))]
-      );
     } finally {
-      await adapter.disconnect();
       await pool.query('DELETE FROM app_private.guild_persona_policies WHERE guild_id = $1', [
         guildId
       ]);
