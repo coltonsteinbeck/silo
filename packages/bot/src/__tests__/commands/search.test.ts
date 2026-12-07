@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test';
 import { GuildMember } from 'discord.js';
-import { RateLimiter } from '@silo/core';
+import { RateLimiter, type WebSearchResponse } from '@silo/core';
 import { SearchCommand, formatSearchAnswer } from '../../commands/search';
 import { createCommands } from '../../commands';
 import * as moderation from '../../security/command-prompt-moderation';
@@ -121,7 +121,7 @@ afterEach(() => {
 function setup() {
   const primary = {
     name: 'openai',
-    searchWeb: mock(async (_query: string, _options?: any) => answer)
+    searchWeb: mock(async (_query: string, _options?: any): Promise<WebSearchResponse> => answer)
   };
   const fallback = {
     name: 'xai',
@@ -158,11 +158,14 @@ function setup() {
     deleteReply: mock(async () => undefined)
   };
   const shutdown = new AbortController();
+  const logUsage = mock(async (_event: object) => {});
   const command = new SearchCommand(
     registry as any,
     quota as any,
     permissions as any,
-    shutdown.signal
+    shutdown.signal,
+    undefined,
+    logUsage
   );
   return {
     primary,
@@ -172,6 +175,7 @@ function setup() {
     permissions,
     interaction,
     shutdown,
+    logUsage,
     command,
     deny: () => {
       admitted = false;
@@ -180,6 +184,26 @@ function setup() {
     run: () => command.execute(interaction as any)
   };
 }
+
+test('records the reported search snapshot separately from the requested model', async () => {
+  const fixture = setup();
+  fixture.primary.searchWeb.mockResolvedValueOnce({
+    ...answer,
+    requestedModel: 'configured-search-fixture',
+    model: 'reported-search-fixture'
+  });
+  await fixture.run();
+  expect(fixture.logUsage).toHaveBeenCalledTimes(1);
+  expect(fixture.logUsage).toHaveBeenCalledWith(
+    expect.objectContaining({
+      command: 'search',
+      eventType: 'provider_usage',
+      provider: 'openai',
+      model: 'reported-search-fixture',
+      metadata: { requestedModel: 'configured-search-fixture' }
+    })
+  );
+});
 
 test('publishes one sourced, mention-safe response only after exact final-content safety', async () => {
   const f = setup();

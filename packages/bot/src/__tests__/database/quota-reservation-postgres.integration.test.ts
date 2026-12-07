@@ -799,11 +799,16 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     const unknown = [
       { command: 'chat', model: 'fixture-unpriced-text-snapshot' },
       { command: 'current-status-search', model: 'fixture-unpriced-search-snapshot' },
+      { command: 'search', model: 'fixture-unpriced-slash-search-snapshot' },
       { command: 'draw', model: 'fixture-unpriced-image-snapshot' }
     ];
     try {
       await client.query('BEGIN');
-      await store.logEvent({ ...event, command: 'chat', model: reportedModelIds.xaiText });
+      await store.logEvent({
+        ...event,
+        eventType: 'message_response',
+        model: reportedModelIds.xaiText
+      });
       for (const entry of unknown) {
         await store.logEvent({
           ...event,
@@ -815,7 +820,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         });
       }
       const events = await store.getAnalytics(guildId, new Date(Date.now() - 60_000));
-      expect(events).toHaveLength(4);
+      expect(events).toHaveLength(5);
       expect(events.find(entry => entry.model === reportedModelIds.xaiText)).toMatchObject({
         provider: 'xai',
         estimatedCostUsd: 0.00375,
@@ -828,8 +833,17 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       }
       expect(await store.getGuildCostAggregate(guildId)).toMatchObject({
         totalCost: 0.00375,
-        unknownCostEvents: 3
+        textCostUsd: 0.00375,
+        unknownCostEvents: 4
       });
+      await store.upsertGuildCostSummary(guildId);
+      const summary = await client.query(
+        'SELECT text_cost_usd, total_cost_usd, unknown_cost_events FROM guild_cost_summary WHERE guild_id = $1',
+        [guildId]
+      );
+      expect(summary.rows).toEqual([
+        { text_cost_usd: '0.0038', total_cost_usd: '0.0038', unknown_cost_events: '4' }
+      ]);
     } finally {
       await client.query('ROLLBACK');
       client.release();

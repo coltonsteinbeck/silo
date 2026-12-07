@@ -391,6 +391,7 @@ describe('DrawCommand', () => {
             eventType: 'provider_usage',
             provider: 'openai',
             model: 'gpt-image-2.5-flare-2026-09-08',
+            metadata: { requestedModel: 'gpt-image-2.5-flare' },
             success: true,
             ...imageUsage
           })

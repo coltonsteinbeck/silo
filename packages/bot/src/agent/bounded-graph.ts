@@ -501,17 +501,20 @@ async function modelGenerationNode(state: State): Promise<StateUpdate> {
           citationCount: state.citations.length,
           mediaKind: state.mediaResult?.kind || null
         },
-        metadata: buildNodeMetadata(
-          {
-            ...state,
-            metadata: {
-              ...state.metadata,
-              provider: response.provider || state.provider.providerName,
-              model: response.model || model
-            }
-          },
-          'model_generation'
-        )
+        metadata: {
+          ...buildNodeMetadata(
+            {
+              ...state,
+              metadata: {
+                ...state.metadata,
+                provider: response.provider || state.provider.providerName,
+                model: response.model || model
+              }
+            },
+            'model_generation'
+          ),
+          requestedModel: response.requestedModel ?? model
+        }
       });
 
       return {

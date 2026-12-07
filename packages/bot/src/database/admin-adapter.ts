@@ -670,9 +670,9 @@ export class AdminAdapter {
   async logEvent(event: Omit<AnalyticsEvent, 'id' | 'createdAt'>): Promise<void> {
     try {
       const createdAt = new Date();
+      const isSearch = event.command === 'search' || event.command === 'current-status-search';
       const hasSearchUsage =
-        event.command !== 'current-status-search' ||
-        (event.inputTokens !== undefined && event.outputTokens !== undefined);
+        !isSearch || (event.inputTokens !== undefined && event.outputTokens !== undefined);
       const cost =
         event.provider && hasSearchUsage
           ? await this.calculateEventCost({
@@ -786,7 +786,7 @@ export class AdminAdapter {
                 SUM(COALESCE(input_tokens, 0)) AS input_tokens,
                 SUM(COALESCE(output_tokens, 0)) AS output_tokens,
                 SUM(CASE WHEN command IN ('draw', 'image_generation') AND success AND provider IS NOT NULL THEN 1 ELSE 0 END) AS images,
-                COALESCE(SUM(CASE WHEN command NOT IN ('draw', 'image_generation', 'speak') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS text_cost,
+                COALESCE(SUM(CASE WHEN command IS NULL OR command NOT IN ('draw', 'image_generation', 'speak') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS text_cost,
                 COALESCE(SUM(CASE WHEN command IN ('draw', 'image_generation') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS image_cost,
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS voice_cost,
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(duration_ms, 0) / 60000.0 ELSE 0 END), 0) AS voice_minutes

@@ -1,7 +1,7 @@
 import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
 import { GuildMember, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
-import { logger, RateLimiter, type WebSearchResponse } from '@silo/core';
+import { logger, RateLimiter, type AnalyticsEvent, type WebSearchResponse } from '@silo/core';
 import type { ProviderRegistry } from '../providers/registry';
 import type { QuotaMiddleware } from '../middleware/quota';
 import type { PermissionManager } from '../permissions/manager';
@@ -107,7 +107,8 @@ export class SearchCommand {
     private quota: QuotaMiddleware,
     private permissions: PermissionManager,
     private shutdownSignal?: AbortSignal,
-    private readonly limiter = new RateLimiter(1)
+    private readonly limiter = new RateLimiter(1),
+    private readonly logUsage?: (event: Omit<AnalyticsEvent, 'id' | 'createdAt'>) => Promise<void>
   ) {}
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -218,6 +219,19 @@ export class SearchCommand {
                         maxResults: 3,
                         signal: AbortSignal.any([providerSignal, AbortSignal.timeout(20_000)])
                       });
+                      void this.logUsage?.({
+                        guildId: interaction.guildId!,
+                        userId: interaction.user.id,
+                        eventType: 'provider_usage',
+                        command: 'search',
+                        provider: provider.name,
+                        model: result.model,
+                        inputTokens: result.usage?.promptTokens,
+                        outputTokens: result.usage?.completionTokens,
+                        tokensUsed: result.usage?.totalTokens,
+                        metadata: { requestedModel: result.requestedModel },
+                        success: !result.refused && (result.searchCalls ?? 0) > 0
+                      }).catch(() => logger.warn('Could not record search usage'));
                       generation?.update({
                         model: result.model,
                         usageDetails: toLangfuseUsage(result.usage),

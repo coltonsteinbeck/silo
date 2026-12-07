@@ -149,17 +149,18 @@ describe('createProviderToolExecutor', () => {
 test('reports image counters from the provider that generated the agent image', async () => {
   const usage = { inputTokens: 24, imageInputTokens: 18, outputTokens: 400 };
   const onImageUsage = mock();
+  const generateImage = mock(async (_prompt: string, _options: unknown) => ({
+    url: 'https://example.test/image',
+    model: 'image-snapshot',
+    imageUsage: usage
+  }));
   const executor = createProviderToolExecutor({
     registry: {
       getImageProvider: () => ({
         name: 'openai',
-        generateImage: async () => ({
-          url: 'https://example.test/image',
-          model: 'image-snapshot',
-          imageUsage: usage
-        })
+        generateImage
       }),
-      getConfiguredImageModel: () => 'image-model'
+      getConfiguredImageModel: () => 'gpt-image-1'
     } as never,
     preferredProviderName: 'xai',
     onImageUsage
@@ -167,7 +168,16 @@ test('reports image counters from the provider that generated the agent image', 
   expect((await executor({ name: 'image_generation', input: { prompt: 'a scene' } })).status).toBe(
     'success'
   );
-  expect(onImageUsage).toHaveBeenCalledWith('openai', 'image-snapshot', usage);
+  expect(generateImage).toHaveBeenCalledWith(
+    'a scene',
+    expect.objectContaining({ model: 'gpt-image-2.5-flare' })
+  );
+  expect(onImageUsage).toHaveBeenCalledWith({
+    provider: 'openai',
+    model: 'image-snapshot',
+    requestedModel: 'gpt-image-2.5-flare',
+    usage
+  });
 });
 
 for (const name of ['image_generation', 'video_generation'] as const) {

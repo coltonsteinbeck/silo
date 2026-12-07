@@ -2,6 +2,17 @@ import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { OpenAIProvider } from '../../providers/openai';
 
 describe('OpenAIProvider.searchWeb', () => {
+  test('keeps partial search token usage unknown', async () => {
+    const provider = new OpenAIProvider('sk-test');
+    const create = mock(async () => ({
+      output_text: 'Answer',
+      model: 'reported-search-fixture',
+      usage: { input_tokens: 11, total_tokens: 11 }
+    }));
+    (provider as any).client = { responses: { create } };
+    expect((await provider.searchWeb('topic')).usage).toBeUndefined();
+  });
+
   test('anchors relative dates to the request clock while preserving the user query and override', async () => {
     const clock = spyOn(Date.prototype, 'toISOString').mockReturnValue('2026-10-09T22:00:00.000Z');
     try {

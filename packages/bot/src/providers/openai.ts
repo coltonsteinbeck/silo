@@ -389,6 +389,16 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
         startIndex: annotation.start_index,
         endIndex: annotation.end_index
       }));
+    const promptTokens = response.usage?.input_tokens;
+    const completionTokens = response.usage?.output_tokens;
+    const totalTokens = response.usage?.total_tokens;
+    const usageComplete =
+      typeof promptTokens === 'number' &&
+      typeof completionTokens === 'number' &&
+      typeof totalTokens === 'number' &&
+      [promptTokens, completionTokens, totalTokens].every(
+        value => Number.isSafeInteger(value) && value >= 0
+      );
 
     return {
       content: outputText,
@@ -399,13 +409,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       citations,
       model: response.model || model,
       requestedModel: model,
-      usage: response.usage
-        ? {
-            promptTokens: response.usage.input_tokens || 0,
-            completionTokens: response.usage.output_tokens || 0,
-            totalTokens: response.usage.total_tokens || 0
-          }
-        : undefined
+      usage: usageComplete ? { promptTokens, completionTokens, totalTokens } : undefined
     };
   }
 

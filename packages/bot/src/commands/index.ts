@@ -111,7 +111,8 @@ export function createCommands(
       quotaMiddleware,
       permissions,
       shutdownSignal,
-      searchLimiter
+      searchLimiter,
+      event => adminDb.logEvent(event)
     );
     commands.set(search.data.name, search);
   }

@@ -3,6 +3,7 @@ import type { GuildMember } from 'discord.js';
 import { ImageQuotaSettlementPendingError, type QuotaMiddleware } from '../middleware/quota';
 import {
   ImageGenerationResponse,
+  resolveActiveOpenAIImageModel,
   type ImageGenerationOptions,
   TextGenerationResponse,
   VideoGenerationResponse,
@@ -25,11 +26,12 @@ export interface AgentMediaResult {
 export interface AgentToolExecutionContext {
   registry: ProviderRegistry;
   preferredProviderName: string;
-  onImageUsage?: (
-    provider: string,
-    model: string | undefined,
-    usage: ImageGenerationResponse['imageUsage']
-  ) => void;
+  onImageUsage?: (event: {
+    provider: string;
+    model?: string;
+    requestedModel?: string;
+    usage?: ImageGenerationResponse['imageUsage'];
+  }) => void;
   onImageRejectionSettlement?: (pending: boolean) => void;
   referenceImages?: string[];
   signal?: AbortSignal;
@@ -91,9 +93,13 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
     const referenceImages = context.referenceImages ?? [];
     const action =
       request.input?.action === 'edit' || referenceImages.length > 0 ? 'edit' : 'generate';
-    const model =
+    const configuredModel =
       stringInput(request.input?.model, '') ||
       context.registry.getConfiguredImageModel(provider.name);
+    const model =
+      configuredModel && provider.name === 'openai'
+        ? resolveActiveOpenAIImageModel(configuredModel)
+        : configuredModel;
     const options: ImageGenerationOptions = {
       model: model || undefined,
       referenceImages,
@@ -125,7 +131,12 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         const { dispatch, prompt, model, provider } =
           preparedImage ?? (await prepareImage(request));
         const result = await dispatch();
-        context.onImageUsage?.(provider, result.model || model || undefined, result.imageUsage);
+        context.onImageUsage?.({
+          provider,
+          model: result.model || model,
+          requestedModel: model,
+          usage: result.imageUsage
+        });
         context.signal?.throwIfAborted();
 
         if (result.moderationPassed === false) {

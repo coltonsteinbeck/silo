@@ -2692,6 +2692,10 @@ export async function startBot(): Promise<void> {
                 webSearchEnabled: agentGraphConfig.searchEnabled
               });
               let providerResponse: Awaited<ReturnType<typeof textProvider.generateText>>;
+              const generationAttribution = (response: TextGenerationResponse) => ({
+                provider: response.provider || textProvider.name,
+                requestedModel: response.requestedModel ?? requestedTextModel
+              });
 
               if (graphActive) {
                 if (
@@ -2721,7 +2725,7 @@ export async function startBot(): Promise<void> {
                   onImageRejectionSettlement: pending => {
                     imageRejectionSettlementPending = pending;
                   },
-                  onImageUsage: (provider, model, usage) => {
+                  onImageUsage: ({ provider, model, requestedModel, usage }) => {
                     void adminDb.logEvent({
                       guildId,
                       userId: message.author.id,
@@ -2730,6 +2734,7 @@ export async function startBot(): Promise<void> {
                       provider,
                       model,
                       success: true,
+                      metadata: { requestedModel },
                       ...usage
                     });
                   },
@@ -2990,6 +2995,7 @@ export async function startBot(): Promise<void> {
                     });
                     directGeneration?.update({
                       model: candidate.model || requestedTextModel || textProvider.name,
+                      metadata: generationAttribution(candidate),
                       usageDetails: toLangfuseUsage(candidate.usage),
                       output: {
                         outputCharacters: candidate.content.length,
@@ -3084,6 +3090,7 @@ export async function startBot(): Promise<void> {
                         });
                         retryGeneration?.update({
                           model: candidate.model || requestedTextModel || textProvider.name,
+                          metadata: generationAttribution(candidate),
                           usageDetails: toLangfuseUsage(candidate.usage),
                           output: {
                             outputCharacters: candidate.content.length,
@@ -3137,6 +3144,7 @@ export async function startBot(): Promise<void> {
                               });
                               retryGeneration?.update({
                                 model: candidate.model || requestedTextModel || textProvider.name,
+                                metadata: generationAttribution(candidate),
                                 usageDetails: toLangfuseUsage(candidate.usage),
                                 output: {
                                   outputCharacters: candidate.content.length,
@@ -3188,6 +3196,7 @@ export async function startBot(): Promise<void> {
                               });
                               retryGeneration?.update({
                                 model: candidate.model || requestedTextModel || textProvider.name,
+                                metadata: generationAttribution(candidate),
                                 usageDetails: toLangfuseUsage(candidate.usage),
                                 output: {
                                   outputCharacters: candidate.content.length,
@@ -3244,8 +3253,10 @@ export async function startBot(): Promise<void> {
                 metadata: {
                   ...buildLangfuseTraceMetadata({
                     ...generationMetadataInput,
+                    provider: providerResponse.provider || textProvider.name,
                     model: providerResponse.model || requestedTextModel || textProvider.name
                   }),
+                  requestedModel: providerResponse.requestedModel ?? requestedTextModel,
                   visionTokensUsed,
                   urlContextCount: urlContext.items.length,
                   usedVision,
@@ -3761,6 +3772,7 @@ export async function startBot(): Promise<void> {
             metadata: {
               ...buildLangfuseTraceMetadata({
                 ...generationMetadataInput,
+                provider: response.provider || generationMetadataInput.provider,
                 model: response.model || requestedTextModel || undefined,
                 generationSource,
                 configuredMaxOutputTokens: configuredTextResponseTokens,
@@ -3779,6 +3791,7 @@ export async function startBot(): Promise<void> {
                 modelCircuitContextDisabledUntil:
                   assistantCircuitDecision?.contextDisabledUntil?.toISOString() || null
               }),
+              requestedModel: response.requestedModel ?? requestedTextModel,
               usedVision,
               memoryItemCount,
               managedPersonaId: managedPersona?.personaId || null,
