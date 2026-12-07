@@ -248,15 +248,20 @@ async function createScores(
   environment: string
 ): Promise<void> {
   for (const pending of pendingScores) {
-    await client.legacy.scoreV1.create({
-      traceId: pending.traceId,
-      name: pending.score.name,
-      value: pending.score.value,
-      dataType: pending.score.dataType,
-      comment: pending.score.comment,
-      metadata: pending.score.metadata,
-      environment
-    });
+    const result = await client.scores.create([
+      {
+        traceId: pending.traceId,
+        name: pending.score.name,
+        value: pending.score.value,
+        dataType: pending.score.dataType,
+        comment: pending.score.comment,
+        metadata: pending.score.metadata,
+        environment
+      }
+    ]);
+    if ('rejected' in result && result.rejected > 0) {
+      throw new Error('Langfuse rejected a safety evaluation score');
+    }
   }
 }
 

@@ -24,7 +24,7 @@ COPY packages/bot/package.json ./packages/bot/
 COPY scripts/install-locked.sh ./scripts/install-locked.sh
 
 # Install dependencies
-# @discordjs/opus 0.10.0's bundled ARM Opus source omits one forward
+# The bundled ARM Opus source omits one forward
 # declaration that GCC 14 otherwise promotes to an install-stopping error.
 # The symbol is compiled in the same library; retain the warning while
 # allowing the pinned native module to finish linking on Linux ARM64.
