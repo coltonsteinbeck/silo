@@ -12,7 +12,7 @@ Community memory is available in public server text channels selected by an admi
 
 Members participate by default. Use `/community-memory consent enabled:false` to opt out of future capture and remove your saved community messages in that server. `enabled:true` resumes capture for future eligible messages. Community sources expire 30 days after posting. Capture excludes private channels, threads, age-restricted channels, attachments, and direct messages.
 
-Silo posts the retention period and opt-out command in the selected channel before enabling saves.
+Silo needs Send Messages in the selected channel to post the retention period and opt-out command before enabling saves.
 
 Use **Save to community memory** from a message's context menu. `/community-memory search` returns source links in a private reply. Mention Silo with `recall: <query>` for links from the current channel. Silo checks current source and channel permissions before returning links. Source edits and deletions affect search results.
 

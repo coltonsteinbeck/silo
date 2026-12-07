@@ -5,6 +5,7 @@
 # Just install the app at: https://github.com/apps/coderabbitai
 
 reviews:
+  high_level_summary_in_walkthrough: true
   auto_review:
     # The metadata-only scope workflow opts same-repository release/* -> main PRs in.
     enabled: false

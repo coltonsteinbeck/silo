@@ -37,7 +37,9 @@ export const communityMemoryCommand = new SlashCommandBuilder()
   .addSubcommand(command =>
     command
       .setName('channel')
-      .setDescription('Enable community memory for a public text channel or clear that channel.')
+      .setDescription(
+        'Enable memory in a public channel where Silo can send the notice, or clear the channel.'
+      )
       .addChannelOption(option =>
         option
           .setName('channel')
@@ -86,7 +88,8 @@ const NO_MENTIONS: MessageMentionOptions = { parse: [] };
 async function accessibleChannel(
   guild: Guild,
   channelId: string,
-  requesterId: string
+  requesterId: string,
+  requireNotice = false
 ): Promise<TextChannel | undefined> {
   const [channel, roles, member, bot] = await Promise.all([
     guild.channels.fetch(channelId, { force: true }),
@@ -101,7 +104,13 @@ async function accessibleChannel(
     !everyone ||
     !channel.permissionsFor(everyone).has(HISTORY_PERMISSIONS) ||
     !channel.permissionsFor(member).has(HISTORY_PERMISSIONS) ||
-    !channel.permissionsFor(bot).has(HISTORY_PERMISSIONS)
+    !channel
+      .permissionsFor(bot)
+      .has(
+        requireNotice
+          ? [...HISTORY_PERMISSIONS, PermissionFlagsBits.SendMessages]
+          : HISTORY_PERMISSIONS
+      )
   ) {
     return;
   }
@@ -332,10 +341,10 @@ export async function handleCommunityMemoryCommand(
       const enabled = interaction.options.getBoolean('enabled', true);
       const automatic = interaction.options.getBoolean('automatic') !== false;
       if (enabled) {
-        const channel = await accessibleChannel(guild, selected.id, interaction.user.id);
+        const channel = await accessibleChannel(guild, selected.id, interaction.user.id, true);
         if (!channel) {
           await reply(
-            'Choose a public, non-age-restricted text channel with message history access.'
+            'Choose a public, non-age-restricted text channel with message history access. Silo needs Send Messages to post the member notice.'
           );
           return;
         }

@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { Pool } from 'pg';
@@ -81,6 +82,22 @@ test.skipIf(!input)(
       expect(
         await store.capture({ ...edit, revision: new Date(+edit.revision + 1) }, 'manual')
       ).toBe(true);
+      // Startup may encounter the new schema before the migration ledger contains its filename.
+      const replay = readFileSync(
+        new URL(
+          '../../../../../supabase/migrations/20261207000000_community_memory_revision_redaction.sql',
+          import.meta.url
+        ),
+        'utf8'
+      );
+      await pool.query(replay);
+      expect(await store.searchSourceIds(guildId, channelId, 'pear')).toHaveLength(1);
+      await expect(
+        pool.query(
+          'UPDATE app_private.community_memory_sources SET author_id=NULL WHERE guild_id=$1 AND message_id=$2',
+          [guildId, source.messageId]
+        )
+      ).rejects.toMatchObject({ code: '23514' });
       await store.forgetSource(source);
       expect(await store.capture(edit, 'automatic')).toBe(false);
       expect(await store.searchSourceIds(guildId, channelId, 'pear')).toEqual([]);

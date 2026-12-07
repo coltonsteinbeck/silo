@@ -21,7 +21,8 @@ import {
 function fixture() {
   const authorized = new PermissionsBitField([
     PermissionFlagsBits.ViewChannel,
-    PermissionFlagsBits.ReadMessageHistory
+    PermissionFlagsBits.ReadMessageHistory,
+    PermissionFlagsBits.SendMessages
   ]);
   const now = new Date();
   const message = {
@@ -114,12 +115,13 @@ test('chat recall requires an explicit, bounded request to this bot', () => {
 });
 
 test.each([
-  [null, 'automatic', true],
-  [false, 'manual', true],
-  [null, 'automatic', false]
+  [null, 'automatic', 'delivered'],
+  [false, 'manual', 'delivered'],
+  [null, 'automatic', 'send-failed'],
+  [null, 'automatic', 'missing-permission']
 ] as const)(
   'selecting a public channel with automatic=%s uses %s only after notice delivery=%s',
-  async (automatic, mode, delivered) => {
+  async (automatic, mode, delivery) => {
     const { guild, channel } = fixture();
     const setChannel = mock(async () => {
       expect(channel.send).toHaveBeenCalledWith({
@@ -127,14 +129,22 @@ test.each([
         allowedMentions: { parse: [] }
       });
     });
-    if (!delivered) channel.send.mockRejectedValueOnce(new Error('cannot send'));
+    if (delivery === 'send-failed') channel.send.mockRejectedValueOnce(new Error('cannot send'));
+    if (delivery === 'missing-permission')
+      channel.permissionsFor.mockReturnValue(
+        new PermissionsBitField([
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.ReadMessageHistory
+        ])
+      );
+    const editReply = mock(async () => {});
     const interaction = {
       guild,
       user: { id: 'admin' },
       inCachedGuild: () => true,
       isMessageContextMenuCommand: () => false,
       deferReply: async () => {},
-      editReply: async () => {},
+      editReply,
       options: {
         getSubcommand: () => 'channel',
         getChannel: () => ({ id: 'channel' }),
@@ -146,8 +156,14 @@ test.each([
       { setChannel } as unknown as CommunityMemoryStore,
       () => true
     );
-    expect(channel.send).toHaveBeenCalledTimes(1);
-    if (!delivered) {
+    if (delivery === 'missing-permission') {
+      expect(channel.send).not.toHaveBeenCalled();
+      expect(editReply).toHaveBeenCalledWith({
+        content: expect.stringContaining('Send Messages'),
+        allowedMentions: { parse: [] }
+      });
+    } else expect(channel.send).toHaveBeenCalledTimes(1);
+    if (delivery !== 'delivered') {
       expect(setChannel).not.toHaveBeenCalled();
       return;
     }
