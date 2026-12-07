@@ -7,7 +7,7 @@ import { CommunityMemoryStore } from '../../database/community-memory';
 const input = process.env.SILO_COMMUNITY_TEST_DATABASE_URL;
 
 test.skipIf(!input)(
-  'community memory limits capture and retention to opted-in guild sources',
+  'community memory defaults eligible sources on and durably honors member opt-out',
   async () => {
     const url = new URL(input!);
     const loopback = Object.values(networkInterfaces())
@@ -23,7 +23,7 @@ test.skipIf(!input)(
     const store = new CommunityMemoryStore(pool);
     const guildId = randomUUID();
     const channelId = 'eligible-channel';
-    const authorId = 'consenting-author';
+    const authorId = 'member-without-preference';
     const createdAt = new Date(Date.now() - 60_000);
     const source = {
       guildId,
@@ -38,14 +38,8 @@ test.skipIf(!input)(
       expect(await store.capture(source, 'manual')).toBe(false);
       await store.setChannel(guildId, channelId, 'manual');
       expect(await store.capture(source, 'manual')).toBe(false);
-      await store.setConsent(guildId, authorId, true);
-      expect(await store.capture(source, 'manual')).toBe(false);
       await pool.query(
         "UPDATE app_private.community_memory_channels SET enabled_at = now() - interval '1 day' WHERE guild_id = $1",
-        [guildId]
-      );
-      await pool.query(
-        "UPDATE app_private.community_memory_consent SET consented_at = now() - interval '1 day' WHERE guild_id = $1",
         [guildId]
       );
 
@@ -63,6 +57,10 @@ test.skipIf(!input)(
 
       await store.setChannel(guildId, channelId, 'automatic');
       expect(await store.captureMode(source, authorId, false)).toBe('automatic');
+      expect(
+        await store.captureMode({ ...source, messageId: 'unsaved-edit' }, authorId, true)
+      ).toBeNull();
+      expect(await store.captureMode(source, authorId, true)).toBe('manual');
       const edit = {
         ...source,
         revision: new Date(createdAt.getTime() + 1000),
@@ -81,6 +79,34 @@ test.skipIf(!input)(
       await store.setConsent(guildId, authorId, false);
       expect(await store.capture(second, 'manual')).toBe(false);
       expect(await store.searchSourceIds(guildId, channelId, 'apricot')).toEqual([]);
+
+      const restarted = new CommunityMemoryStore(pool);
+      expect(await restarted.captureMode(second, authorId, false)).toBeNull();
+      expect(await restarted.capture(second, 'automatic')).toBe(false);
+      const priorOptOut = { ...source, authorId: 'opted-out-before-first-message' };
+      await store.setConsent(guildId, priorOptOut.authorId, false);
+      expect(await restarted.captureMode(priorOptOut, priorOptOut.authorId, false)).toBeNull();
+      expect(
+        await restarted.capture({ ...priorOptOut, messageId: 'blocked-source' }, 'manual')
+      ).toBe(false);
+      await restarted.setConsent(guildId, authorId, true);
+      expect(await restarted.capture({ ...second, messageId: 'backfill' }, 'automatic')).toBe(
+        false
+      );
+      const freshAt = new Date(Date.now() - 1000);
+      await pool.query(
+        "UPDATE app_private.community_memory_consent SET consented_at = now() - interval '2 seconds' WHERE guild_id = $1 AND author_id = $2",
+        [guildId, authorId]
+      );
+      const fresh = { ...source, messageId: 'fresh', createdAt: freshAt, revision: freshAt };
+      const race = { ...fresh, authorId: 'racing-author', messageId: 'concurrent' };
+      expect(await restarted.capture(fresh, 'automatic')).toBe(true);
+      await Promise.all([
+        store.capture(race, 'automatic'),
+        restarted.setConsent(guildId, race.authorId, false)
+      ]);
+      expect(await store.capture(race, 'automatic')).toBe(false);
+      expect(await store.searchSourceIds(guildId, channelId, 'apricot')).toHaveLength(1);
 
       await pool.query(
         `INSERT INTO app_private.community_memory_sources
@@ -103,7 +129,9 @@ test.skipIf(!input)(
       expect(privileges.rows[0]?.exposed).toBe(false);
     } finally {
       await store.setChannel(guildId, channelId, 'off');
-      await store.setConsent(guildId, authorId, false);
+      await pool.query('DELETE FROM app_private.community_memory_consent WHERE guild_id = $1', [
+        guildId
+      ]);
       await pool.end();
     }
   }

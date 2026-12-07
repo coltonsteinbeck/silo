@@ -26,11 +26,11 @@ export const communityMemoryCommand = new SlashCommandBuilder()
   .addSubcommand(command =>
     command
       .setName('consent')
-      .setDescription('Allow or remove community memory storage for your messages.')
+      .setDescription('Opt out of community memory or re-enable it for future messages.')
       .addBooleanOption(option =>
         option
           .setName('enabled')
-          .setDescription('Allow storage of future messages.')
+          .setDescription('Use false to opt out and remove your saved messages.')
           .setRequired(true)
       )
   )
@@ -51,7 +51,7 @@ export const communityMemoryCommand = new SlashCommandBuilder()
       .addBooleanOption(option =>
         option
           .setName('automatic')
-          .setDescription('Also capture future messages from opted-in authors.')
+          .setDescription('Capture eligible future messages automatically (defaults to true).')
       )
   )
   .addSubcommand(command =>
@@ -274,7 +274,7 @@ export async function handleCommunityMemoryCommand(
       await reply(
         enabled
           ? 'Future eligible messages may be saved for up to 30 days.'
-          : 'Your saved community messages in this server were removed.'
+          : 'Community memory is off for you in this server. Your saved messages were removed.'
       );
       return;
     }
@@ -289,7 +289,7 @@ export async function handleCommunityMemoryCommand(
       }
       const selected = interaction.options.getChannel('channel', true);
       const enabled = interaction.options.getBoolean('enabled', true);
-      const automatic = interaction.options.getBoolean('automatic') === true;
+      const automatic = interaction.options.getBoolean('automatic') !== false;
       if (enabled && !(await accessibleChannel(guild, selected.id, interaction.user.id))) {
         await reply(
           'Choose a public, non-age-restricted text channel with message history access.'
@@ -305,7 +305,7 @@ export async function handleCommunityMemoryCommand(
       await reply(
         enabled
           ? automatic
-            ? 'Manual saves and automatic capture for opted-in authors are enabled in this channel.'
+            ? 'Automatic capture and manual saves are enabled. Members can opt out with /community-memory consent enabled:false.'
             : 'Manual community saves are enabled for this channel.'
           : 'Community memory was cleared and disabled for this channel.'
       );

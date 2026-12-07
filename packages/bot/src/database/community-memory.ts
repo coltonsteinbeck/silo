@@ -14,7 +14,7 @@ type SourceMessage = SourceKey & {
 };
 
 export class CommunityMemoryStore {
-  constructor(private readonly pool: Pick<Pool, 'query'>) {}
+  constructor(private readonly pool: Pick<Pool, 'query' | 'connect'>) {}
 
   async setChannel(guildId: string, channelId: string, mode: 'off' | 'manual' | 'automatic') {
     if (mode === 'off') {
@@ -33,25 +33,51 @@ export class CommunityMemoryStore {
   }
 
   async setConsent(guildId: string, authorId: string, enabled: boolean) {
-    await this.pool.query(
-      enabled
-        ? `INSERT INTO app_private.community_memory_consent (guild_id, author_id)
-           VALUES ($1, $2) ON CONFLICT DO NOTHING`
-        : 'DELETE FROM app_private.community_memory_consent WHERE guild_id = $1 AND author_id = $2',
-      [guildId, authorId]
-    );
+    if (enabled) {
+      await this.pool.query(
+        `INSERT INTO app_private.community_memory_consent AS consent (guild_id, author_id)
+         VALUES ($1, $2)
+         ON CONFLICT (guild_id, author_id) DO UPDATE SET consented_at = EXCLUDED.consented_at
+         WHERE consent.consented_at = 'infinity'`,
+        [guildId, authorId]
+      );
+      return;
+    }
+
+    // An infinite eligibility cutoff blocks all messages, including on older releases.
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO app_private.community_memory_consent (guild_id, author_id, consented_at)
+         VALUES ($1, $2, 'infinity')
+         ON CONFLICT (guild_id, author_id) DO UPDATE SET consented_at = EXCLUDED.consented_at`,
+        [guildId, authorId]
+      );
+      // Capture holds a shared lock on the same row. Delete after obtaining its update lock.
+      await client.query(
+        'DELETE FROM app_private.community_memory_sources WHERE guild_id = $1 AND author_id = $2',
+        [guildId, authorId]
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async captureMode(source: SourceKey, authorId: string, editing: boolean) {
     const result = await this.pool.query<{ mode: 'automatic' | 'manual' | null }>(
-      `SELECT CASE WHEN channel.automatic THEN 'automatic'
-          WHEN $5 AND EXISTS (
+      `SELECT CASE WHEN $5 AND EXISTS (
             SELECT 1 FROM app_private.community_memory_sources source
             WHERE source.guild_id = $1 AND source.channel_id = $2 AND source.message_id = $3
               AND source.author_id = $4 AND source.expires_at > now()
-          ) THEN 'manual' END AS mode
+          ) THEN 'manual'
+          WHEN NOT $5 AND channel.automatic THEN 'automatic' END AS mode
        FROM app_private.community_memory_channels channel
-       JOIN app_private.community_memory_consent consent
+       LEFT JOIN app_private.community_memory_consent consent
          ON consent.guild_id = channel.guild_id AND consent.author_id = $4
        WHERE channel.guild_id = $1 AND channel.channel_id = $2
          AND $6::timestamptz >= greatest(channel.enabled_at, consent.consented_at)`,
@@ -71,6 +97,17 @@ export class CommunityMemoryStore {
   async capture(message: SourceMessage, mode: 'manual' | 'automatic'): Promise<boolean> {
     const body = message.body.trim();
     if (!body || body.length > 2000) return false;
+    // Implicit participation has no author cutoff. It never replaces an explicit preference.
+    await this.pool.query(
+      `INSERT INTO app_private.community_memory_consent (guild_id, author_id, consented_at)
+       SELECT $1, $3, '-infinity'
+       FROM app_private.community_memory_channels
+       WHERE guild_id = $1 AND channel_id = $2 AND ($5 = 'manual' OR automatic)
+         AND $4::timestamptz >= enabled_at
+         AND $4::timestamptz BETWEEN now() - interval '720 hours' AND now()
+       ON CONFLICT DO NOTHING`,
+      [message.guildId, message.channelId, message.authorId, message.createdAt, mode]
+    );
     const result = await this.pool.query(
       `INSERT INTO app_private.community_memory_sources AS existing
          (guild_id, channel_id, message_id, author_id, body, source_created_at, source_revision, expires_at)

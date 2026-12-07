@@ -1,8 +1,16 @@
 import { expect, mock, test } from 'bun:test';
-import { ChannelType, PermissionFlagsBits, PermissionsBitField, type Guild } from 'discord.js';
+import {
+  ChannelType,
+  PermissionFlagsBits,
+  PermissionsBitField,
+  type Guild,
+  type ChatInputCommandInteraction
+} from 'discord.js';
+import type { CommunityMemoryStore } from '../../database/community-memory';
 import {
   communityRecallQuery,
-  findCommunitySourceLinks
+  findCommunitySourceLinks,
+  handleCommunityMemoryCommand
 } from '../../services/community-memory-discord';
 
 function fixture() {
@@ -31,7 +39,12 @@ function fixture() {
     id: 'guild',
     channels: { fetch: mock(async () => channel) },
     roles: { fetch: mock(async () => new Map([['guild', {}]])) },
-    members: { fetch: mock(async () => ({})), fetchMe: mock(async () => ({})) }
+    members: {
+      fetch: mock(async () => ({
+        permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild)
+      })),
+      fetchMe: mock(async () => ({}))
+    }
   };
   const search = () =>
     findCommunitySourceLinks(
@@ -41,7 +54,7 @@ function fixture() {
       'reader',
       'release'
     );
-  return { searchSourceIds, fetch, channel, message, search };
+  return { searchSourceIds, fetch, channel, guild, message, search };
 }
 
 test('community search returns only fetched sources still visible after the lookup', async () => {
@@ -89,3 +102,33 @@ test('chat recall requires an explicit, bounded request to this bot', () => {
   expect(communityRecallQuery(`<@${'8'.repeat(18)}> recall: release notes`, bot)).toBeUndefined();
   expect(communityRecallQuery(`<@${bot}> recall: ${'a'.repeat(201)}`, bot)).toBeUndefined();
 });
+
+test.each([
+  [null, 'automatic'],
+  [false, 'manual']
+] as const)(
+  'selecting a public memory channel with automatic=%s uses %s mode',
+  async (automatic, mode) => {
+    const { guild } = fixture();
+    const setChannel = mock(async () => {});
+    const interaction = {
+      guild,
+      user: { id: 'admin' },
+      inCachedGuild: () => true,
+      isMessageContextMenuCommand: () => false,
+      deferReply: async () => {},
+      editReply: async () => {},
+      options: {
+        getSubcommand: () => 'channel',
+        getChannel: () => ({ id: 'channel' }),
+        getBoolean: (name: string) => (name === 'enabled' ? true : automatic)
+      }
+    } as unknown as ChatInputCommandInteraction;
+    await handleCommunityMemoryCommand(
+      interaction,
+      { setChannel } as unknown as CommunityMemoryStore,
+      () => true
+    );
+    expect(setChannel).toHaveBeenCalledWith('guild', 'channel', mode);
+  }
+);

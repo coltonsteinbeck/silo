@@ -8,9 +8,9 @@ Use `/search` for an explicit web search when an administrator enables `AGENT_SE
 
 ## Community memory
 
-Community memory starts disabled. It supports ordinary public server text channels. `/community-memory channel` requires Manage Server permission. Administrators can enable manual saves, optionally enable automatic capture, or disable and clear the channel.
+Community memory is available in public server text channels selected by an administrator. `/community-memory channel` requires Manage Server permission. When enabling a channel, automatic capture and manual saves are on by default. Set `automatic:false` for manual saves only, or disable the channel to clear its saved sources.
 
-Use `/community-memory consent` to opt in for future messages. Withdrawing consent removes your saved community messages in that server. Community sources expire 30 days after they were posted. Private channels, threads, age-restricted channels, attachments, and direct messages are outside the capture scope.
+Members participate by default. Use `/community-memory consent enabled:false` to opt out of future capture and remove your saved community messages in that server. `enabled:true` resumes capture for future eligible messages. Community sources expire 30 days after posting. Capture excludes private channels, threads, age-restricted channels, attachments, and direct messages.
 
 Use **Save to community memory** from a message's context menu. `/community-memory search` returns source links in a private reply. Mention Silo with `recall: <query>` for links from the current channel. Silo checks current source and channel permissions before returning links. Source edits and deletions affect search results.
 
