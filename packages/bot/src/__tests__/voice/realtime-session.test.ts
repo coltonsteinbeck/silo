@@ -25,6 +25,43 @@ function setup(approve = async () => true) {
 }
 
 describe('Realtime GA session', () => {
+  test.each([
+    [undefined, 'gpt-realtime-2.1'],
+    ['  ', 'gpt-realtime-2.1'],
+    ['gpt-realtime', 'gpt-realtime-2.1'],
+    ['gpt-realtime-2025-08-28', 'gpt-realtime-2.1'],
+    ['gpt-realtime-2', 'gpt-realtime-2.1'],
+    ['gpt-realtime-2.1-mini', 'gpt-realtime-2.1-mini'],
+    ['  custom-model+snapshot  ', 'custom-model+snapshot']
+  ] as const)('selects the WebSocket model for configuration %s', (configured, expected) => {
+    const previous = process.env.OPENAI_REALTIME_MODEL;
+    try {
+      if (configured === undefined) delete process.env.OPENAI_REALTIME_MODEL;
+      else process.env.OPENAI_REALTIME_MODEL = configured;
+      const session = new RealtimeSession('fixture', 'user') as any;
+      expect(session.realtimeUrl()).toBe(
+        `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(expected)}`
+      );
+    } finally {
+      if (previous === undefined) delete process.env.OPENAI_REALTIME_MODEL;
+      else process.env.OPENAI_REALTIME_MODEL = previous;
+    }
+  });
+
+  test('traces the model confirmed in the Realtime session update', async () => {
+    const { session, internal, event } = setup();
+    const trace = spyOn(internal, 'traceStage').mockImplementation(() => {});
+    try {
+      event({ type: 'session.updated', session: {} });
+      expect(trace).not.toHaveBeenCalled();
+      event({ type: 'session.updated', session: { model: 'gpt-realtime-2.1' } });
+      expect(trace).toHaveBeenCalledWith('session_ready', { model: 'gpt-realtime-2.1' });
+    } finally {
+      trace.mockRestore();
+      await session.disconnect();
+    }
+  });
+
   test('starts a greeting while the session has no user turn', async () => {
     const session = new RealtimeSession('test', 'user');
     const sendText = mock();
