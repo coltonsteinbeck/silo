@@ -1,6 +1,9 @@
 import { expect, mock, test } from 'bun:test';
 import { ChannelType, PermissionFlagsBits, PermissionsBitField, type Guild } from 'discord.js';
-import { findCommunitySourceLinks } from '../../services/community-memory-discord';
+import {
+  communityRecallQuery,
+  findCommunitySourceLinks
+} from '../../services/community-memory-discord';
 
 function fixture() {
   const authorized = new PermissionsBitField([
@@ -65,4 +68,12 @@ test('community search discards revised sources and consent revoked during looku
     return revoked.message;
   });
   expect(await revoked.search()).toEqual([]);
+});
+
+test('chat recall requires an explicit, bounded request to this bot', () => {
+  const bot = '7'.repeat(18);
+  expect(communityRecallQuery(`<@!${bot}> recall: release notes`, bot)).toBe('release notes');
+  expect(communityRecallQuery(`<@${bot}> Can you recall: release notes?`, bot)).toBeUndefined();
+  expect(communityRecallQuery(`<@${'8'.repeat(18)}> recall: release notes`, bot)).toBeUndefined();
+  expect(communityRecallQuery(`<@${bot}> recall: ${'a'.repeat(201)}`, bot)).toBeUndefined();
 });

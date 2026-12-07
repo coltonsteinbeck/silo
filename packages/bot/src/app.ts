@@ -2,10 +2,12 @@ import { performance } from 'node:perf_hooks';
 import { toLangfuseUsage } from './telemetry/langfuse-usage';
 import {
   Client,
+  ChannelType,
   GatewayIntentBits,
   Events,
   REST,
   MessageFlags,
+  Partials,
   PermissionFlagsBits,
   InteractionReplyOptions,
   ButtonInteraction,
@@ -176,7 +178,11 @@ import { executeCommandWithAnalytics } from './runtime/command-execution';
 import { handleReactionFeedback } from './runtime/reaction-feedback';
 import { CommunityMemoryStore } from './database/community-memory';
 import {
+  captureCommunityMessage,
   communityMemoryCommand,
+  communityRecallQuery,
+  findCommunitySourceLinks,
+  forgetCommunityMessage,
   handleCommunityMemoryCommand,
   saveCommunitySourceCommand
 } from './services/community-memory-discord';
@@ -772,7 +778,8 @@ export async function startBot(): Promise<void> {
       GatewayIntentBits.GuildMembers,
       GatewayIntentBits.GuildVoiceStates,
       GatewayIntentBits.GuildMessageReactions
-    ]
+    ],
+    partials: [Partials.Message]
   });
 
   // Initialize health server
@@ -920,6 +927,26 @@ export async function startBot(): Promise<void> {
       quotaReconciler?.start(commandShutdown.signal);
       providerQuotaJournal?.start(commandShutdown.signal);
       voiceQuotaJournal?.start(commandShutdown.signal);
+      let purgingCommunityMemory = false;
+      const cleanup = setInterval(() => {
+        if (purgingCommunityMemory || !runtimeLease.isHeld() || commandShutdown.signal.aborted)
+          return;
+        purgingCommunityMemory = true;
+        void communityMemory
+          .purgeExpired(reconcileGuildId)
+          .catch(error =>
+            logger.warn('Community memory expiry failed', {
+              errorType: error instanceof Error ? error.name : 'unknown'
+            })
+          )
+          .finally(() => {
+            purgingCommunityMemory = false;
+          });
+      }, 60_000);
+      cleanup.unref();
+      commandShutdown.signal.addEventListener('abort', () => clearInterval(cleanup), {
+        once: true
+      });
     }
 
     if (commandSyncMode !== 'none')
@@ -1299,6 +1326,51 @@ export async function startBot(): Promise<void> {
     );
   });
 
+  const acceptsCommunityEvent = (guildId: string | null) =>
+    runtimeLease.isHeld() && admitsEvent(guildId);
+  const logCommunityEventError = (error: unknown) =>
+    logger.warn('Community memory update failed', {
+      errorType: error instanceof Error ? error.name : 'unknown'
+    });
+  const verifyCommunityEvent = async (guildId: string | null) =>
+    admitsEvent(guildId) && (await runtimeLease.verify()) && acceptsCommunityEvent(guildId);
+
+  client.on(Events.MessageUpdate, async (_prior, message) => {
+    try {
+      if (await verifyCommunityEvent(message.guildId)) {
+        await captureCommunityMessage(communityMemory, message, true, () =>
+          acceptsCommunityEvent(message.guildId)
+        );
+      }
+    } catch (error) {
+      logCommunityEventError(error);
+    }
+  });
+  client.on(Events.MessageDelete, async message => {
+    try {
+      if (await verifyCommunityEvent(message.guildId)) {
+        await forgetCommunityMessage(communityMemory, message, () =>
+          acceptsCommunityEvent(message.guildId)
+        );
+      }
+    } catch (error) {
+      logCommunityEventError(error);
+    }
+  });
+  client.on(Events.MessageBulkDelete, async (messages, channel) => {
+    try {
+      if (await verifyCommunityEvent(channel.guildId)) {
+        for (const message of messages.values()) {
+          await forgetCommunityMessage(communityMemory, message, () =>
+            acceptsCommunityEvent(channel.guildId)
+          );
+        }
+      }
+    } catch (error) {
+      logCommunityEventError(error);
+    }
+  });
+
   // Handle mentions for conversational AI
   client.on(Events.MessageCreate, async message => {
     if (message.author.bot) return;
@@ -1309,6 +1381,11 @@ export async function startBot(): Promise<void> {
       !admitsEvent(message.guildId)
     )
       return;
+    if (message.channel.type === ChannelType.GuildText) {
+      void captureCommunityMessage(communityMemory, message, false, () =>
+        acceptsCommunityEvent(message.guildId)
+      ).catch(logCommunityEventError);
+    }
     const botUserId = client.user?.id;
     if (!botUserId) return;
     if (!(await shouldHandleAssistantMessage(message, botUserId)) || !admitsEvent(message.guildId))
@@ -1353,6 +1430,38 @@ export async function startBot(): Promise<void> {
           '⚠️ Your safety cooldown is temporarily active due to repeated critical policy violations. Please try again in a few minutes.',
         allowedMentions: { repliedUser: false, parse: [] }
       });
+      return;
+    }
+
+    const recall = communityRecallQuery(message.content, botUserId);
+    if (recall && message.inGuild()) {
+      try {
+        const links = await findCommunitySourceLinks(
+          communityMemory,
+          message.guild,
+          message.channelId,
+          message.author.id,
+          recall
+        );
+        if (acceptsCommunityEvent(guildId)) {
+          await message.reply({
+            content: links.length
+              ? links.map(link => `<${link}>`).join('\n')
+              : 'No accessible community sources matched.',
+            allowedMentions: { repliedUser: false, parse: [] }
+          });
+        }
+      } catch (error) {
+        logCommunityEventError(error);
+        if (acceptsCommunityEvent(guildId)) {
+          await message
+            .reply({
+              content: 'Community memory is temporarily unavailable. Please try again later.',
+              allowedMentions: { repliedUser: false, parse: [] }
+            })
+            .catch(() => {});
+        }
+      }
       return;
     }
 

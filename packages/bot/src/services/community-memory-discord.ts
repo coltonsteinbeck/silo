@@ -5,11 +5,14 @@ import {
   InteractionContextType,
   MessageFlags,
   PermissionFlagsBits,
+  SnowflakeUtil,
   SlashCommandBuilder,
   type ChatInputCommandInteraction,
   type Guild,
+  type Message,
   type MessageContextMenuCommandInteraction,
   type MessageMentionOptions,
+  type PartialMessage,
   type TextChannel
 } from 'discord.js';
 import { logger } from '@silo/core';
@@ -34,7 +37,7 @@ export const communityMemoryCommand = new SlashCommandBuilder()
   .addSubcommand(command =>
     command
       .setName('channel')
-      .setDescription('Allow manual saves in a public text channel or clear that channel.')
+      .setDescription('Enable community memory for a public text channel or clear that channel.')
       .addChannelOption(option =>
         option
           .setName('channel')
@@ -44,6 +47,11 @@ export const communityMemoryCommand = new SlashCommandBuilder()
       )
       .addBooleanOption(option =>
         option.setName('enabled').setDescription('Enable manual saves.').setRequired(true)
+      )
+      .addBooleanOption(option =>
+        option
+          .setName('automatic')
+          .setDescription('Also capture future messages from opted-in authors.')
       )
   )
   .addSubcommand(command =>
@@ -93,6 +101,82 @@ async function accessibleChannel(
     return;
   }
   return channel;
+}
+
+async function eligibleText(message: Message<true>): Promise<boolean> {
+  if (
+    message.author.bot ||
+    message.webhookId ||
+    message.attachments.size ||
+    message.stickers.size ||
+    !message.content.trim()
+  )
+    return false;
+  const safety = await evaluateExactFinalDeliveryText(message.content, message.content, {
+    guildId: message.guildId,
+    moderationMode: 'deterministic_only'
+  });
+  return safety?.action !== 'block';
+}
+
+function sourceKey(message: Message<true> | PartialMessage<true>) {
+  return {
+    guildId: message.guildId,
+    channelId: message.channelId,
+    messageId: message.id,
+    createdAt: new Date(SnowflakeUtil.timestampFrom(message.id))
+  };
+}
+
+export async function captureCommunityMessage(
+  store: CommunityMemoryStore,
+  message: Message | PartialMessage,
+  editing: boolean,
+  accepting: () => boolean
+) {
+  if (!message.inGuild() || message.author?.bot || !accepting()) return;
+  if (message.partial && !(await store.channelEnabled(message.guildId, message.channelId))) return;
+  const complete = message.partial ? await message.fetch() : message;
+  const key = sourceKey(complete);
+  const mode = await store.captureMode(key, complete.author.id, editing);
+  if (!mode) return;
+  const channel = await accessibleChannel(complete.guild, complete.channelId, complete.author.id);
+  const fresh = await channel?.messages.fetch({ message: complete.id, force: true, cache: false });
+  if (!accepting()) return;
+  if (!fresh || !(await eligibleText(fresh))) {
+    if (editing && accepting()) await store.forgetSource(key);
+    return;
+  }
+  if (accepting())
+    await store.capture(
+      {
+        ...key,
+        authorId: fresh.author.id,
+        body: fresh.content,
+        revision: fresh.editedAt ?? fresh.createdAt
+      },
+      mode
+    );
+}
+
+export async function forgetCommunityMessage(
+  store: CommunityMemoryStore,
+  message: Message | PartialMessage,
+  accepting: () => boolean
+) {
+  if (message.inGuild() && accepting()) await store.forgetSource(sourceKey(message));
+}
+
+export function communityRecallQuery(
+  content: string,
+  applicationUserId: string
+): string | undefined {
+  if (!/^\d{15,22}$/.test(applicationUserId)) return;
+  return (
+    new RegExp(`^\\s*<@!?${applicationUserId}>\\s+recall:\\s+([^\\n]{1,200})$`, 'i')
+      .exec(content)?.[1]
+      ?.trim() || undefined
+  );
 }
 
 export async function findCommunitySourceLinks(
@@ -156,24 +240,11 @@ export async function handleCommunityMemoryCommand(
         force: true,
         cache: false
       });
-      if (
-        !message ||
-        message.author.bot ||
-        message.webhookId ||
-        message.attachments.size ||
-        message.stickers.size ||
-        !message.content.trim() ||
-        !accepting()
-      ) {
+      if (!message || !accepting() || !(await eligibleText(message))) {
         await reply('This message is not eligible for community memory.');
         return;
       }
-      const safety = await evaluateExactFinalDeliveryText(message.content, message.content, {
-        guildId: guild.id,
-        moderationMode: 'deterministic_only'
-      });
       const saved =
-        safety?.action !== 'block' &&
         accepting() &&
         (await store.capture(
           {
@@ -218,6 +289,7 @@ export async function handleCommunityMemoryCommand(
       }
       const selected = interaction.options.getChannel('channel', true);
       const enabled = interaction.options.getBoolean('enabled', true);
+      const automatic = interaction.options.getBoolean('automatic') === true;
       if (enabled && !(await accessibleChannel(guild, selected.id, interaction.user.id))) {
         await reply(
           'Choose a public, non-age-restricted text channel with message history access.'
@@ -225,10 +297,16 @@ export async function handleCommunityMemoryCommand(
         return;
       }
       if (!accepting()) return;
-      await store.setChannel(guild.id, selected.id, enabled ? 'manual' : 'off');
+      await store.setChannel(
+        guild.id,
+        selected.id,
+        enabled ? (automatic ? 'automatic' : 'manual') : 'off'
+      );
       await reply(
         enabled
-          ? 'Manual community saves are enabled for this channel.'
+          ? automatic
+            ? 'Manual saves and automatic capture for opted-in authors are enabled in this channel.'
+            : 'Manual community saves are enabled for this channel.'
           : 'Community memory was cleared and disabled for this channel.'
       );
       return;

@@ -50,7 +50,10 @@ test.skipIf(!input)(
       );
 
       expect(await store.capture(source, 'automatic')).toBe(false);
+      expect(await store.captureMode(source, authorId, false)).toBeNull();
+      expect(await store.captureMode(source, authorId, true)).toBeNull();
       expect(await store.capture(source, 'manual')).toBe(true);
+      expect(await store.captureMode(source, authorId, true)).toBe('manual');
       expect(await store.capture(source, 'manual')).toBe(false);
       expect((await store.searchSourceIds(guildId, channelId, 'apricot'))[0]?.message_id).toBe(
         source.messageId
@@ -59,6 +62,7 @@ test.skipIf(!input)(
       expect(await store.searchSourceIds(guildId, 'another-channel', 'apricot')).toEqual([]);
 
       await store.setChannel(guildId, channelId, 'automatic');
+      expect(await store.captureMode(source, authorId, false)).toBe('automatic');
       const edit = {
         ...source,
         revision: new Date(createdAt.getTime() + 1000),
@@ -85,7 +89,8 @@ test.skipIf(!input)(
          now() - interval '1 hour')`,
         [guildId, channelId]
       );
-      expect(await store.purgeExpired()).toBe(1);
+      expect(await store.purgeExpired('another-guild')).toBe(0);
+      expect(await store.purgeExpired(guildId)).toBe(1);
       const privileges = await pool.query<{ exposed: boolean }>(`
       SELECT bool_or(has_table_privilege(role.oid, relation.oid, 'SELECT,INSERT,UPDATE,DELETE')
         OR has_any_column_privilege(role.oid, relation.oid, 'SELECT,INSERT,UPDATE')) AS exposed

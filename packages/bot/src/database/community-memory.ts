@@ -42,6 +42,32 @@ export class CommunityMemoryStore {
     );
   }
 
+  async captureMode(source: SourceKey, authorId: string, editing: boolean) {
+    const result = await this.pool.query<{ mode: 'automatic' | 'manual' | null }>(
+      `SELECT CASE WHEN channel.automatic THEN 'automatic'
+          WHEN $5 AND EXISTS (
+            SELECT 1 FROM app_private.community_memory_sources source
+            WHERE source.guild_id = $1 AND source.channel_id = $2 AND source.message_id = $3
+              AND source.author_id = $4 AND source.expires_at > now()
+          ) THEN 'manual' END AS mode
+       FROM app_private.community_memory_channels channel
+       JOIN app_private.community_memory_consent consent
+         ON consent.guild_id = channel.guild_id AND consent.author_id = $4
+       WHERE channel.guild_id = $1 AND channel.channel_id = $2
+         AND $6::timestamptz >= greatest(channel.enabled_at, consent.consented_at)`,
+      [source.guildId, source.channelId, source.messageId, authorId, editing, source.createdAt]
+    );
+    return result.rows[0]?.mode ?? null;
+  }
+
+  async channelEnabled(guildId: string, channelId: string): Promise<boolean> {
+    const result = await this.pool.query(
+      'SELECT 1 FROM app_private.community_memory_channels WHERE guild_id = $1 AND channel_id = $2',
+      [guildId, channelId]
+    );
+    return result.rowCount === 1;
+  }
+
   async capture(message: SourceMessage, mode: 'manual' | 'automatic'): Promise<boolean> {
     const body = message.body.trim();
     if (!body || body.length > 2000) return false;
@@ -104,15 +130,16 @@ export class CommunityMemoryStore {
     return result.rows;
   }
 
-  async purgeExpired(): Promise<number> {
+  async purgeExpired(guildId?: string): Promise<number> {
     const result = await this.pool.query(
       `DELETE FROM app_private.community_memory_sources
        WHERE (guild_id, channel_id, message_id) IN (
          SELECT guild_id, channel_id, message_id
          FROM app_private.community_memory_sources
-         WHERE expires_at <= now() ORDER BY expires_at
+         WHERE expires_at <= now() AND ($1::text IS NULL OR guild_id = $1) ORDER BY expires_at
          LIMIT 250 FOR UPDATE SKIP LOCKED
-       )`
+       )`,
+      [guildId ?? null]
     );
     return result.rowCount ?? 0;
   }

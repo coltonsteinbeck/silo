@@ -87,8 +87,11 @@ export async function runDiscordRegression({
       discord.Events.GuildCreate,
       discord.Events.GuildDelete,
       discord.Events.InteractionCreate,
+      discord.Events.MessageBulkDelete,
       discord.Events.MessageCreate,
+      discord.Events.MessageDelete,
       discord.Events.MessageReactionAdd,
+      discord.Events.MessageUpdate,
       discord.Events.VoiceStateUpdate
     ].sort(),
     'update the regression scenarios when the running app changes its Discord listeners'
