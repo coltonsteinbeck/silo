@@ -27,7 +27,7 @@ The connection string above is for the disposable development database. See
 ### Prerequisites
 
 - Bun 1.4.5 (the validated release runtime)
-- PostgreSQL database (local Docker, Supabase, or any Postgres provider)
+- PostgreSQL with the pgvector extension (included in the Docker database)
 - Discord Bot Token
 
 ### Local Setup with Docker
@@ -204,6 +204,7 @@ For rollout and trace details, see [docs/AGENT_GRAPH.md](docs/AGENT_GRAPH.md).
 
 For the standalone Docker command below, set `SILO_VOICE_QUOTA_DIRECTORY` in
 `.env` to `/var/lib/voice-quota/journal` so the journal uses the mounted volume.
+Set `DATABASE_URL` to your PostgreSQL server and configure TLS for that server.
 
 ```bash
 # Build a release image from a clean, committed checkout
@@ -216,9 +217,13 @@ docker run -d \
   --mount type=volume,source=silo_voice_quota,target=/var/lib/voice-quota \
   --restart unless-stopped \
   silo-bot:latest
+```
 
-# Or run the bot with bundled PostgreSQL
-# Set POSTGRES_PASSWORD in .env before starting.
+For bundled PostgreSQL, set `POSTGRES_PASSWORD` in `.env` before the first start.
+Keep the existing password when reusing a volume. The bot connects to the bundled
+database without TLS over the Compose network, and Compose keeps the database port internal.
+
+```bash
 docker compose -f docker-compose.prod.yml up -d
 ```
 

@@ -5,7 +5,8 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      DATABASE_URL: postgresql://silo@postgres:5432/silo
+      DATABASE_URL: postgresql://silo@postgres:5432/silo?sslmode=disable
+      DB_SSL: 'false'
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       SILO_VOICE_QUOTA_DIRECTORY: /var/lib/voice-quota/journal
     volumes:

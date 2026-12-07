@@ -12,8 +12,31 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolvePostgresTransport } from '../../packages/bot/src/database/postgres';
 
 const sourceRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+test('bundled Compose PostgreSQL uses its internal connection even with inherited TLS options', () => {
+  const compose = Bun.YAML.parse(
+    readFileSync(join(sourceRoot, 'docker-compose.prod.yml'), 'utf8')
+  ) as {
+    services: { bot: { environment: Record<string, string> } };
+  };
+  const environment: Record<string, string> = {
+    DB_SSL: 'true',
+    PGSSLMODE: 'require',
+    ...compose.services.bot.environment
+  };
+  const database = resolvePostgresTransport(
+    environment.DATABASE_URL,
+    environment.DB_SSL === 'true',
+    {
+      PGSSLMODE: environment.PGSSLMODE
+    }
+  );
+  expect(database.ssl).toBe(false);
+  expect(new URL(database.connectionString).hostname).toBe('postgres');
+});
 
 test('release image build sends committed source and excludes ignored files', () => {
   const root = mkdtempSync(join(tmpdir(), 'silo-image-context-'));
