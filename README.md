@@ -343,10 +343,15 @@ Migration safety rules:
 
 ### Commands
 
+Use `/help` in Discord for the registered commands, their subcommands, and message actions. Mention Silo to chat, or use `/search` when web search is configured. [Discord features](docs/DISCORD_FEATURES.md)
+
 #### Memory Management
 
 - `/memory-view [type]` - View stored memories
-- `/memory-set <content> <type>` - Store new memory
+- `/user-memory-set` and `/server-memory-set` - Store personal or server memories
+- `/community-memory enroll-all` - With Manage Server, enroll eligible public text channels in this server
+- `/community-memory channel|search|consent` - Select an individual channel, privately search, or opt out and remove your saved messages
+- **Save to community memory** - Save an eligible message from its Apps menu
 - `/memory-clear [id|type]` - Clear memories
 - Optional `scope` on memory commands: `user` (default) or `server`
 
@@ -357,7 +362,8 @@ Memory scope rules:
 
 #### Media Generation
 
-- `/draw <prompt>` - Generate images with gpt-image-2.5-flare
+- `/draw` - Generate or edit an image
+- `/video` - Generate video
 
 #### Voice
 
@@ -415,7 +421,6 @@ Usage limits reset at midnight UTC:
 
 ### Planned Features
 
-- Web search integration
 - Custom user commands (with security sandbox)
 - Enhanced memory: stats, updates, server-wide memories
 - RAG memory with vector search
