@@ -663,12 +663,13 @@ test('verified search keeps plain link labels and matches complete parenthesized
   const url = 'https://example.org/wiki/Model_(series_(2026))';
   const content = await formatVerified({
     ...answer,
-    content: `Read [the advisory](https://other.example/notice).\nSee [Model](${url}).\nDetails: ${url}\nAvoid [old docs](${url}extra).`,
+    content: `Read [the advisory](https://other.example/notice).\nSee [Model](${url}).\nDetails: ${url}\nWrapped (${url}).\nAvoid [old docs](${url}extra).`,
     citations: [{ url }]
   });
   expect(content).toContain('Read the advisory.');
   expect(content).toContain('See Model (source 1).');
   expect(content).toContain('Details: (source 1)');
+  expect(content).toContain('Wrapped ((source 1)).');
   expect(content).toContain('Avoid old docs.');
   expect(content?.match(/https:\/\//g)).toHaveLength(1);
 });

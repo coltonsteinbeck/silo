@@ -481,10 +481,18 @@ class GuildManager {
    * Handle guild leave/kick
    */
   async handleGuildLeave(guildId: string): Promise<void> {
-    await this.query(`SELECT deactivate_guild($1, 'left')`, [guildId]);
-
-    // Remove from waitlist if present
-    await this.query(`DELETE FROM guild_waitlist WHERE guild_id = $1`, [guildId]);
+    await this.withAdmissionTransaction('hosted', async client => {
+      await client.query("SELECT deactivate_guild($1, 'left')", [guildId]);
+      const removed = await client.query('DELETE FROM guild_waitlist WHERE guild_id=$1', [guildId]);
+      if (removed.rowCount) {
+        await client.query(
+          `DELETE FROM app_private.community_memory_consent WHERE guild_id=$1
+           AND NOT EXISTS (SELECT FROM guild_registry WHERE guild_id=$1)
+           AND NOT EXISTS (SELECT FROM app_private.community_memory_channels WHERE guild_id=$1)`,
+          [guildId]
+        );
+      }
+    });
 
     // Try to promote next from waitlist
     await this.promoteFromWaitlist();

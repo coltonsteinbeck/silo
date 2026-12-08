@@ -218,6 +218,19 @@ test.each([
   expect(capture).toHaveBeenCalledTimes(eligible ? 1 : 0);
 });
 
+test('automatic capture stops when all slots are busy and resumes after completion', async () => {
+  const queue = new CommunityCaptureQueue();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const pending = Array.from({ length: 32 }, (_, i) => queue.run(String(i), () => gate));
+  expect(queue.canStart('extra')).toBe(false);
+  release();
+  await Promise.all(pending);
+  expect(queue.canStart('extra')).toBe(true);
+});
+
 test('an edit waits for the initial capture of its message only', async () => {
   const queue = new CommunityCaptureQueue();
   const events: string[] = [];

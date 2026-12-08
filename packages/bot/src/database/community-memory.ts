@@ -55,6 +55,7 @@ export class CommunityMemoryStore {
       await client.query(
         `INSERT INTO app_private.community_memory_consent (guild_id, author_id, consented_at)
          SELECT $1, $2, 'infinity'::timestamptz WHERE ${present}
+           OR EXISTS (SELECT FROM public.guild_waitlist WHERE guild_id=$1 AND status <> 'joined' FOR KEY SHARE)
          ON CONFLICT (guild_id, author_id) DO UPDATE SET consented_at = EXCLUDED.consented_at`,
         [guildId, authorId]
       );

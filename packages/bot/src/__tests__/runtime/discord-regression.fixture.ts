@@ -548,6 +548,18 @@ export async function runDiscordRegression({
     assert(outageResponse);
     assert.notEqual(outageResponse.content, 'The chain transfers power.');
     assert.deepEqual(outageResponse.allowedMentions, { repliedUser: false, parse: [] });
+    // The normal fixture admits its per-user burst. The development exemption admits every recall.
+    const recallClaims = claims.size;
+    for (let i = 0; i < 12; i++) {
+      sdkIngress.handle({
+        ...packet,
+        id: syntheticDiscordId(300 + i),
+        author: { ...alice, id: syntheticDiscordId(500) },
+        content: `<@${appId}> recall: test`
+      });
+      await Promise.all(pending);
+    }
+    assert.equal(claims.size - recallClaims, searchEnabled ? 12 : 10);
   } finally {
     await sdk.destroy();
   }

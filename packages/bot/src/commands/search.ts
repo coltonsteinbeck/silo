@@ -41,7 +41,10 @@ function searchProse(content: string, sources: string[]): string {
           }
         )
         .replace(/<?(https?:\/\/[^\s<>[\]]+)>?/gi, (_match, destination: string) => {
-          const target = destination.replace(/[.,;!?]+$/, '');
+          let target = destination.replace(/[.,;!?]+$/, '');
+          const surplus = (target.match(/\)/g)?.length ?? 0) - (target.match(/\(/g)?.length ?? 0);
+          const trailing = target.match(/\)+$/)?.[0].length ?? 0;
+          if (surplus > 0 && trailing) target = target.slice(0, -Math.min(surplus, trailing));
           const position = reference(target);
           return position ? `(source ${position})${destination.slice(target.length)}` : '';
         })

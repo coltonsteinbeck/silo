@@ -756,6 +756,15 @@ export async function startBot(): Promise<void> {
   });
 
   // Create commands
+  const devGuild =
+    config.app.environment === 'development' &&
+    process.env.NODE_ENV === 'development' &&
+    detectEnvironment() === 'development' &&
+    commandSyncMode !== 'none'
+      ? config.discord.guildId
+      : undefined;
+  const cooldownExemptGuild =
+    devGuild && (await adminDb.isGuildExempt(devGuild)).rateLimitExempt ? devGuild : undefined;
   const commandLimiter = new RateLimiter(config.rateLimits.commandsPerUser);
   const assistantAdmission = new AssistantAdmission(
     config.rateLimits.commandsPerUser,
@@ -1045,7 +1054,10 @@ export async function startBot(): Promise<void> {
       if (!withdrawing) return;
     }
     if (interaction.isChatInputCommand() || interaction.isMessageContextMenuCommand()) {
-      if (!commandLimiter.check(interaction.user.id).allowed) {
+      if (
+        interaction.guildId !== cooldownExemptGuild &&
+        !commandLimiter.check(interaction.user.id).allowed
+      ) {
         await interaction.reply({
           content: 'Command limit reached. Please try again in a minute.',
           flags: MessageFlags.Ephemeral
@@ -1054,6 +1066,7 @@ export async function startBot(): Promise<void> {
       }
       if (
         interaction.guildId &&
+        interaction.guildId !== cooldownExemptGuild &&
         !assistantAdmission.allowCommand(interaction.commandName, interaction.guildId)
       ) {
         await interaction.reply({
@@ -1411,6 +1424,10 @@ export async function startBot(): Promise<void> {
     admitsEvent(guildId) && (await runtimeLease.verify()) && acceptsCommunityEvent(guildId);
 
   const captures = new CommunityCaptureQueue();
+  const captureAdmission = new AssistantAdmission(
+    config.rateLimits.commandsPerUser,
+    config.rateLimits.aiRequestsPerGuild
+  );
   client.on(Events.MessageUpdate, (_prior, message) => {
     if (!admitsEvent(message.guildId)) return;
     void captures
@@ -1442,8 +1459,21 @@ export async function startBot(): Promise<void> {
     if (!botUserId || !admitsEvent(message.guildId)) return;
     if (!(await guildManager.admitsGuild(message.guildId))) return;
     const recall = communityRecallQuery(message.content, botUserId);
+    if (
+      recall &&
+      message.guildId !== cooldownExemptGuild &&
+      !assistantAdmission.allowMessage(message.author.id, message.guildId)
+    )
+      return;
     const admitted = verifyCommunityEvent(message.guildId);
-    if (!recall && message.channel.type === ChannelType.GuildText) {
+    if (
+      !recall &&
+      message.channel.type === ChannelType.GuildText &&
+      message.content.length <= 2000 &&
+      !message.attachments.size &&
+      captures.canStart(message.id) &&
+      captureAdmission.allowMessage(`${message.guildId}:${message.author.id}`, message.guildId)
+    ) {
       void captures
         .run(message.id, async () => {
           if (await admitted)
@@ -1499,6 +1529,12 @@ export async function startBot(): Promise<void> {
       return;
     }
 
+    if (
+      !recall &&
+      guildId !== cooldownExemptGuild &&
+      !assistantAdmission.allowMessage(message.author.id, guildId)
+    )
+      return;
     recordGuildActivity(guildId);
     if (recall && message.inGuild()) {
       try {
@@ -1531,7 +1567,6 @@ export async function startBot(): Promise<void> {
       return;
     }
 
-    if (!assistantAdmission.allowMessage(message.author.id, guildId)) return;
     let requestQuota: AuxiliaryQuota | undefined;
     const withMentionTrace: typeof withLangfuseRootTrace = (options, fn) =>
       withGuardrailQuota(

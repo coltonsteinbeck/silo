@@ -248,6 +248,8 @@ test.skipIf(!databaseUrl)(
         expired.guildId
       ]);
       expect(await manager.registerGuild(expired, 'hosted', true)).toBe(false);
+      const memory = new CommunityMemoryStore(pool);
+      for (const guild of [a, b]) await memory.setConsent(guild.guildId, 'waiting-member', false);
       const results = await Promise.all([
         manager.registerGuild(a, 'hosted', true),
         manager.registerGuild(b, 'hosted', true)
@@ -262,6 +264,27 @@ test.skipIf(!databaseUrl)(
         (await pool.query('SELECT status FROM guild_waitlist WHERE guild_id=$1', [waiting.guildId]))
           .rows[0].status
       ).toBe('notified');
+      await memory.setChannel(joined.guildId, 'channel', 'automatic');
+      const mode = await new CommunityMemoryStore(pool).captureMode(
+        {
+          guildId: joined.guildId,
+          channelId: 'channel',
+          messageId: 'sample',
+          createdAt: new Date(Date.now() + 1000)
+        },
+        'waiting-member',
+        false
+      );
+      expect(mode).toBeNull();
+      await manager.handleGuildLeave(waiting.guildId);
+      expect(
+        (
+          await pool.query(
+            "SELECT guild_id FROM app_private.community_memory_consent WHERE guild_id=ANY($1::text[]) AND consented_at='infinity'",
+            [[a.guildId, b.guildId]]
+          )
+        ).rows
+      ).toEqual([{ guild_id: joined.guildId }]);
     } finally {
       config.mockRestore();
       const ids = guilds.map(g => g.guildId);

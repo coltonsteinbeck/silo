@@ -142,6 +142,11 @@ function sourceKey(message: Message<true> | PartialMessage<true>) {
 export class CommunityCaptureQueue {
   private readonly pending = new Map<string, Promise<void>>();
 
+  // At most 32 new 2,000-character messages in flight. Edits still invalidate stored revisions.
+  canStart(messageId: string) {
+    return this.pending.size < 32 && !this.pending.has(messageId);
+  }
+
   run(messageId: string, capture: () => Promise<void>) {
     const prior = this.pending.get(messageId);
     const next = (prior ?? Promise.resolve()).then(capture, capture);

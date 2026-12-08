@@ -266,6 +266,10 @@ if (regression) {
   }));
   mock.module(source('database/admin-adapter.ts'), () => ({
     AdminAdapter: class {
+      async isGuildExempt(id: string) {
+        assert.equal(id, guildId);
+        return { rateLimitExempt: searchEnabled, quotaExempt: searchEnabled };
+      }
       async getVoiceQuotaDatabaseId() {
         return 'fixture-database-identity';
       }
