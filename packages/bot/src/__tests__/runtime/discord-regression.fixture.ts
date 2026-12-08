@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import type { EventEmitter } from 'node:events';
 import { access } from 'node:fs/promises';
+import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import type { AnalyticsEvent, TextGenerationResponse } from '@silo/core';
 import type * as Discord from 'discord.js';
 
@@ -574,7 +575,7 @@ export async function runDiscordRegression({
           mentions: []
         });
         await Promise.all(pending);
-        await new Promise<void>(resolve => setImmediate(resolve));
+        await yieldToEvents();
       }
       assert.equal(
         eligibility.mock.calls.length,
