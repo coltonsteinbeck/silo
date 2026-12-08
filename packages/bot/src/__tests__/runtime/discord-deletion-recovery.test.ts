@@ -1,9 +1,22 @@
-import { expect, mock, test } from 'bun:test';
-import { DiscordDeletionRecovery } from '../../runtime/discord-deletion-recovery';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, expect, mock, test } from 'bun:test';
+import {
+  DiscordDeletionRecovery,
+  openDeletionJournal
+} from '../../runtime/discord-deletion-recovery';
 
 const ids = ['1', '2', '3'].map(digit => digit.repeat(18));
 
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+});
+
 function fixture() {
+  const directory = mkdtempSync(join(tmpdir(), 'silo-deletion-test-'));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const persisted = new Map<
     string,
     {
@@ -47,9 +60,8 @@ function fixture() {
     persisted.get(messageId)!.community_pending = false;
   });
   const report = mock(() => {});
-  const discard = mock((_reason: string, _count: number) => {});
-  const worker = () =>
-    new DiscordDeletionRecovery(
+  const worker = (app = 'app', database = 'db', verify = async () => held) => {
+    const instance = new DiscordDeletionRecovery(
       {
         stageDiscordMessageDeletions: stage,
         listPendingDiscordMessageDeletions: list,
@@ -57,10 +69,13 @@ function fixture() {
       },
       { forgetSource: community },
       guild => held && guild === 'guild',
-      async () => held,
+      verify,
       report,
-      discard
+      openDeletionJournal(app, database, directory)
     );
+    cleanups.push(() => instance.stop());
+    return instance;
+  };
   return {
     worker,
     persisted,
@@ -73,7 +88,7 @@ function fixture() {
     conversation,
     community,
     report,
-    discard
+    directory
   };
 }
 
@@ -117,12 +132,13 @@ test('holds identifiers when PostgreSQL cannot stage them and recovers after the
   await worker.deleteMessages('guild', 'channel', [ids[0]!]);
   expect(f.conversation).not.toHaveBeenCalled();
   expect(f.community).not.toHaveBeenCalled();
+  worker.stop();
   f.failures.clear();
-  await worker.reconcile('guild');
+  await f.worker().reconcile('guild');
   expect(f.stage).toHaveBeenCalledTimes(2);
   expect(f.conversation).toHaveBeenCalledTimes(1);
   expect(f.community).toHaveBeenCalledTimes(1);
-  expect(f.discard).not.toHaveBeenCalled();
+  expect(f.report).toHaveBeenCalledTimes(1);
 });
 
 test('stops further bulk writes on lease loss and leaves durable work for reconciliation', async () => {
@@ -136,21 +152,35 @@ test('stops further bulk writes on lease loss and leaves durable work for reconc
   expect(f.persisted.get(ids[1]!)).toMatchObject({ community_pending: true });
 });
 
-test('bounds undurable work and counts overflow and shutdown losses', async () => {
+test('scopes durable work by application, database and guild before replay', async () => {
   const f = fixture();
-  f.failures.add('stage');
-  const worker = f.worker();
-  await worker.deleteMessages('other guild', 'channel', [ids[0]!]);
+  const first = f.worker('app', 'db', async () => false);
+  await first.deleteMessages('other guild', 'channel', ids);
+  await first.deleteMessages('guild', 'channel', ids);
+  first.stop();
   expect(f.stage).not.toHaveBeenCalled();
-  await worker.deleteMessages(
-    'guild',
-    'channel',
-    Array.from({ length: 1001 }, (_, index) => String(index))
-  );
-  expect(f.discard.mock.calls).toEqual([['capacity', 1]]);
+  await f.worker('other-app').reconcile();
+  await f.worker('app', 'other-db').reconcile();
+  const second = f.worker();
+  await second.reconcile('other guild');
+  expect(f.stage).not.toHaveBeenCalled();
+  await second.reconcile('guild');
+  expect(new Set(f.persisted.keys())).toEqual(new Set(ids));
+  expect(f.stage).toHaveBeenCalledTimes(ids.length);
+  await second.reconcile();
+  expect(f.stage).toHaveBeenCalledTimes(ids.length);
+});
+
+test('pages the disk queue beyond the old memory limit and deduplicates redelivery', async () => {
+  const f = fixture();
+  const worker = f.worker('app', 'db', async () => false);
+  const messages = Array.from({ length: 1001 }, (_, i) => String(100000 + i));
+  await worker.deleteMessages('guild', 'channel', messages);
+  await worker.deleteMessages('guild', 'channel', messages);
   worker.stop();
-  expect(f.discard.mock.calls).toEqual([
-    ['capacity', 1],
-    ['shutdown', 1000]
-  ]);
+  const replay = f.worker();
+  for (let page = 0; page < 11; page++) await replay.reconcile('guild');
+  expect(f.stage).toHaveBeenCalledTimes(messages.length);
+  expect(f.persisted.size).toBe(messages.length);
+  expect(statSync(f.directory).mode & 0o077).toBe(0);
 });

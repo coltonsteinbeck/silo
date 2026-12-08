@@ -34,13 +34,13 @@ function searchProse(content: string, sources: string[]): string {
       const plain = line
         .normalize('NFKC')
         .replace(
-          /!?\[([^[\]\n]{1,256})\]\(<?(https?:\/\/[^\s<>()]+)>?\)/gi,
+          /!?\[([^[\]\n]{1,256})\]\(<?(https?:\/\/[^\s<>[\]]+)>?\)/gi,
           (_match, label: string, destination: string) => {
             const position = reference(destination);
-            return position ? `${label} (source ${position})` : '';
+            return position ? `${label} (source ${position})` : label;
           }
         )
-        .replace(/<?(https?:\/\/[^\s<>()[\]]+)>?/gi, (_match, destination: string) => {
+        .replace(/<?(https?:\/\/[^\s<>[\]]+)>?/gi, (_match, destination: string) => {
           const target = destination.replace(/[.,;!?]+$/, '');
           const position = reference(target);
           return position ? `(source ${position})${destination.slice(target.length)}` : '';
@@ -205,7 +205,8 @@ export class SearchCommand {
           const primary =
             this.registry.getWebSearchProvider('openai') ||
             this.registry.getWebSearchProvider('xai');
-          if (!runtime.searchEnabled || !primary) return;
+          if (!runtime.searchEnabled || !primary || !this.urlPolicy?.safeBrowsingApiKey?.trim())
+            return;
           const query = interaction.options.getString('query', true).trim();
           if (!query || query.length > 2000) {
             deliveryAttempted = true;

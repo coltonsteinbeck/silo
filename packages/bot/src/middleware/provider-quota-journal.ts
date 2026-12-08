@@ -1,12 +1,10 @@
 import { performance } from 'node:perf_hooks';
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { logger } from '@silo/core';
 import type { AdminAdapter } from '../database/admin-adapter';
 import {
   isRetryableQuotaJournalError,
+  localJournalPath,
   openLocalQuotaJournal,
   retryQuotaJournalWrites,
   type ScopedQuotaJournalReplay
@@ -62,18 +60,18 @@ export class ProviderQuotaJournal {
     >,
     private readonly applicationId: string,
     private readonly databaseId: () => Promise<string>,
-    private readonly directory = process.env.SILO_VOICE_QUOTA_DIRECTORY ??
-      join(homedir(), '.local', 'state', 'silo', 'voice-quota'),
+    private readonly directory?: string,
     private readonly replayScope?: ScopedQuotaJournalReplay
   ) {}
 
   private async resolvePath(): Promise<string> {
     if (!this.path) {
-      const namespace = createHash('sha256')
-        .update(JSON.stringify([this.applicationId, await this.databaseId()]))
-        .digest('hex');
-      // Keep the existing file name so pending rejections are replayed after upgrade.
-      this.path = join(this.directory, `image-rejections-${namespace}.sqlite`);
+      this.path = localJournalPath(
+        this.applicationId,
+        await this.databaseId(),
+        'image-rejections-',
+        this.directory
+      );
     }
     return this.path;
   }

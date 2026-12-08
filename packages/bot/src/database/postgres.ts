@@ -1171,7 +1171,8 @@ export class PostgresAdapter implements DatabaseAdapter {
     await this.pool.query(
       `WITH expired_deletions AS (
         DELETE FROM app_private.conversation_message_deletions
-        WHERE ($1::text IS NULL OR guild_id = $1) AND deleted_at < clock_timestamp() - INTERVAL '24 hours'
+        WHERE ($1::text IS NULL OR guild_id = $1) AND NOT (conversation_pending OR community_pending)
+          AND deleted_at < clock_timestamp() - INTERVAL '24 hours'
        ) DELETE FROM assistant_message_ingress
          WHERE ($1::text IS NULL OR guild_id = $1) AND created_at < NOW() - INTERVAL '90 days'`,
       [guildId ?? null]
@@ -1494,7 +1495,6 @@ export class PostgresAdapter implements DatabaseAdapter {
       `SELECT guild_id, channel_id, message_id, conversation_pending, community_pending
        FROM app_private.conversation_message_deletions
        WHERE (conversation_pending OR community_pending)
-         AND deleted_at >= clock_timestamp() - INTERVAL '24 hours'
          AND ($1::text IS NULL OR guild_id = $1)
          AND (guild_id, channel_id, message_id) > ($2, $3, $4)
        ORDER BY guild_id, channel_id, message_id LIMIT 100`,
@@ -1527,12 +1527,21 @@ export class PostgresAdapter implements DatabaseAdapter {
         ? Math.trunc(query.maxAgeMs)
         : 30 * 60 * 1000;
     const maxAgeMs = Math.min(Math.max(requestedMaxAgeMs, 60_000), 86_400_000);
+    const visibleSource = `NOT EXISTS (SELECT FROM app_private.conversation_message_deletions d
+      WHERE d.guild_id = message.guild_id AND d.channel_id = message.channel_id
+        AND d.message_id = message.discord_message_id)`;
+    // Replies fetch references from Discord. Stored quotations can outlive an edit or deletion.
+    const promptMessage = (row: ConversationMessageRow) => ({
+      ...this.mapConversationMessageRow(row),
+      referencedContent: null
+    });
     if (query.replyToMessageId) {
       const replyResult = await this.pool.query<ReplyPromptContextRow>(
         `WITH RECURSIVE eligible_turns AS (
            SELECT turn_id
-           FROM conversation_messages
+           FROM conversation_messages message
            WHERE guild_id = $2
+             AND ${visibleSource}
              AND channel_id = $3
              AND prompt_hash = $4
              AND prompt_eligible = TRUE
@@ -1647,7 +1656,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       const exclusionReason =
         firstReplyRow?.reply_ancestor_exclusion_reason || 'reply_ancestor_ineligible';
       return {
-        messages: replyResult.rows.map(row => this.mapConversationMessageRow(row)),
+        messages: replyResult.rows.map(promptMessage),
         scope: 'reply_chain',
         selectedTurnCount: turnIds.size,
         excludedTurnCount,
@@ -1660,6 +1669,7 @@ export class PostgresAdapter implements DatabaseAdapter {
          SELECT message.*
          FROM conversation_messages message
          WHERE message.guild_id = $1
+           AND ${visibleSource}
            AND message.channel_id = $2
            AND message.prompt_hash = $3
            AND message.requester_user_id = $4
@@ -1776,7 +1786,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     const rows = this.parseConversationMessageRows(aggregate?.messages);
     const selectedTurnCount = Math.max(0, Number(aggregate?.selected_turn_count) || 0);
     return {
-      messages: rows.map(row => this.mapConversationMessageRow(row)),
+      messages: rows.map(promptMessage),
       scope: selectedTurnCount > 0 ? 'same_user' : 'none',
       selectedTurnCount,
       excludedTurnCount: Math.max(0, Number(aggregate?.excluded_turn_count) || 0),

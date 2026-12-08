@@ -98,6 +98,17 @@ describe('url-context', () => {
     expect(result.block).toContain('Hello from URL context');
   });
 
+  test('keeps title metadata inside the screened excerpt', async () => {
+    const html = `<p>${'ordinary text '.repeat(10)}</p><title>Late heading</title>`;
+    spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(html, { headers: { 'content-type': 'text/html' } })
+    );
+    const result = await fetchUrlContextBlock('https://example.com', { maxCharsPerUrl: 80 });
+    expect(result.items[0]?.title).toBeNull();
+    expect(result.block).toContain('ordinary text');
+    expect(result.block).not.toContain('Late heading');
+  });
+
   test('skips private URLs to avoid internal-network fetches', async () => {
     const fetchSpy = mock(async () => {
       throw new Error('should not fetch');

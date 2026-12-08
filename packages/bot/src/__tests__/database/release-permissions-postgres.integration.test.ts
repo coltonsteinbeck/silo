@@ -1,5 +1,12 @@
 import { expect, spyOn, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  DiscordDeletionRecovery,
+  openDeletionJournal
+} from '../../runtime/discord-deletion-recovery';
 import { networkInterfaces } from 'node:os';
 import { Pool } from 'pg';
 import { SnowflakeUtil, type Client, type Guild } from 'discord.js';
@@ -485,6 +492,15 @@ test.skipIf(!databaseUrl)(
           ).rows
         ).toEqual([{ guild_id: recovered }]);
       }
+      const memory = new CommunityMemoryStore(pool);
+      await memory.setConsent(due, 'former-member', false);
+      expect(
+        (
+          await pool.query('SELECT 1 FROM app_private.community_memory_consent WHERE guild_id=$1', [
+            due
+          ])
+        ).rowCount
+      ).toBe(0);
       expect(await deletion).toEqual({ deleted: 1, failed: 0 });
       expect(await manager.admitsGuild(recovered)).toBe(true);
       expect(
@@ -567,6 +583,32 @@ test.skipIf(!databaseUrl)(
       });
       await writer.storeConversationTurn(original);
       await writer.storeConversationTurn(reply);
+      const unrelated = turn(randomUUID());
+      await writer.storeConversationTurn(unrelated);
+      const scope = {
+        guildId: guild,
+        channelId: channel,
+        promptHash: 'fixture',
+        requesterUserId: 'requester'
+      };
+      expect(
+        (await writer.getPromptContext(scope)).messages.some(row => row.turnId === original.turnId)
+      ).toBe(true);
+      await remover.stageDiscordMessageDeletions(guild, channel, [
+        original.userMessage.discordMessageId
+      ]);
+      for (const selection of [
+        scope,
+        { ...scope, replyToMessageId: original.assistantMessage.discordMessageId },
+        { ...scope, replyToMessageId: reply.assistantMessage.discordMessageId }
+      ]) {
+        const { messages } = await writer.getPromptContext(selection);
+        expect(messages.some(row => row.turnId === original.turnId)).toBe(false);
+        expect(messages.some(row => row.referencedContent === 'copied fixture')).toBe(false);
+      }
+      expect(
+        (await writer.getPromptContext(scope)).messages.some(row => row.turnId === unrelated.turnId)
+      ).toBe(true);
       await remover.forgetConversationMessages(guild, channel, [
         original.userMessage.discordMessageId
       ]);
@@ -579,6 +621,12 @@ test.skipIf(!databaseUrl)(
         ).rows
       ).toEqual([{ referenced_content: null }]);
       expect(await writer.storeConversationTurn({ ...reply, turnId: randomUUID() })).toEqual([]);
+      await new CommunityMemoryStore(pool).forgetSource({
+        guildId: guild,
+        channelId: channel,
+        messageId: original.userMessage.discordMessageId,
+        createdAt: new Date()
+      });
       const legacy = turn(SnowflakeUtil.generate().toString()).userMessage;
       expect((await writer.storeConversationMessage(legacy)).discordMessageId).toBe(
         legacy.discordMessageId
@@ -691,6 +739,12 @@ test.skipIf(!databaseUrl)(
       await remover.forgetConversationMessages(guild, channel, [first]);
       await community.forgetSource(source(second));
 
+      await pool.query(
+        "UPDATE app_private.conversation_message_deletions SET deleted_at=now()-interval '2 days' WHERE guild_id=$1",
+        [guild]
+      );
+      await remover.cleanupAssistantMessageIngress(guild);
+      await remover.forgetConversationMessages(guild, channel, [randomUUID()]);
       const pending = await restarted.listPendingDiscordMessageDeletions(guild);
       expect(
         pending.map(row => [row.message_id, row.conversation_pending, row.community_pending])
@@ -728,6 +782,139 @@ test.skipIf(!databaseUrl)(
         [[guild, otherGuild]]
       );
       await Promise.all([remover.disconnect(), restarted.disconnect(), pool.end()]);
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'documented permanent memory uninstall permits a later guild purge',
+  async () => {
+    const instructions = await Bun.file(
+      new URL('../../../../../docs/DISCORD_FEATURES.md', import.meta.url)
+    ).text();
+    const sql = instructions
+      .split('For a permanent uninstall,')[1]
+      ?.match(/```sql\n([\s\S]*?)\n```/)?.[1];
+    expect(sql).toBeDefined();
+    const pool = openPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const id = randomUUID();
+      await client.query(
+        "INSERT INTO guild_registry (guild_id,guild_name,owner_id) VALUES ($1,'fixture','owner')",
+        [id]
+      );
+      await client.query(sql!);
+      expect(
+        (await client.query('DELETE FROM guild_registry WHERE guild_id=$1', [id])).rowCount
+      ).toBe(1);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'replays a deletion after PostgreSQL loss and abrupt process death',
+  async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'silo-deletion-crash-'));
+    const guild = randomUUID(),
+      channel = randomUUID(),
+      message = SnowflakeUtil.generate().toString();
+    const pool = openPool();
+    const adapter = new PostgresAdapter(databaseUrl!);
+    const dbId = await new AdminAdapter(pool).getVoiceQuotaDatabaseId();
+    const community = new CommunityMemoryStore(pool);
+    const source = new URL('../../runtime/discord-deletion-recovery.ts', import.meta.url).href;
+    const recovery = new DiscordDeletionRecovery(
+      adapter,
+      community,
+      id => id === guild,
+      async () => true,
+      error => {
+        throw error;
+      },
+      openDeletionJournal('fixture', dbId, directory)
+    );
+    try {
+      await community.setChannel(guild, channel, 'automatic');
+      await community.setConsent(guild, 'fixture-author', true);
+      await pool.query(
+        `INSERT INTO app_private.community_memory_sources
+      (guild_id,channel_id,message_id,author_id,body,source_created_at,source_revision,expires_at)
+      VALUES ($1,$2,$3,'fixture-author','stored fixture',now(),now(),now()+interval '30 days')`,
+        [guild, channel, message]
+      );
+      const child = Bun.spawnSync(
+        [
+          process.execPath,
+          '--no-env-file',
+          '-e',
+          `
+      import { DiscordDeletionRecovery, openDeletionJournal } from ${JSON.stringify(source)};
+      import { Pool } from 'pg';
+      const [dir, db, guild, channel, id] = process.argv.slice(1);
+      const offline = new Pool({host:dir, connectionTimeoutMillis:1000});
+      let unavailable = false;
+      const worker = new DiscordDeletionRecovery({}, {}, () => true,
+        async () => { await offline.query('SELECT 1'); return true; },
+        error => { unavailable = error.code === 'ENOENT'; }, openDeletionJournal('fixture', db, dir));
+      await worker.deleteMessages(guild, channel, [id]);
+      if (!unavailable) process.exit(1);
+      process.kill(process.pid, 'SIGKILL');
+    `,
+          directory,
+          dbId,
+          guild,
+          channel,
+          message
+        ],
+        {
+          cwd: new URL('../../../', import.meta.url).pathname,
+          env: { PATH: process.env.PATH },
+          stdout: 'pipe',
+          stderr: 'pipe',
+          timeout: 10000
+        }
+      );
+      expect(child.signalCode, child.stderr.toString()).toBe('SIGKILL');
+      await recovery.reconcile(guild);
+      expect(
+        (
+          await pool.query(
+            'SELECT body FROM app_private.community_memory_sources WHERE guild_id=$1',
+            [guild]
+          )
+        ).rows
+      ).toEqual([{ body: null }]);
+      expect(
+        (
+          await pool.query(
+            'SELECT conversation_pending, community_pending FROM app_private.conversation_message_deletions WHERE guild_id=$1',
+            [guild]
+          )
+        ).rows
+      ).toEqual([{ conversation_pending: false, community_pending: false }]);
+      const journal = openDeletionJournal('fixture', dbId, directory);
+      try {
+        expect(journal.query('SELECT * FROM pending').all()).toEqual([]);
+      } finally {
+        journal.close();
+      }
+    } finally {
+      recovery.stop();
+      await community.setChannel(guild, channel, 'off');
+      await pool.query('DELETE FROM app_private.community_memory_consent WHERE guild_id=$1', [
+        guild
+      ]);
+      await pool.query('DELETE FROM app_private.conversation_message_deletions WHERE guild_id=$1', [
+        guild
+      ]);
+      await Promise.all([pool.end(), adapter.disconnect()]);
+      rmSync(directory, { recursive: true, force: true });
     }
   }
 );

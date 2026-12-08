@@ -289,9 +289,7 @@ async function checkSafeBrowsing(
   timeoutMs: number,
   signal?: AbortSignal
 ): Promise<boolean | null> {
-  if (!apiKey) {
-    return false;
-  }
+  if (!apiKey) return null;
 
   const deadline = AbortSignal.timeout(Math.min(timeoutMs, 1500));
   try {
@@ -379,7 +377,7 @@ export async function screenExternalUrl(
     return { allowed: false, reason: 'suspicious_url_target', domain };
   }
 
-  if (policy.safeBrowsingApiKey) {
+  if (policy.safeBrowsingApiKey || options.requireSafeBrowsingVerdict) {
     const malicious = await checkSafeBrowsing(
       parsed.toString(),
       policy.safeBrowsingApiKey,
@@ -516,53 +514,9 @@ async function fetchUrlItem(
     const raw = (await readBoundedResponseBody(response, 1_000_000)).toString('utf8');
     const trimmedRaw = raw.slice(0, Math.max(300, maxCharsPerUrl * 2));
 
-    if (contentType.includes('text/html')) {
-      const parsedHtml = htmlToText(trimmedRaw);
-      const excerpt = sanitizeExcerpt(parsedHtml.text.slice(0, maxCharsPerUrl));
-      if (!excerpt) {
-        await emitSecurityEvent(
-          {
-            url,
-            domain: screening.domain,
-            action: 'skipped',
-            reason: 'empty_excerpt'
-          },
-          onSecurityEvent
-        );
-        return null;
-      }
-
-      if (hasPromptInjectionPattern(excerpt)) {
-        await emitSecurityEvent(
-          {
-            url,
-            domain: screening.domain,
-            action: 'blocked',
-            reason: 'prompt_injection_excerpt'
-          },
-          onSecurityEvent
-        );
-        return null;
-      }
-
-      await emitSecurityEvent(
-        {
-          url,
-          domain: screening.domain,
-          action: 'allowed',
-          reason: 'context_extracted'
-        },
-        onSecurityEvent
-      );
-
-      return {
-        url,
-        title: parsedHtml.title,
-        excerpt
-      };
-    }
-
-    const excerpt = sanitizeExcerpt(collapseWhitespace(trimmedRaw).slice(0, maxCharsPerUrl));
+    const html = contentType.includes('text/html') ? htmlToText(trimmedRaw) : null;
+    const text = html?.text ?? collapseWhitespace(trimmedRaw);
+    const excerpt = sanitizeExcerpt(text.slice(0, maxCharsPerUrl));
     if (!excerpt) {
       await emitSecurityEvent(
         {
@@ -601,7 +555,7 @@ async function fetchUrlItem(
 
     return {
       url,
-      title: null,
+      title: html?.title && excerpt.includes(html.title) ? html.title : null,
       excerpt
     };
   } catch {
@@ -654,9 +608,6 @@ export async function fetchUrlContextBlock(
 
   items.forEach((item, index) => {
     lines.push(`- URL ${index + 1}: ${item.url}`);
-    if (item.title) {
-      lines.push(`  title: ${item.title}`);
-    }
     lines.push(`  excerpt: ${JSON.stringify(item.excerpt)}`);
   });
 

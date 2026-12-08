@@ -34,10 +34,13 @@ export class CommunityMemoryStore {
   }
 
   async setConsent(guildId: string, authorId: string, enabled: boolean) {
+    // Serialize with permanent guild removal. Older installations may have configured channels before the registry entry.
+    const present = `EXISTS (SELECT FROM public.guild_registry WHERE guild_id=$1 FOR KEY SHARE)
+      OR EXISTS (SELECT FROM app_private.community_memory_channels WHERE guild_id=$1 FOR KEY SHARE)`;
     if (enabled) {
       await this.pool.query(
         `INSERT INTO app_private.community_memory_consent AS consent (guild_id, author_id)
-         VALUES ($1, $2)
+         SELECT $1, $2 WHERE ${present}
          ON CONFLICT (guild_id, author_id) DO UPDATE SET consented_at = EXCLUDED.consented_at
          WHERE consent.consented_at = 'infinity'`,
         [guildId, authorId]
@@ -51,7 +54,7 @@ export class CommunityMemoryStore {
       await client.query('BEGIN');
       await client.query(
         `INSERT INTO app_private.community_memory_consent (guild_id, author_id, consented_at)
-         VALUES ($1, $2, 'infinity')
+         SELECT $1, $2, 'infinity'::timestamptz WHERE ${present}
          ON CONFLICT (guild_id, author_id) DO UPDATE SET consented_at = EXCLUDED.consented_at`,
         [guildId, authorId]
       );

@@ -21,7 +21,8 @@ globalThis.fetch = (() => {
 
 const startupMembershipChange = process.argv[2];
 const searchEnabled = startupMembershipChange === 'regression-search';
-const regression = startupMembershipChange === 'regression' || searchEnabled;
+const editedHandoff = startupMembershipChange === 'regression-edited';
+const regression = startupMembershipChange === 'regression' || searchEnabled || editedHandoff;
 const changingMembership =
   startupMembershipChange === 'join' || startupMembershipChange === 'leave';
 const scoped = changingMembership || regression;
@@ -54,7 +55,7 @@ const persisted: unknown[] = [];
 const deletedTurns: unknown[] = [];
 const previousRows: Array<Record<string, unknown>> = [];
 const modelInputs: unknown[] = [];
-const nextTextResponses: TextGenerationResponse[] = [];
+const nextTextResponses: Array<TextGenerationResponse | Error> = [];
 const analyticsEvents: Array<Omit<AnalyticsEvent, 'id' | 'createdAt'>> = [];
 const quotaAccuracy: unknown[][] = [];
 let moderationUnavailable = false;
@@ -107,7 +108,10 @@ mock.module(source('database/postgres.ts'), () => ({
   PostgresAdapter: class {
     pool = {
       options: { connectionString: databaseUrl },
-      query: async (sql: string, values?: unknown[]) => {
+      query: async (query: string | { text: string }, values?: unknown[]) => {
+        const sql = typeof query === 'string' ? query : query.text;
+        if (sql.includes('voice_quota_database_identity'))
+          return { rows: [{ database_id: 'fixture-database-identity' }] };
         if (sql.includes('app_private.forget_conversation_messages')) deletedTurns.push(values);
         if (sql.includes('app_private.stage_discord_message_deletions')) {
           return { rows: (values?.[2] as string[]).map(message_id => ({ message_id })) };
@@ -245,8 +249,10 @@ if (regression) {
             isConfigured: () => true,
             generateText: async (messages: unknown) => {
               modelInputs.push(messages);
+              const next = nextTextResponses.shift();
+              if (next instanceof Error) throw next;
               return (
-                nextTextResponses.shift() ?? {
+                next ?? {
                   content: 'The chain transfers power.',
                   model: 'fixture-text',
                   usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 }
@@ -354,6 +360,7 @@ globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
 const fixtureDirectory = mkdtempSync('/tmp/silo-offline-startup-');
 const cleanupDirectory = () => rmSync(fixtureDirectory, { recursive: true, force: true });
 process.once('exit', cleanupDirectory);
+process.env.SILO_VOICE_QUOTA_DIRECTORY = fixtureDirectory;
 process.chdir(fixtureDirectory);
 
 try {
@@ -381,6 +388,7 @@ try {
       analyticsEvents,
       quotaAccuracy,
       commandWrites,
+      editedHandoff,
       searchEnabled,
       disableModeration: () => {
         moderationUnavailable = true;

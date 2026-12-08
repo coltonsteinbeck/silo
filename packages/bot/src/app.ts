@@ -190,7 +190,7 @@ import { retryDatabaseStartup } from './runtime/startup-database-retry';
 import { executeCommandWithAnalytics } from './runtime/command-execution';
 import { handleReactionFeedback } from './runtime/reaction-feedback';
 import { CommunityMemoryStore } from './database/community-memory';
-import { DiscordDeletionRecovery } from './runtime/discord-deletion-recovery';
+import { DiscordDeletionRecovery, openDeletionJournal } from './runtime/discord-deletion-recovery';
 import {
   captureCommunityMessage,
   CommunityCaptureQueue,
@@ -855,19 +855,21 @@ export async function startBot(): Promise<void> {
     scopedReady &&
     admitsScopedDiscordIngress(commandSyncMode, guildId, config.discord.guildId);
 
-  const deletionRecovery = new DiscordDeletionRecovery(
-    db,
-    communityMemory,
-    guildId => runtimeLease.isHeld() && admitsEvent(guildId),
-    async () => !commandShutdown.signal.aborted && (await runtimeLease.verify()),
-    error =>
-      logger.warn('Discord message deletion could not finish', {
-        errorType: error instanceof Error ? error.name : 'unknown'
-      }),
-    (reason, count) =>
-      logger.error('Discord message deletion work was not recorded', { reason, count })
-  );
-  commandShutdown.signal.addEventListener('abort', () => deletionRecovery.stop(), { once: true });
+  const deletionRecovery =
+    commandSyncMode === 'none'
+      ? undefined
+      : new DiscordDeletionRecovery(
+          db,
+          communityMemory,
+          guildId => runtimeLease.isHeld() && admitsEvent(guildId),
+          async () => !commandShutdown.signal.aborted && (await runtimeLease.verify()),
+          error =>
+            logger.error('Discord message deletion could not finish', {
+              errorType: error instanceof Error ? error.name : 'unknown'
+            }),
+          openDeletionJournal(config.discord.clientId, await getDatabaseIdentity())
+        );
+  commandShutdown.signal.addEventListener('abort', () => deletionRecovery?.stop(), { once: true });
 
   client.once(Events.ClientReady, async readyClient => {
     if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
@@ -958,10 +960,10 @@ export async function startBot(): Promise<void> {
       quotaReconciler?.start(commandShutdown.signal);
       providerQuotaJournal?.start(commandShutdown.signal);
       voiceQuotaJournal?.start(commandShutdown.signal);
-      void deletionRecovery.reconcile(reconcileGuildId);
+      void deletionRecovery?.reconcile(reconcileGuildId);
       let purgingCommunityMemory = false;
       const cleanup = setInterval(() => {
-        void deletionRecovery.reconcile(reconcileGuildId);
+        void deletionRecovery?.reconcile(reconcileGuildId);
         if (purgingCommunityMemory || !runtimeLease.isHeld() || commandShutdown.signal.aborted)
           return;
         purgingCommunityMemory = true;
@@ -1426,10 +1428,10 @@ export async function startBot(): Promise<void> {
   });
   client.on(Events.MessageDelete, message => {
     if (!message.guildId) return;
-    return deletionRecovery.deleteMessages(message.guildId, message.channelId, [message.id]);
+    return deletionRecovery?.deleteMessages(message.guildId, message.channelId, [message.id]);
   });
   client.on(Events.MessageBulkDelete, (messages, channel) =>
-    deletionRecovery.deleteMessages(channel.guildId, channel.id, [...messages.keys()])
+    deletionRecovery?.deleteMessages(channel.guildId, channel.id, [...messages.keys()])
   );
 
   // Handle mentions for conversational AI
@@ -2238,7 +2240,8 @@ export async function startBot(): Promise<void> {
                       return (
                         source.id === row.discordMessageId &&
                         source.channelId === row.channelId &&
-                        source.guildId === guildId
+                        source.guildId === guildId &&
+                        source.editedTimestamp === null
                       );
                     } catch {
                       return false;
@@ -2610,7 +2613,60 @@ export async function startBot(): Promise<void> {
           const directOutputAssessment: { current: DirectCandidateAssessment | null } = {
             current: null
           };
-          let supersededTextAttempt: TextGenerationResponse | undefined;
+          const recordAttempt = (
+            attempt: TextGenerationResponse,
+            delivered: boolean,
+            metadata: Record<string, unknown>
+          ) => {
+            const output = attempt.usageAnomaly ? undefined : quotaOutputTokens(attempt.usage);
+            return Promise.all([
+              adminDb.logEvent({
+                guildId,
+                userId: message.author.id,
+                eventType: delivered ? 'message_response' : 'provider_usage',
+                provider: isDeterministicGeneration ? undefined : attempt.provider,
+                model: isDeterministicGeneration ? undefined : attempt.model || undefined,
+                inputTokens: attempt.usage?.promptTokens,
+                outputTokens: attempt.usage?.completionTokens,
+                tokensUsed: attempt.usage?.totalTokens,
+                responseTimeMs: delivered ? Date.now() - llmStart : undefined,
+                success: true,
+                metadata: {
+                  requestedModel: attempt.requestedModel ?? requestedTextModel,
+                  ...(attempt.usageAnomaly && { usageAnomaly: attempt.usageAnomaly }),
+                  generationSource,
+                  langfuseTraceId,
+                  ...metadata
+                }
+              }),
+              !usedVision && !isDeterministicGeneration && output !== undefined
+                ? quotaMiddleware.logAccuracy(
+                    guildId,
+                    message.author.id,
+                    processedContent.length,
+                    estimatedTokens,
+                    output
+                  )
+                : undefined
+            ]);
+          };
+          async function accountRecovery<T extends { retryCount: number }>(
+            primary: TextGenerationResponse | undefined,
+            recovery: Promise<T>
+          ): Promise<T> {
+            let superseded = true;
+            try {
+              const result = await recovery;
+              superseded = result.retryCount > 0;
+              return result;
+            } finally {
+              if (primary && superseded) {
+                await recordAttempt(primary, false, { recoveryAttempt: 0 }).catch(error =>
+                  logger.error('Failed to record primary generation usage:', error)
+                );
+              }
+            }
+          }
           const response = await withLangfuseSpan<TextGenerationResponse>(
             {
               name: 'generate-assistant-response',
@@ -2982,7 +3038,7 @@ export async function startBot(): Promise<void> {
                 if (imageRejectionSettlementPending) {
                   throw new Error(IMAGE_QUOTA_SETTLEMENT_PENDING);
                 }
-                const recovery = await recoverUnsafeAgentResponse({
+                const pendingRecovery = recoverUnsafeAgentResponse({
                   primaryResult: primaryGraphResult,
                   inputSafetyAction: inputSafetyDecision?.action || 'block',
                   runContextFreeRetry: async () => {
@@ -3107,8 +3163,11 @@ export async function startBot(): Promise<void> {
                       }
                     : {})
                 });
+                const recovery = await accountRecovery(
+                  primaryGraphResult.response,
+                  pendingRecovery
+                );
                 activeGraphResult.current = recovery.result;
-                if (recovery.retryCount) supersededTextAttempt = primaryGraphResult.response;
                 outputRetryCount = recovery.retryCount;
                 outputRetrySucceeded = recovery.retrySucceeded;
                 originalCandidateHash = recovery.originalCandidateHash;
@@ -3200,7 +3259,7 @@ export async function startBot(): Promise<void> {
                     latestUserText
                   })
                 });
-                const directRecovery = await recoverUnsafeDirectResponse({
+                const pendingRecovery = recoverUnsafeDirectResponse({
                   primaryResponse,
                   inputSafetyAction: inputSafetyDecision?.action || 'block',
                   assess: assessDirectCandidate,
@@ -3385,8 +3444,8 @@ export async function startBot(): Promise<void> {
                       ? 'My brain got stuck repeating itself. Give me one more shot with a little more detail.'
                       : buildSafetyDecisionMessage(assessment.decision)
                 });
+                const directRecovery = await accountRecovery(primaryResponse, pendingRecovery);
                 providerResponse = directRecovery.response;
-                if (directRecovery.retryCount) supersededTextAttempt = primaryResponse;
                 directOutputAssessment.current = directRecovery.assessment;
                 outputRetryCount = directRecovery.retryCount;
                 outputRetrySucceeded = directRecovery.retrySucceeded;
@@ -3849,17 +3908,6 @@ export async function startBot(): Promise<void> {
             }
           }
 
-          const finalOutputTokens = response.usageAnomaly
-            ? undefined
-            : quotaOutputTokens(response.usage);
-          const primaryOutputTokens = supersededTextAttempt?.usageAnomaly
-            ? undefined
-            : quotaOutputTokens(supersededTextAttempt?.usage);
-          const actualTokens = !supersededTextAttempt
-            ? finalOutputTokens
-            : finalOutputTokens === undefined || primaryOutputTokens === undefined
-              ? undefined
-              : primaryOutputTokens + finalOutputTokens;
           const finalSafetyCategories = Array.from(
             new Set([
               ...(inputSafetyDecision?.categories || moderation.flaggedCategories),
@@ -4119,65 +4167,19 @@ export async function startBot(): Promise<void> {
               categories: finalSafetyCategories
             });
           }
-          const analyticsAttempts = supersededTextAttempt
-            ? [supersededTextAttempt, response]
-            : [response];
-          const analyticsWrite = Promise.all(
-            analyticsAttempts.map((attempt, index) => {
-              const delivered = index === analyticsAttempts.length - 1;
-              return adminDb.logEvent({
-                guildId,
-                userId: message.author.id,
-                eventType: delivered ? 'message_response' : 'provider_usage',
-                provider: isDeterministicGeneration ? undefined : attempt.provider,
-                model: isDeterministicGeneration ? undefined : attempt.model || undefined,
-                inputTokens: attempt.usage?.promptTokens,
-                outputTokens: attempt.usage?.completionTokens,
-                tokensUsed: attempt.usage?.totalTokens,
-                responseTimeMs: delivered ? Date.now() - llmStart : undefined,
-                success: true,
-                metadata: {
-                  requestedModel: attempt.requestedModel ?? requestedTextModel,
-                  ...(attempt.usageAnomaly && { usageAnomaly: attempt.usageAnomaly }),
-                  ...(supersededTextAttempt && { recoveryAttempt: index }),
-                  ...(delivered && {
-                    sentiment: {
-                      applied: sentimentApplied,
-                      source: promptSentiment?.source || null
-                    },
-                    safetyFlags: {
-                      managedPersonaId: managedPersona?.personaId || null,
-                      customPromptsDisabled: managedCustomPromptsDisabled
-                    },
-                    moderationAction: assistantModeration.action,
-                    usedVision
-                  }),
-                  generationSource,
-                  langfuseTraceId
-                }
-              });
-            })
-          );
-
-          if (usedVision || isDeterministicGeneration || actualTokens === undefined) {
-            Promise.all([conversationWrite, analyticsWrite]).catch(err => {
-              logger.error('Failed to complete post-response writes:', err);
-            });
-          } else {
-            Promise.all([
-              conversationWrite,
-              analyticsWrite,
-              quotaMiddleware.logAccuracy(
-                guildId,
-                message.author.id,
-                processedContent.length,
-                estimatedTokens,
-                actualTokens
-              )
-            ]).catch(err => {
-              logger.error('Failed to complete post-response writes:', err);
-            });
-          }
+          const analyticsWrite = recordAttempt(response, true, {
+            ...(outputRetryCount > 0 && { recoveryAttempt: outputRetryCount }),
+            sentiment: { applied: sentimentApplied, source: promptSentiment?.source || null },
+            safetyFlags: {
+              managedPersonaId: managedPersona?.personaId || null,
+              customPromptsDisabled: managedCustomPromptsDisabled
+            },
+            moderationAction: assistantModeration.action,
+            usedVision
+          });
+          Promise.all([conversationWrite, analyticsWrite]).catch(err => {
+            logger.error('Failed to complete post-response writes:', err);
+          });
         } catch (error) {
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
           messageTrace?.update({

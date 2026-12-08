@@ -26,6 +26,7 @@ export async function runDiscordRegression({
   analyticsEvents,
   quotaAccuracy,
   commandWrites,
+  editedHandoff,
   searchEnabled,
   disableModeration
 }: {
@@ -40,10 +41,11 @@ export async function runDiscordRegression({
   deletedTurns: unknown[];
   previousRows: Array<Record<string, unknown>>;
   modelInputs: unknown[];
-  nextTextResponses: TextGenerationResponse[];
+  nextTextResponses: Array<TextGenerationResponse | Error>;
   analyticsEvents: Array<Omit<AnalyticsEvent, 'id' | 'createdAt'>>;
   quotaAccuracy: unknown[][];
   commandWrites: Array<{ route: string; body: Array<{ name: string; type: number }> }>;
+  editedHandoff: boolean;
   searchEnabled: boolean;
   disableModeration: () => void;
 }) {
@@ -410,16 +412,25 @@ export async function runDiscordRegression({
       mentions: [bot],
       message_reference: { message_id: survivingId, channel_id: channelId, guild_id: guildId }
     };
+    if (editedHandoff) {
+      original._patch({
+        id: originalId,
+        content: 'Updated garden description.',
+        edited_timestamp: new Date().toISOString()
+      });
+    }
     sdkIngress.handle({ ...handoff, id: syntheticDiscordId(21) });
     await Promise.all(pending);
     assert(
       checked.includes(originalId),
       'a cross-member handoff must check the original at Discord'
     );
-    assert(
+    assert.equal(
       JSON.stringify(modelInputs.at(-1)).includes(originalText),
-      'an accessible handoff should retain eligible context'
+      !editedHandoff,
+      'cross-member history must use the current source revision'
     );
+    if (editedHandoff) assert(!JSON.stringify(persisted.at(-1)).includes(originalText));
 
     const deleted = new discord.Collection([
       [originalId, original],
@@ -490,13 +501,49 @@ export async function runDiscordRegression({
     assert.equal(recoveredUsage?.metadata?.requestedModel, 'fixture-xai-requested');
     assert.equal(recoveredUsage?.metadata?.usageAnomaly, undefined);
     assert.equal(recoveredUsage?.tokensUsed, 20);
-    assert.equal(quotaAccuracy.length, accuracyStart, 'partial usage cannot describe the turn');
+    assert.deepEqual(
+      quotaAccuracy.slice(accuracyStart).map(args => args.at(-1)),
+      [7]
+    );
 
+    const beforeFailure = analyticsEvents.length;
+    nextTextResponses.push(
+      {
+        content: 'Fixture rejected candidate.',
+        provider: 'openai',
+        model: 'measured-primary',
+        usage: { promptTokens: 10, completionTokens: 4, totalTokens: 14 }
+      },
+      new Error('Fixture recovery unavailable')
+    );
+    sdkIngress.handle({
+      ...packet,
+      id: syntheticDiscordId(28),
+      content: `<@${appId}> Explain a clock gear.`,
+      mentions: [bot]
+    });
+    await Promise.all(pending);
+    const measured = analyticsEvents
+      .slice(beforeFailure)
+      .filter(event => event.model === 'measured-primary');
+    assert.equal(measured.length, 1);
+    assert.equal(measured[0]?.eventType, 'provider_usage');
+    assert.equal(measured[0]?.tokensUsed, 14);
+    assert.deepEqual(
+      quotaAccuracy.slice(accuracyStart).map(args => args.at(-1)),
+      [7, 4]
+    );
+    const requestsBeforeOutage = modelInputs.length;
+    const repliesBeforeOutage = responses.length;
     disableModeration();
     sdkIngress.handle({ ...packet, id: syntheticDiscordId(10) });
     await Promise.all(pending);
-    assert.equal(modelInputs.length, 6, 'safety outage must prevent generation');
-    assert.equal(responses.length, 6, 'safety outage must return one controlled reply');
+    assert.equal(modelInputs.length, requestsBeforeOutage, 'safety outage must prevent generation');
+    assert.equal(
+      responses.length,
+      repliesBeforeOutage + 1,
+      'safety outage must return one controlled reply'
+    );
     const outageResponse = responses.at(-1);
     assert(outageResponse);
     assert.notEqual(outageResponse.content, 'The chain transfers power.');

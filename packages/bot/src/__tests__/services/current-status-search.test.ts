@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { GuildMember } from 'discord.js';
 import { RateLimiter } from '@silo/core';
 import {
@@ -7,6 +7,13 @@ import {
   isCurrentStatusSearchRequest,
   ownPriorUserTexts
 } from '../../services/current-status-search';
+
+beforeEach(() => {
+  spyOn(globalThis, 'fetch').mockImplementation(
+    Object.assign(async () => Response.json({}), { preconnect: fetch.preconnect })
+  );
+});
+afterEach(() => mock.restore());
 
 const topic = 'Has Sample Game released yet?';
 const sourced = {
@@ -22,7 +29,7 @@ function fixture(
   options: {
     enabled?: boolean;
     response?: typeof sourced;
-    urlPolicy?: { allowlistDomains: string[] };
+    urlPolicy?: { allowlistDomains?: string[]; safeBrowsingApiKey?: string };
     providerError?: Error;
     shutdownSignal?: AbortSignal;
     limiter?: RateLimiter;
@@ -61,7 +68,7 @@ function fixture(
     quota: { executeReserved } as any,
     permissions: { getRateLimits } as any,
     enabled: options.enabled ?? true,
-    urlPolicy: options.urlPolicy,
+    urlPolicy: { safeBrowsingApiKey: 'synthetic-fixture', ...options.urlPolicy },
     limiter: options.limiter,
     shutdownSignal: options.shutdownSignal,
     logUsage,
@@ -391,4 +398,15 @@ test('current status withholds results with no publishable source and retains th
   expect(result.content).toContain('verify');
   expect(result.content).not.toContain('https://');
   expect(f.logUsage).toHaveBeenCalledTimes(1);
+});
+
+test('conversational search withholds citations without a reputation verdict', async () => {
+  const f = fixture({ urlPolicy: { safeBrowsingApiKey: '' } });
+  const result = await f.lookup(f.input);
+  expect(result.content).toContain('verify');
+  expect(result.content).not.toContain('https://');
+  expect(result.searched).toBe(false);
+  expect(f.executeReserved).not.toHaveBeenCalled();
+  expect(f.searchWeb).not.toHaveBeenCalled();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
 });

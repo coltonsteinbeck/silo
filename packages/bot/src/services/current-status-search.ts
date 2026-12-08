@@ -140,7 +140,13 @@ export function createCurrentStatusSearch(options: {
     const provider =
       options.registry.getWebSearchProvider('openai') ||
       options.registry.getWebSearchProvider('xai');
-    if (!query || !options.enabled || !provider || !input.member) {
+    if (
+      !query ||
+      !options.enabled ||
+      !provider ||
+      !input.member ||
+      !options.urlPolicy?.safeBrowsingApiKey?.trim()
+    ) {
       return { content: UNVERIFIED, searched: false };
     }
     if (input.member.id !== input.userId || input.member.guild.id !== input.guildId) {

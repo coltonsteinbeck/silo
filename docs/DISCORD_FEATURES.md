@@ -4,7 +4,7 @@
 
 Mention Silo to start a conversation. When Silo describes a mentioned member, it prefers their server display name and falls back to their account username. Replies disable mention parsing. Date replies use the configured clock and timezone. An explicit recheck of a current fact uses fresh sources when available.
 
-Use `/search` for an explicit web search when an administrator enables `AGENT_SEARCH_ENABLED`. Silo links supporting sources and reports when it cannot verify a current answer. The conversation graph limits tool calls and applies output safety before delivery and history storage.
+Use `/search` for an explicit web search when an administrator enables `AGENT_SEARCH_ENABLED` and configures `GOOGLE_SAFE_BROWSING_API_KEY` for citation checks. Silo links supporting sources and reports when it cannot verify a current answer. The conversation graph limits tool calls and applies output safety before delivery and history storage.
 
 ## Community memory
 
@@ -20,7 +20,17 @@ Use **Save to community memory** from a message's context menu. `/community-memo
 
 Before rolling back to a version without expiry cleanup, disable each selected channel with `/community-memory channel enabled:false`. This deletes that channel's saved sources and preserves member opt-outs. Stop the bot and restore the previous application version. Leave the private tables and migration history in place for a future upgrade.
 
-For a permanent uninstall, stop all writers first. In one transaction, drop `app_private.community_memory_sources`, then `app_private.community_memory_channels` and `app_private.community_memory_consent`. This also deletes member preferences. Remove the two corresponding community memory entries from the migration ledger in that same transaction only if reinstalling the feature should recreate the empty tables.
+Discord deletion events are saved on the bot's private quota journal volume before checking PostgreSQL. The journal stores only guild, channel and message IDs, scoped to the application and database. It removes each entry once PostgreSQL accepts the work. Preserve the volume across gateway restarts and drain pending deletions before moving to another host or an older binary. A full or unavailable volume is logged as an error and simultaneous database loss can prevent recovery.
+
+For a permanent uninstall, stop all writers and run the following in a transaction. This removes stored sources and member preferences. Keep the trigger and tables on an application-only rollback.
+
+```sql
+DROP TRIGGER purge_removed_guild_memory ON public.guild_registry;
+DROP FUNCTION app_private.purge_removed_guild_memory();
+DROP TABLE app_private.community_memory_sources, app_private.community_memory_channels, app_private.community_memory_consent;
+```
+
+To allow a fresh reinstall, remove the community memory creation, revision-redaction and guild-purge entries from the migration ledger in that same transaction.
 
 ## Image credits
 

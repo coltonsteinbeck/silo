@@ -43,6 +43,7 @@ DROP FUNCTION app_private.conversation_write_allowed(text,text,text[],timestampt
 DROP FUNCTION app_private.forget_conversation_messages(text,text,text[]);
 DROP TABLE app_private.conversation_message_deletions;
 DELETE FROM public.schema_migrations WHERE filename IN
-  ('20261207021500_conversation_deletion_barrier.sql','20261208023000_reconcile_discord_message_deletions.sql');
+  ('20261207021500_conversation_deletion_barrier.sql','20261208023000_reconcile_discord_message_deletions.sql',
+   '20261208070000_retain_pending_deletions.sql');
 COMMIT;
 ```
