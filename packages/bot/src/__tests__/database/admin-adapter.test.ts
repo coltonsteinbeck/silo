@@ -267,6 +267,30 @@ describe('AdminAdapter cost helpers', () => {
     expect(pool.query.mock.calls[0]?.[1]?.[13]).toBeNull();
   });
 
+  test.each(['search', 'current-status-search'])(
+    'stores an unknown %s cost when only the requested model is known',
+    async command => {
+      await adapter.logEvent({
+        guildId: 'guild-1',
+        userId: 'user-1',
+        eventType: 'provider_usage',
+        command,
+        provider: 'openai',
+        inputTokens: 12,
+        outputTokens: 14,
+        tokensUsed: 26,
+        metadata: { requestedModel: 'requested-search' },
+        success: true
+      });
+      expect(pool.query.mock.calls).toHaveLength(1);
+      expect(pool.query.mock.calls[0]?.[1]?.[5]).toBeNull();
+      expect(pool.query.mock.calls[0]?.[1]?.[13]).toBeNull();
+      expect(pool.query.mock.calls[0]?.[1]?.[12]).toBe(
+        JSON.stringify({ requestedModel: 'requested-search' })
+      );
+    }
+  );
+
   test('getGuildCostAggregate uses duration_ms for voice minute aggregation', async () => {
     pool._setQueryResults([
       {

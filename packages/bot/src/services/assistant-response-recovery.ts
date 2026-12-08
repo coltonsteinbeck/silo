@@ -21,6 +21,12 @@ export function mergeTextGenerationUsage(
   return {
     promptTokens: primary.promptTokens + retry.promptTokens,
     completionTokens: primary.completionTokens + retry.completionTokens,
+    ...((primary.visibleCompletionTokens !== undefined ||
+      retry.visibleCompletionTokens !== undefined) && {
+      visibleCompletionTokens:
+        (primary.visibleCompletionTokens ?? primary.completionTokens) +
+        (retry.visibleCompletionTokens ?? retry.completionTokens)
+    }),
     totalTokens: primary.totalTokens + retry.totalTokens,
     reasoningTokens: (primary.reasoningTokens || 0) + (retry.reasoningTokens || 0),
     cacheCreationTokens: (primary.cacheCreationTokens || 0) + (retry.cacheCreationTokens || 0),
@@ -85,7 +91,11 @@ export async function recoverUnsafeAgentResponse(params: {
     ...recovered,
     response: {
       ...recovered.response,
-      usage: mergeTextGenerationUsage(params.primaryResult.response.usage, recovered.response.usage)
+      usage: mergeTextGenerationUsage(
+        params.primaryResult.response.usage,
+        recovered.response.usage
+      ),
+      usageAnomaly: recovered.response.usageAnomaly ?? params.primaryResult.response.usageAnomaly
     }
   };
   const retrySucceeded =
@@ -206,7 +216,8 @@ export async function recoverUnsafeDirectResponse(params: {
     response: {
       ...retryResponse,
       content: retrySucceeded ? retryResponse.content : params.buildFallback(retryAssessment),
-      usage: mergeTextGenerationUsage(params.primaryResponse.usage, retryResponse.usage)
+      usage: mergeTextGenerationUsage(params.primaryResponse.usage, retryResponse.usage),
+      usageAnomaly: retryResponse.usageAnomaly ?? params.primaryResponse.usageAnomaly
     },
     assessment: retryAssessment,
     originalAssessment: primaryAssessment,

@@ -123,11 +123,12 @@ export class DigestCommand implements Command {
 
     // Collect messages from all text channels
     const guild = interaction.guild;
-    const refresh = () =>
-      readableDigestChannels(guild, interaction.user.id).catch(
-        () => new Map<string, TextChannel>()
-      );
+    const refresh = () => readableDigestChannels(guild, interaction.user.id).catch(() => null);
     const channels = await refresh();
+    if (!channels) {
+      await interaction.editReply('Could not verify channel access. Please try again.');
+      return;
+    }
 
     let totalMessages = 0;
     const messagesByUser = new Map<string, number>();
@@ -137,7 +138,7 @@ export class DigestCommand implements Command {
     const sourceChannelIds = new Set<string>();
     const sourcesRemainReadable = async () => {
       const current = await refresh();
-      return [...sourceChannelIds].every(id => current.has(id));
+      return current !== null && [...sourceChannelIds].every(id => current.has(id));
     };
 
     let channelRequests = 0;

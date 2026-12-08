@@ -1,3 +1,4 @@
+import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { GuildMember } from 'discord.js';
 import * as mediaDownload from '../../services/media-download';
 import { afterEach, beforeEach, describe, expect, mock, test, spyOn } from 'bun:test';
@@ -25,6 +26,8 @@ const testQuota = {
     return { allowed: true, value: await p.execute(p.requestedAmount) };
   }
 };
+
+fixtureMediaSafety();
 
 describe('VideoCommand', () => {
   let registry: any;

@@ -1,8 +1,33 @@
-import type { ImageProvider } from '@silo/core';
+import type { ImageAnalysisResponse, ImageProvider } from '@silo/core';
 import type { AssembledConversationContext } from './conversation-context';
+import { assessProviderUsage } from '../providers/usage';
 
 export const VISION_PROVIDER_REQUIRED_MESSAGE =
   'I can’t analyze images right now. Please describe the image in text, or try again later.';
+export const VISION_TOKEN_RESERVATION = 1000;
+export const VISION_OUTPUT_TOKEN_LIMIT = 140;
+// This is Silo's settlement safety ceiling for one image and its short grounding prompt.
+const VISION_INPUT_TOKEN_LIMIT = 16_000;
+
+export function assessVisionResult(
+  result: ImageAnalysisResponse,
+  provider: string
+): ImageAnalysisResponse {
+  return {
+    ...result,
+    ...assessProviderUsage(result.usage, {
+      provider,
+      maxInputTokens: VISION_INPUT_TOKEN_LIMIT,
+      maxOutputTokens: VISION_OUTPUT_TOKEN_LIMIT
+    })
+  };
+}
+
+export function visionQuotaDebit({ usage }: ImageAnalysisResponse): number {
+  return usage
+    ? Math.max(1, usage.promptTokens + (usage.visibleCompletionTokens ?? usage.completionTokens))
+    : VISION_TOKEN_RESERVATION;
+}
 
 export function buildVisionResponseInstruction(useVision: boolean): string {
   if (!useVision) {
@@ -49,7 +74,7 @@ export function decideVisionRouting(
 
   return {
     useVision: true,
-    estimatedVisionTokens: visionTargetCount * 1000,
+    estimatedVisionTokens: visionTargetCount * VISION_TOKEN_RESERVATION,
     errorMessage: null
   };
 }

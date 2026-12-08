@@ -13,7 +13,7 @@ import { XAIProvider } from './xai';
 import { withLangfuseSpan } from '../telemetry/langfuse-client';
 import { OpenAIEmbeddingsProvider } from './openai-embeddings';
 import { createTimedAbortSignal, throwIfDispatchExpired } from '../runtime/abort-signals';
-import { assessProviderUsage } from './usage';
+import { assessProviderUsage, quotaOutputTokens } from './usage';
 
 export class ProviderRegistry {
   private textProviders: TextProvider[] = [];
@@ -168,7 +168,7 @@ export class ProviderRegistry {
                       execute: dispatch,
                       // Reserve the dispatched ceiling when an exact debit cannot be established.
                       getActualAmount: value =>
-                        Math.max(1, value.usage?.completionTokens ?? dispatchedBudget)
+                        Math.max(1, quotaOutputTokens(value.usage) ?? dispatchedBudget)
                     })
                   : undefined;
                 if (reserved && !reserved.allowed) throw new Error('Text quota reservation denied');

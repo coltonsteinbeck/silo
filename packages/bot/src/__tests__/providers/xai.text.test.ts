@@ -1,5 +1,8 @@
+import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { describe, expect, mock, test } from 'bun:test';
 import { XAIProvider } from '../../providers/xai';
+
+fixtureMediaSafety();
 
 describe('XAIProvider.generateText', () => {
   for (const operation of ['text', 'vision'] as const) {
@@ -19,7 +22,7 @@ describe('XAIProvider.generateText', () => {
       const result =
         operation === 'text'
           ? await provider.generateText([{ role: 'user', content: 'Question' }])
-          : await provider.analyzeImage('https://example.com/test.png', 'Describe it.');
+          : await provider.analyzeImage('data:image/png;base64,AQID', 'Describe it.');
       expect(result.usage).toBeUndefined();
     });
 
@@ -45,12 +48,17 @@ describe('XAIProvider.generateText', () => {
 
       const result =
         operation === 'text'
-          ? await provider.generateText([{ role: 'user', content: 'What is 7 plus 8?' }])
-          : await provider.analyzeImage('https://example.com/test.png', 'Read the number.');
+          ? await provider.generateText([{ role: 'user', content: 'What is 7 plus 8?' }], {
+              maxTokens: 20
+            })
+          : await provider.analyzeImage('data:image/png;base64,AQID', 'Read the number.', {
+              maxTokens: 20
+            });
 
       expect(result.usage).toMatchObject({
         promptTokens: 2330,
         completionTokens: 110,
+        visibleCompletionTokens: 12,
         totalTokens: 2440
       });
       expect(usage.completion_tokens).toBe(12);
@@ -86,7 +94,10 @@ describe('XAIProvider.generateText', () => {
     });
 
     expect(create).toHaveBeenCalledTimes(1);
-    expect(create.mock.calls[0]?.[0]).toMatchObject({ reasoning_effort: 'low', max_tokens: 400 });
+    expect(create.mock.calls[0]?.[0]).toMatchObject({
+      reasoning_effort: 'low',
+      max_completion_tokens: 400
+    });
     expect(create.mock.calls[0]?.[1]).toMatchObject({ maxRetries: 0 });
     expect(result.finishReason).toBe('length');
     expect(result.providerFinishReason).toBe('length');

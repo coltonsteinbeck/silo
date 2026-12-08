@@ -1,3 +1,4 @@
+import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { DiscordAPIError, GuildMember, RESTJSONErrorCodes } from 'discord.js';
 import * as mediaDownload from '../../services/media-download';
 /**
@@ -35,6 +36,8 @@ const testQuota = {
     return { allowed: true, value: await p.execute(p.requestedAmount) };
   }
 };
+
+fixtureMediaSafety();
 
 describe('DrawCommand', () => {
   test('shutdown does not intercept unrelated buttons or modals', async () => {

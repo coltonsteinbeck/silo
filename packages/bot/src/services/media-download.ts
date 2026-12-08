@@ -11,12 +11,13 @@ export async function downloadMedia(
     ...(options.signal ? [options.signal] : [])
   ]);
   signal.throwIfAborted();
-  const data = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]*={0,2})$/.exec(url);
+  const data = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]*={0,2})$/.exec(url);
   if (data) {
     if (!data[2] || data[2].length > Math.ceil(options.maxBytes / 3) * 4)
       throw new Error('Media exceeds size limit');
     const bytes = Buffer.from(data[2], 'base64');
-    if (!bytes.length || bytes.length > options.maxBytes) throw new Error('Invalid media size');
+    if (!bytes.length) throw new Error('Invalid media size');
+    if (bytes.length > options.maxBytes) throw new Error('Media exceeds size limit');
     return { bytes, contentType: data[1]! };
   }
   const parsed = new URL(url);

@@ -1,3 +1,4 @@
+import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { Client, status, type Metadata, type CallOptions, type ServiceError } from '@grpc/grpc-js';
 import { parse } from 'protobufjs';
@@ -22,6 +23,8 @@ type Unary = (
   options: CallOptions,
   done: (err: Partial<ServiceError> | null, response?: object) => void
 ) => { cancel: () => void };
+
+fixtureMediaSafety();
 
 describe('xAI native image RPC', () => {
   let rpc: ReturnType<typeof spyOn<Client, 'makeUnaryRequest'>>;
@@ -69,7 +72,10 @@ describe('xAI native image RPC', () => {
   test.each([0, 1, 2, 5])(
     'native generate or edit preserves %i references, options, reported model and verdict',
     async count => {
-      const references = Array.from({ length: count }, (_, n) => `https://cdn.example/ref${n}.png`);
+      const references = Array.from(
+        { length: count },
+        (_, n) => `data:image/png;base64,${Buffer.from([n]).toString('base64')}`
+      );
       const result = await new XAIProvider('synthetic').generateImage('fixture', {
         model: 'configured-model',
         referenceImages: references,

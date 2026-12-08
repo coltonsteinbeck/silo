@@ -2,10 +2,12 @@ import { describe, test, expect } from 'bun:test';
 import type { ImageProvider } from '@silo/core';
 import { assembleConversationContext } from '../../services/conversation-context';
 import {
+  assessVisionResult,
   buildVisionResponseInstruction,
   decideVisionRouting,
   enforceVisionRoutingPrecheck,
-  VISION_PROVIDER_REQUIRED_MESSAGE
+  VISION_PROVIDER_REQUIRED_MESSAGE,
+  visionQuotaDebit
 } from '../../services/vision-routing';
 
 function createVisionProvider(): ImageProvider {
@@ -18,6 +20,53 @@ function createVisionProvider(): ImageProvider {
 }
 
 describe('vision routing integration seam', () => {
+  test('charges measured input above the reservation and only bounded output', () => {
+    const measured = assessVisionResult(
+      {
+        content: 'summary',
+        usage: {
+          promptTokens: 1450,
+          completionTokens: 50,
+          totalTokens: 1500
+        }
+      },
+      'openai'
+    );
+    expect(visionQuotaDebit(measured)).toBe(1500);
+    const legacy = assessVisionResult(
+      {
+        content: 'summary',
+        usage: {
+          promptTokens: 1450,
+          completionTokens: 250,
+          visibleCompletionTokens: 50,
+          reasoningTokens: 200,
+          totalTokens: 1700
+        }
+      },
+      'xai'
+    );
+    expect(legacy.usage?.totalTokens).toBe(1700);
+    expect(visionQuotaDebit(legacy)).toBe(1500);
+  });
+
+  test.each([
+    [2_000_000_000, 25, 'input_limit_exceeded'],
+    [1450, 141, 'output_limit_exceeded']
+  ] as const)(
+    'retains invalid vision measurement %d/%d without settling it',
+    (promptTokens, completionTokens, reason) => {
+      const usage = {
+        promptTokens,
+        completionTokens,
+        totalTokens: promptTokens + completionTokens
+      };
+      const result = assessVisionResult({ content: 'summary', usage }, 'openai');
+      expect(result.usage).toBeUndefined();
+      expect(result.usageAnomaly).toMatchObject({ reason, reportedUsage: usage });
+      expect(visionQuotaDebit(result)).toBe(1000);
+    }
+  );
   test('does not require vision provider for reply-history images by default', () => {
     const context = assembleConversationContext({
       processedContent: 'what is he talking about?',

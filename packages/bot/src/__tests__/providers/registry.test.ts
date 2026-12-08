@@ -547,6 +547,29 @@ describe('bounded text availability fallback', () => {
     expect(result.usage).toBeUndefined();
     expect([...rows.values()].map(row => row.actualAmount)).toEqual([50]);
   });
+
+  test('settles visible xAI output without dropping separately billed reasoning', async () => {
+    const { registry } = setup(Object.assign(new Error('Unavailable'), { status: 503 }));
+    registry.getTextProvider('xai').generateText = async () => ({
+      content: 'Answer',
+      model: 'fallback',
+      usage: {
+        promptTokens: 10,
+        completionTokens: 110,
+        visibleCompletionTokens: 12,
+        reasoningTokens: 98,
+        totalTokens: 120
+      }
+    });
+    const { context, rows } = quotaContext();
+    const result = await registry
+      .getTextRoute('routine', undefined, context)
+      .provider.generateText([], {
+        maxTokens: 20
+      });
+    expect(result.usage).toMatchObject({ completionTokens: 110, visibleCompletionTokens: 12 });
+    expect([...rows.values()].map(row => row.actualAmount)).toEqual([null, 12]);
+  });
   test('retains ambiguous primary quota and denies an unaffordable fallback', async () => {
     const { registry, primary, fallback } = setup(
       Object.assign(new Error('Unavailable'), { status: 503 })

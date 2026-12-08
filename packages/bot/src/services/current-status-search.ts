@@ -8,7 +8,11 @@ import { moderateCommandPrompt } from '../security/command-prompt-moderation';
 import { evaluateSafetyDecision } from '../security/safety-decision';
 import { withLangfuseGeneration } from '../telemetry/langfuse-client';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
-import { assessProviderUsage, SEARCH_OUTPUT_TOKEN_LIMIT } from '../providers/usage';
+import {
+  assessProviderUsage,
+  quotaOutputTokens,
+  SEARCH_OUTPUT_TOKEN_LIMIT
+} from '../providers/usage';
 import { formatSearchAnswer } from '../commands/search';
 import { hasHistoricalStatusReference, isCurrentStatusQuestion } from './conversation-context';
 import { selectLatestTaskDefiningUserText } from './response-quality';
@@ -242,7 +246,7 @@ export function createCurrentStatusSearch(options: {
                 errorType: error instanceof Error ? error.name : 'unknown'
               });
             });
-          completionTokens = response.usage?.completionTokens ?? null;
+          completionTokens = quotaOutputTokens(response.usage) ?? null;
           if (response.refused || !response.searchCalls || response.searchCalls < 1) return null;
           const room = Math.min(1900, (input.maxResponseLength ?? 2000) - RESPONSE_INTRO.length);
           return formatSearchAnswer(response, moderatedQuery, room);

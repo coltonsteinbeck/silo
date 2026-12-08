@@ -40,6 +40,6 @@ Use `/admin quota-view`, `/admin quota-stats`, and `/admin quota-history` to ins
 
 ## Validation
 
-Run `bun run test:discord-regression` for the simulated gateway and command paths. `bun run radio:validate --offline` encodes and decodes a generated audio fixture. A live guild check is required for Discord command permissions, audible radio, and two-way voice. See the [regression guide](CONTRIBUTING.md) for the full suite.
+Run `bun run test:discord-regression` for the release harness. It exercises the gateway handlers, permission decisions, voice handoffs, recovery, database effects and audio encoding offline. Discord account permissions and playback on a listener’s device depend on the deployment. See the [regression guide](CONTRIBUTING.md) for setup.
 
 Server memory requires administrator permission. Shortening the server retention period also shortens existing memories. Personal memory defaults to 30 days and can be saved for up to one year. Each user can store up to 100 active memories totaling 128 KiB, with up to 4 KiB per entry.

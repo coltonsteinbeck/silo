@@ -447,6 +447,20 @@ test.skipIf(!databaseUrl)(
          SELECT guild_id, 'test', 'message_response' FROM UNNEST($1::text[]) AS guild_id`,
         [ids]
       );
+      await pool.query(
+        "INSERT INTO app_private.community_memory_channels(guild_id,channel_id,automatic) SELECT unnest($1::text[]),'test',true",
+        [ids]
+      );
+      await pool.query(
+        "INSERT INTO app_private.community_memory_consent(guild_id,author_id) SELECT unnest($1::text[]),'author'",
+        [ids]
+      );
+      await pool.query(
+        `INSERT INTO app_private.community_memory_sources
+         (guild_id,channel_id,message_id,author_id,body,source_created_at,source_revision,expires_at)
+         SELECT unnest($1::text[]),'test','message','author','sample',now(),now(),now()+interval '720 hours'`,
+        [ids]
+      );
       const deletion = scheduler.processDataDeletions();
       try {
         const selected = await Promise.race([candidates.promise, deletion.then(() => [])]);
@@ -455,6 +469,20 @@ test.skipIf(!databaseUrl)(
       } finally {
         resume.resolve();
         await deletion;
+      }
+      for (const table of [
+        'community_memory_channels',
+        'community_memory_consent',
+        'community_memory_sources'
+      ]) {
+        expect(
+          (
+            await pool.query(
+              `SELECT guild_id FROM app_private.${table} WHERE guild_id = ANY($1::text[])`,
+              [ids]
+            )
+          ).rows
+        ).toEqual([{ guild_id: recovered }]);
       }
       expect(await deletion).toEqual({ deleted: 1, failed: 0 });
       expect(await manager.admitsGuild(recovered)).toBe(true);

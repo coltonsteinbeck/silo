@@ -1,3 +1,7 @@
+import {
+  unavailable as classifierUnavailable,
+  denied as classifierDenied
+} from '../services/local-media-safety';
 import { createTimedAbortSignal } from '../runtime/abort-signals';
 import {
   ActionRowBuilder,
@@ -238,6 +242,8 @@ export class DrawCommand implements Command {
     error: unknown,
     context: 'generation' | 'regeneration' | 'edit'
   ): string {
+    if (error instanceof Error && [classifierUnavailable, classifierDenied].includes(error.message))
+      return error.message;
     if (error instanceof MediaQuotaDeniedError) return error.message;
     if (error instanceof ImageQuotaSettlementPendingError) {
       return 'The provider rejected this image. Credit settlement needs review. Contact a server administrator before retrying.';

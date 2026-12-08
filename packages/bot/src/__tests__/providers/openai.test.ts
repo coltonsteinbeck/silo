@@ -1,3 +1,4 @@
+import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { describe, test, expect, mock, beforeEach, afterEach, spyOn } from 'bun:test';
 import { OpenAIProvider, toOpenAIImageSize } from '../../providers/openai';
 import { APIError } from 'openai';
@@ -20,6 +21,8 @@ function imageApiError(
     new globalThis.Headers(requestId === null ? undefined : { 'x-request-id': requestId })
   );
 }
+
+fixtureMediaSafety();
 
 describe('structured image rejection classification', () => {
   test.each([400, 404])('accepts a correlated model-not-found response with status %d', status => {
@@ -393,7 +396,7 @@ describe('OpenAIProvider image editing', () => {
     };
     await expect(
       provider.generateImage('edit', { referenceImages: ['http://127.0.0.1/secret'] })
-    ).rejects.toThrow();
+    ).rejects.toThrow('Unable to safely fetch the reference image.');
     expect(edit).not.toHaveBeenCalled();
     await expect(
       provider.generateImage('edit', { referenceImages: ['data:image/png;base64,aGVsbG8='] })
@@ -495,6 +498,24 @@ describe('OpenAIProvider.generateText Responses contract', () => {
       { signal, maxRetries: 0 }
     ]);
     expect(result.finishReason).toBe('stop');
+  });
+
+  test.each([
+    [41, 0],
+    [0, 101]
+  ])('rejects impossible OpenAI usage details (%d, %d)', async (reasoning, cached) => {
+    const { provider } = setup({
+      usage: {
+        input_tokens: 100,
+        output_tokens: 40,
+        total_tokens: 140,
+        output_tokens_details: { reasoning_tokens: reasoning },
+        input_tokens_details: { cached_tokens: cached }
+      }
+    });
+    const result = await provider.generateText([], { maxTokens: 100 });
+    expect(result.usage).toBeUndefined();
+    expect(result.usageAnomaly?.reason).toBe('invalid_counters');
   });
 
   test('maps reasoning budget and incomplete output without sampling parameters', async () => {

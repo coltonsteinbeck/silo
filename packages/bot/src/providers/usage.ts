@@ -3,15 +3,25 @@ import { logger, type ProviderTokenUsage, type ProviderUsageReport } from '@silo
 export const SEARCH_OUTPUT_TOKEN_LIMIT = 1200;
 const MAX_STORABLE_TOKEN_COUNT = 2_147_483_647;
 const requiredCounters = ['promptTokens', 'completionTokens', 'totalTokens'] as const;
-const optionalCounters = ['reasoningTokens', 'cacheCreationTokens', 'cacheReadTokens'] as const;
+const optionalCounters = [
+  'visibleCompletionTokens',
+  'reasoningTokens',
+  'cacheCreationTokens',
+  'cacheReadTokens'
+] as const;
+
+export function quotaOutputTokens(usage: ProviderTokenUsage | undefined): number | undefined {
+  return usage?.visibleCompletionTokens ?? usage?.completionTokens;
+}
 
 export function assessProviderUsage(
   usage: Partial<ProviderTokenUsage> | undefined,
   {
     provider,
     model,
+    maxInputTokens,
     maxOutputTokens
-  }: { provider: string; model?: string; maxOutputTokens?: number }
+  }: { provider: string; model?: string; maxInputTokens?: number; maxOutputTokens?: number }
 ): ProviderUsageReport {
   if (usage == null) return { usage: undefined };
 
@@ -20,15 +30,35 @@ export function assessProviderUsage(
     Number.isSafeInteger(value) &&
     value >= 0 &&
     value <= MAX_STORABLE_TOKEN_COUNT;
-  const { promptTokens, completionTokens, totalTokens } = usage;
+  const {
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    visibleCompletionTokens,
+    reasoningTokens,
+    cacheReadTokens,
+    cacheCreationTokens
+  } = usage;
+  // Both adapters normalize reasoning and cache details as subsets of their aggregates.
+  const hasInclusiveProviderCounters = provider === 'openai' || provider === 'xai';
   const valid =
     isTokenCount(promptTokens) &&
     isTokenCount(completionTokens) &&
     isTokenCount(totalTokens) &&
-    totalTokens >= promptTokens &&
-    totalTokens >= completionTokens &&
-    optionalCounters.every(key => usage[key] === undefined || isTokenCount(usage[key]));
-  if (valid && (maxOutputTokens === undefined || completionTokens <= maxOutputTokens)) {
+    totalTokens >= promptTokens + completionTokens &&
+    optionalCounters.every(key => usage[key] === undefined || isTokenCount(usage[key])) &&
+    (visibleCompletionTokens === undefined || visibleCompletionTokens <= completionTokens) &&
+    (!hasInclusiveProviderCounters ||
+      ((reasoningTokens ?? 0) <= completionTokens &&
+        (cacheReadTokens ?? 0) <= promptTokens &&
+        (cacheCreationTokens ?? 0) <= promptTokens));
+  const maxInputExceeded = maxInputTokens !== undefined && valid && promptTokens > maxInputTokens;
+  if (
+    valid &&
+    !maxInputExceeded &&
+    (maxOutputTokens === undefined ||
+      (visibleCompletionTokens ?? completionTokens) <= maxOutputTokens)
+  ) {
     return { usage: { ...usage, promptTokens, completionTokens, totalTokens } };
   }
 
@@ -46,8 +76,17 @@ export function assessProviderUsage(
             : `invalid ${typeof value}`;
     }
   }
-  const reason = valid ? 'output_limit_exceeded' : 'invalid_counters';
-  const usageAnomaly = { reason, maxOutputTokens, reportedUsage } as const;
+  const reason = !valid
+    ? 'invalid_counters'
+    : maxInputExceeded
+      ? 'input_limit_exceeded'
+      : 'output_limit_exceeded';
+  const usageAnomaly = {
+    reason,
+    ...(maxInputTokens !== undefined && { maxInputTokens }),
+    maxOutputTokens,
+    reportedUsage
+  } as const;
   logger.warn('Provider reported invalid token usage', {
     event: 'provider_usage_anomaly',
     provider,

@@ -155,10 +155,15 @@ import {
 import { shouldHandleAssistantMessage } from './services/message-trigger';
 import { fetchUrlContextBlock, hasUrlContextCandidate } from './services/url-context';
 import {
+  assessVisionResult,
   buildVisionResponseInstruction,
   decideVisionRouting,
-  enforceVisionRoutingPrecheck
+  enforceVisionRoutingPrecheck,
+  VISION_OUTPUT_TOKEN_LIMIT,
+  VISION_TOKEN_RESERVATION,
+  visionQuotaDebit
 } from './services/vision-routing';
+import { quotaOutputTokens } from './providers/usage';
 import {
   initializeLangfuseTracing,
   shutdownLangfuseTracing,
@@ -2718,17 +2723,19 @@ export async function startBot(): Promise<void> {
                     ...(effectiveUserPrompt ? [`User text: ${effectiveUserPrompt}`] : [])
                   ].join('\n');
 
-                  const visionOptions = { maxTokens: 140, signal: commandShutdown.signal };
+                  const visionOptions = {
+                    maxTokens: VISION_OUTPUT_TOKEN_LIMIT,
+                    signal: commandShutdown.signal
+                  };
                   let analyze = () =>
                     visionProvider.analyzeImage!(target.url, visionPrompt, visionOptions);
-                  const visionQuotaBudget = 1000;
                   const reserved = await quotaMiddleware.executeReserved({
                     operationKey: `message:${message.id}:vision:${index}`,
                     guildId,
                     userId: message.author.id,
                     member,
                     usageType: 'vision_tokens',
-                    requestedAmount: visionQuotaBudget,
+                    requestedAmount: VISION_TOKEN_RESERVATION,
                     signal: commandShutdown.signal,
                     beforeAttempt: async () => {
                       if (visionProvider.prepareImageAnalysis) {
@@ -2739,12 +2746,8 @@ export async function startBot(): Promise<void> {
                         );
                       }
                     },
-                    execute: () => analyze(),
-                    getActualAmount: result =>
-                      Math.max(
-                        1,
-                        Math.min(visionQuotaBudget, result.usage?.totalTokens ?? visionQuotaBudget)
-                      )
+                    execute: async () => assessVisionResult(await analyze(), visionProvider.name),
+                    getActualAmount: visionQuotaDebit
                   });
                   if (!reserved.allowed) throw new Error('Vision quota reservation denied');
                   const visionResult = reserved.value;
@@ -3751,7 +3754,9 @@ export async function startBot(): Promise<void> {
             outputBlockedBySafety || outputRejectedForQuality
           );
           if (mediaResult) {
-            const mediaReply = await buildMediaReplyPayload(mediaResult);
+            const mediaReply = await buildMediaReplyPayload(mediaResult, {
+              signal: commandShutdown.signal
+            });
             if (mediaReply.uploaded) {
               replyFiles.push(...mediaReply.files);
               responseContent = '';
@@ -3849,7 +3854,9 @@ export async function startBot(): Promise<void> {
             }
           }
 
-          const actualTokens = response.usage?.completionTokens;
+          const actualTokens = response.usageAnomaly
+            ? undefined
+            : quotaOutputTokens(response.usage);
           const finalSafetyCategories = Array.from(
             new Set([
               ...(inputSafetyDecision?.categories || moderation.flaggedCategories),

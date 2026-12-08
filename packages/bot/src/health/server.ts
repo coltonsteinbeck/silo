@@ -92,15 +92,18 @@ export class HealthServer {
                 };
               }
               const health = await this.httpHealth.pending;
-              const ready =
-                this.hasLeaderLease() && this.hasCompletedStartup() && this.client.isReady();
-              const status = ready && health.status === 'healthy' ? 200 : 503;
-              if (!ready) return Response.json({ status: 'unhealthy' }, { status });
-
-              return new Response(JSON.stringify(health, null, 2), {
-                status,
-                headers: { 'Content-Type': 'application/json' }
-              });
+              const held = this.hasLeaderLease();
+              const ready = this.hasCompletedStartup() && this.client.isReady();
+              const healthy = ready && held && health.status === 'healthy';
+              return Response.json(
+                {
+                  ...health,
+                  status: healthy ? 'healthy' : 'unhealthy',
+                  discord: { ...health.discord, ready },
+                  leader: { held }
+                },
+                { status: healthy ? 200 : 503 }
+              );
             }
 
             return new Response('Not Found', { status: 404 });
@@ -187,7 +190,7 @@ export class HealthServer {
     ).catch(error => logger.debug('Runtime resource trace failed', error));
   }
 
-  private async getHealthStatus(): Promise<HealthStatus> {
+  private async getHealthStatus(signal = this.shutdownSignal): Promise<HealthStatus> {
     const uptime = Date.now() - this.startTime;
 
     // Check database
@@ -195,7 +198,7 @@ export class HealthServer {
     let dbResponseTime: number | undefined;
     try {
       const start = Date.now();
-      dbConnected = await this.db.healthCheck(this.shutdownSignal);
+      dbConnected = await this.db.healthCheck(signal);
       dbResponseTime = Date.now() - start;
     } catch (error) {
       logger.error('Database health check failed:', error);
@@ -421,6 +424,7 @@ export class HealthServer {
     const guilds = [...this.client.guilds.cache].filter(
       ([guildId]) => !this.alertGuildId || guildId === this.alertGuildId
     );
+    let health: Promise<HealthStatus> | undefined;
     let next = 0;
     const notify = async () => {
       while (!signal?.aborted && next < guilds.length) {
@@ -434,9 +438,9 @@ export class HealthServer {
           if (signal?.aborted) return;
           if (!channel || !(channel instanceof TextChannel)) continue;
 
-          const health = await this.getHealthStatus();
+          const current = await (health ??= this.getHealthStatus(signal));
           if (signal?.aborted) return;
-          const embed = this.createHealthEmbed(status, health);
+          const embed = this.createHealthEmbed(status, current);
 
           await channel.send({ embeds: [embed] });
           logger.debug(`Sent health notification to ${guild.name}`);

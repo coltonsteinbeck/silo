@@ -234,7 +234,10 @@ for (const name of ['image_generation', 'video_generation'] as const) {
       throw new Error('must not reach provider');
     });
     const executor = fixtureExecutor({
-      registry: { getImageProvider, getVideoProvider: getImageProvider } as any,
+      registry: {
+        getImageProvider,
+        getVideoProvider: () => ({ name: 'xai', generateVideo: getImageProvider })
+      } as any,
       preferredProviderName: 'xai',
       signal: controller.signal,
       quota: {
@@ -425,3 +428,30 @@ for (const name of ['image_generation', 'video_generation'] as const) {
     }
   );
 }
+
+test('an unsupported video request never calls moderation or quota, even without a guild', async () => {
+  const guard = mock(async () => {
+    throw new Error('must not moderate');
+  });
+  const executor = createProviderToolExecutor({
+    guildId: null,
+    userId: 'fixture',
+    registry: { getVideoProvider: () => null } as any,
+    preferredProviderName: 'xai',
+    promptGuard: guard
+  });
+  expect((await executor({ name: 'video_generation', input: { prompt: 'hello' } })).status).toBe(
+    'unsupported'
+  );
+  expect(guard).not.toHaveBeenCalled();
+});
+test('distinguishes an unavailable moderation engine from a policy refusal', async () => {
+  const executor = fixtureExecutor({
+    registry: {} as any,
+    preferredProviderName: 'openai',
+    promptGuard: async () => ({ allowed: false, failed: true, processedPrompt: '' })
+  });
+  expect((await executor({ name: 'image_generation', input: { prompt: 'hello' } })).message).toBe(
+    'Media prompt moderation unavailable.'
+  );
+});

@@ -7,6 +7,7 @@ import {
   type ImageGenerationOptions,
   TextGenerationResponse,
   VideoGenerationResponse,
+  type VideoProvider,
   WebSearchResponse
 } from '@silo/core';
 import { ProviderRegistry } from '../providers/registry';
@@ -120,9 +121,30 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
   };
   type PreparedImage = Awaited<ReturnType<typeof prepareImage>>;
 
+  const prepareVideo = async (provider: VideoProvider, request: AgentToolRequest) => {
+    const prompt = sanitizeDiscordMassMentions(stringInput(request.input?.prompt, ''));
+    const model =
+      stringInput(request.input?.model, '') ||
+      context.registry.getConfiguredVideoModel(provider.name);
+    const options = {
+      model: model || undefined,
+      duration: numberInput(request.input?.duration, 8),
+      resolution: '480p',
+      referenceImages: context.referenceImages ?? [],
+      signal: context.signal
+    };
+    const dispatch = provider.prepareVideo
+      ? await provider.prepareVideo(prompt, options)
+      : () => provider.generateVideo(prompt, options);
+    return { prompt, model, dispatch };
+  };
+  type PreparedVideo = Awaited<ReturnType<typeof prepareVideo>>;
+
   const execute = async (
     request: AgentToolRequest,
-    preparedImage?: PreparedImage
+    preparedImage?: PreparedImage,
+    video?: VideoProvider,
+    preparedVideo?: PreparedVideo
   ): Promise<AgentToolExecutionResult> => {
     try {
       context.signal?.throwIfAborted();
@@ -170,41 +192,9 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         };
       }
 
-      if (request.name === 'video_generation') {
-        const preferredVideoProvider = stringInput(
-          request.input?.provider,
-          context.preferredProviderName
-        );
-        const provider =
-          context.registry.getVideoProvider(preferredVideoProvider) ||
-          context.registry.getVideoProvider();
-        if (!provider) {
-          return {
-            name: request.name,
-            status: 'unsupported',
-            message: `Tool ${request.name} is not supported by the selected provider/model.`
-          };
-        }
-
-        const prompt = sanitizeDiscordMassMentions(stringInput(request.input?.prompt, ''));
-        if (!prompt) {
-          return {
-            name: request.name,
-            status: 'error',
-            message: 'Video generation requires a non-empty prompt.'
-          };
-        }
-
-        const model =
-          stringInput(request.input?.model, '') ||
-          context.registry.getConfiguredVideoModel(provider.name);
-        const result = await provider.generateVideo(prompt, {
-          model: model || undefined,
-          duration: numberInput(request.input?.duration, 8),
-          resolution: '480p',
-          referenceImages: context.referenceImages || [],
-          signal: context.signal
-        });
+      if (request.name === 'video_generation' && video) {
+        const { dispatch, prompt, model } = preparedVideo ?? (await prepareVideo(video, request));
+        const result = await dispatch();
         context.signal?.throwIfAborted();
 
         if (result.moderationPassed !== true) {
@@ -251,6 +241,18 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
     if (request.name !== 'image_generation' && request.name !== 'video_generation') {
       return execute(request);
     }
+    const video =
+      request.name === 'video_generation'
+        ? (context.registry.getVideoProvider(
+            stringInput(request.input?.provider, context.preferredProviderName)
+          ) ?? context.registry.getVideoProvider())
+        : undefined;
+    if (request.name === 'video_generation' && !video)
+      return {
+        name: request.name,
+        status: 'unsupported',
+        message: 'Tool video_generation is not supported by the selected provider/model.'
+      };
     if (!context.guildId) {
       return {
         name: request.name,
@@ -268,11 +270,13 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         signal: context.signal
       });
       context.signal?.throwIfAborted();
-      if (decision.allowed !== true || !decision.processedPrompt?.trim()) {
+      if (decision.failed || decision.allowed !== true || !decision.processedPrompt?.trim()) {
         return {
           name: request.name,
           status: 'error',
-          message: 'Media prompt blocked by safety checks.'
+          message: decision.failed
+            ? 'Media prompt moderation unavailable.'
+            : 'Media prompt blocked by safety checks.'
         };
       }
       request = { ...request, input: { ...request.input, prompt: decision.processedPrompt } };
@@ -284,7 +288,7 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         message: 'Media prompt moderation unavailable.'
       };
     }
-    if (!quota) return execute(request);
+    if (!quota) return execute(request, undefined, video ?? undefined);
     if (!quota.member) {
       return {
         name: request.name,
@@ -306,6 +310,7 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
       return { name: request.name, status: 'error', message: (error as Error).message };
     }
     let preparedImage: PreparedImage | undefined;
+    let preparedVideo: PreparedVideo | undefined;
     try {
       const result = await quota.middleware.executeReserved({
         operationKey: `${quota.operationKey}:${request.name}`,
@@ -319,9 +324,10 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
         beforeAttempt: async () => {
           context.signal?.throwIfAborted();
           if (request.name === 'image_generation') preparedImage = await prepareImage(request);
+          if (video) preparedVideo = await prepareVideo(video, request);
           context.signal?.throwIfAborted();
         },
-        execute: () => execute(request, preparedImage),
+        execute: () => execute(request, preparedImage, video ?? undefined, preparedVideo),
         // A returned error may follow billable work; retain the fixed reservation.
         getActualAmount: () => cost
       });

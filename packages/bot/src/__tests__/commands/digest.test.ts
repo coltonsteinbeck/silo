@@ -278,6 +278,16 @@ describe('DigestCommand', () => {
       }
     );
 
+    test('a permission lookup outage stops the digest before any history or provider work', async () => {
+      const interaction = createMockInteraction();
+      const guild = digestGuild(new Collection(), interaction.member);
+      guild.channels.fetch.mockRejectedValue(new Error('unavailable'));
+      Object.assign(interaction, { guild });
+      await command.execute(interaction as any);
+      expect(interaction._getReplies().at(-1)).toMatch(/verify channel access.*try again/i);
+      expect(mockRegistry.getTextRoute).not.toHaveBeenCalled();
+    });
+
     test('fresh role or channel denial prevents a history read despite a permissive cache', async () => {
       const interaction = createMockInteraction();
       const history = mock(async () => new Collection());

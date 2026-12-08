@@ -116,10 +116,7 @@ jobs:
       - name: Format
         run: bun run format:check
 
-      - name: Headless regression
-        run: bun run test:regression
-
-      - name: Database and SDK regression
+      - name: Offline Discord regression
         env:
           RELEASE_REGRESSION: >-
             ${{ startsWith(github.base_ref || github.ref_name, 'release/') ||
@@ -128,13 +125,10 @@ jobs:
                  startsWith(github.head_ref, 'release/')) }}
         run: |
           if [[ "$RELEASE_REGRESSION" == true ]]; then
-            bash scripts/run-regression-postgres.sh
+            bun run test:discord-regression
           else
-            bash scripts/run-regression-postgres.sh --pr
+            bun run test:discord-regression --pr
           fi
-
-      - name: Validate radio encoder
-        run: bun run radio:validate --offline
 
   release-gate:
     if: ${{ always() }}

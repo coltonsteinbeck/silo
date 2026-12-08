@@ -22,6 +22,8 @@ export type TextGenerationFinishReason =
 export interface ProviderTokenUsage {
   promptTokens: number;
   completionTokens: number;
+  /** Present when the wire output cap excludes separately counted tokens. */
+  visibleCompletionTokens?: number;
   totalTokens: number;
   reasoningTokens?: number;
   cacheCreationTokens?: number;
@@ -31,7 +33,8 @@ export interface ProviderTokenUsage {
 export interface ProviderUsageReport {
   usage?: ProviderTokenUsage;
   usageAnomaly?: {
-    reason: 'invalid_counters' | 'output_limit_exceeded';
+    reason: 'invalid_counters' | 'input_limit_exceeded' | 'output_limit_exceeded';
+    maxInputTokens?: number;
     maxOutputTokens?: number;
     reportedUsage: Partial<Record<keyof ProviderTokenUsage, number | string>>;
   };
@@ -162,6 +165,10 @@ export interface ImageProvider extends BaseProvider {
 }
 
 export interface VideoProvider extends BaseProvider {
+  prepareVideo?(
+    prompt: string,
+    options?: VideoGenerationOptions
+  ): Promise<() => Promise<VideoGenerationResponse>>;
   generateVideo(prompt: string, options?: VideoGenerationOptions): Promise<VideoGenerationResponse>;
 }
 

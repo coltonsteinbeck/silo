@@ -1,5 +1,10 @@
 import OpenAI, { toFile } from 'openai';
 import { classifyOpenAIImageModelRejection } from './image-rejection';
+import {
+  localMediaSafety,
+  supportedMedia,
+  downloadInputImage
+} from '../services/local-media-safety';
 import { downloadMedia } from '../services/media-download';
 import type { ResponseCreateParamsNonStreaming } from 'openai/resources/responses/responses';
 import {
@@ -50,6 +55,8 @@ interface OpenAIWebSearchResult {
     input_tokens?: number;
     output_tokens?: number;
     total_tokens?: number;
+    input_tokens_details?: { cached_tokens?: number };
+    output_tokens_details?: { reasoning_tokens?: number };
   };
 }
 
@@ -209,10 +216,23 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
     };
   }
 
-  private async approveImage(url: string, signal: AbortSignal) {
-    const media = await downloadMedia(url, { maxBytes: 20 * 1024 * 1024, signal });
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(media.contentType))
+  private async approveImage(
+    url: string,
+    signal: AbortSignal,
+    input = false,
+    vision = false,
+    maxBytes = 20 << 20
+  ) {
+    if (input) await localMediaSafety.ready('input-image', signal);
+    const media = input
+      ? await downloadInputImage(url, maxBytes, signal)
+      : await downloadMedia(url, { maxBytes, signal });
+    if (
+      !['image/png', 'image/jpeg', 'image/webp'].includes(media.contentType) &&
+      !(vision && media.contentType === 'image/gif' && supportedMedia(media, 'input-image'))
+    )
       throw new Error('Unsupported image type');
+    if (input) await localMediaSafety.approve(media, 'input-image', signal);
     const dataUrl = `data:${media.contentType};base64,${media.bytes.toString('base64')}`;
     const verdict = await this.client!.moderations.create(
       {
@@ -264,15 +284,19 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       );
     }
     const prepareSignal = options?.signal ?? AbortSignal.timeout(180_000);
+    await localMediaSafety.ready('output-image', prepareSignal);
+    let remaining = 20 << 20;
     const images: Awaited<ReturnType<typeof toFile>>[] = [];
     for (const reference of references) {
-      const media = await this.approveImage(reference, prepareSignal);
+      const media = await this.approveImage(reference, prepareSignal, true, false, remaining);
+      remaining -= media.bytes.length;
       images.push(
         await toFile(media.bytes, 'reference.' + media.contentType.split('/')[1], {
           type: media.contentType
         })
       );
     }
+    if (images.length) await localMediaSafety.ready('output-image', prepareSignal);
     return async () => {
       const signal = AbortSignal.any([
         AbortSignal.timeout(180_000),
@@ -410,6 +434,8 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
         startIndex: annotation.start_index,
         endIndex: annotation.end_index
       }));
+    const reportedModel =
+      typeof response.model === 'string' ? response.model.trim() || undefined : undefined;
     return {
       content: outputText,
       refused: (response.output || []).some(item =>
@@ -417,17 +443,23 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       ),
       searchCalls: response.output?.filter(item => item.type === 'web_search_call').length,
       citations,
-      model: response.model || model,
+      model: reportedModel,
       requestedModel: model,
       ...assessProviderUsage(
         response.usage && {
           promptTokens: response.usage.input_tokens,
           completionTokens: response.usage.output_tokens,
-          totalTokens: response.usage.total_tokens
+          totalTokens: response.usage.total_tokens,
+          ...(response.usage.input_tokens_details?.cached_tokens !== undefined && {
+            cacheReadTokens: response.usage.input_tokens_details.cached_tokens
+          }),
+          ...(response.usage.output_tokens_details?.reasoning_tokens !== undefined && {
+            reasoningTokens: response.usage.output_tokens_details.reasoning_tokens
+          })
         },
         {
           provider: this.name,
-          model: response.model || model,
+          model: reportedModel,
           maxOutputTokens: SEARCH_OUTPUT_TOKEN_LIMIT
         }
       )
@@ -457,7 +489,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       AbortSignal.timeout(120_000),
       ...(options?.signal ? [options.signal] : [])
     ]);
-    const checked = await this.approveImage(imageUrl, signal);
+    const checked = await this.approveImage(imageUrl, signal, true, true);
     return async () => {
       signal.throwIfAborted();
       const response = await client.chat.completions.create(

@@ -159,19 +159,6 @@ class GuildManager {
   }
 
   /**
-   * Check if a new guild can join (hosted mode capacity check)
-   */
-  async canJoinGuild(): Promise<boolean> {
-    const config = deploymentDetector.getConfig();
-    if (config.isSelfHosted) {
-      return true;
-    }
-
-    const activeCount = await this.getActiveGuildCount();
-    return activeCount < config.maxGuilds;
-  }
-
-  /**
    * Main entry point for guild join handling
    */
   async handleGuildJoin(guild: Guild): Promise<JoinResult> {

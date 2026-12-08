@@ -2,6 +2,8 @@
 
 Self-hosted Discord bot framework with customizable AI providers, advanced memory, realtime voice, and extensible architecture. Supports both self-hosted and hosted/SaaS deployment modes.
 
+User-supplied images and generated media require a healthy local classifier. See [local media safety](docs/LOCAL_MEDIA_SAFETY.md) for configuration and validation.
+
 ## Quick Start
 
 For a contributor setup with no Discord token, provider keys, or hosted database:

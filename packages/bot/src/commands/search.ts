@@ -1,6 +1,10 @@
 import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
-import { assessProviderUsage, SEARCH_OUTPUT_TOKEN_LIMIT } from '../providers/usage';
+import {
+  assessProviderUsage,
+  quotaOutputTokens,
+  SEARCH_OUTPUT_TOKEN_LIMIT
+} from '../providers/usage';
 import { GuildMember, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
 import { logger, RateLimiter, type AnalyticsEvent, type WebSearchResponse } from '@silo/core';
 import type { ProviderRegistry } from '../providers/registry';
@@ -266,7 +270,7 @@ export class SearchCommand {
                     }
                   );
                   providerSignal.throwIfAborted();
-                  const tokens = response.usage?.completionTokens;
+                  const tokens = quotaOutputTokens(response.usage);
                   if (tokens === undefined) usageKnown = false;
                   attemptTokens = Math.max(1, tokens ?? SEARCH_OUTPUT_TOKEN_LIMIT);
                   if (response.searchCalls === undefined) searchCallsKnown = false;

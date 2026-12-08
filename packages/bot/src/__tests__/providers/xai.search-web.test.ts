@@ -1,3 +1,4 @@
+import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { XAIProvider } from '../../providers/xai';
 
@@ -10,6 +11,35 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+test.each([true, false])(
+  'uses an envelope URL only with its own affirmative decision (%p)',
+  async approved => {
+    const previous = globalThis.fetch;
+    globalThis.fetch = mock(async () =>
+      Response.json({
+        data: [{ model: 'snapshot', respect_moderation: true }],
+        url: 'https://example.invalid/file',
+        respect_moderation: approved
+      })
+    ) as unknown as typeof fetch;
+    try {
+      const result = await new XAIProvider(
+        'test',
+        undefined,
+        undefined,
+        undefined,
+        'https://example.invalid/v1'
+      ).generateImage('scene');
+      expect(result).toMatchObject({
+        model: 'snapshot',
+        moderationPassed: approved,
+        url: approved ? 'https://example.invalid/file' : ''
+      });
+    } finally {
+      globalThis.fetch = previous;
+    }
+  }
+);
 test('keeps the xAI image model reported on the response envelope', async () => {
   const previous = globalThis.fetch;
   const fetchResponse = mock(async (_input: unknown, _init?: FetchInit) =>
@@ -38,6 +68,8 @@ test('keeps the xAI image model reported on the response envelope', async () => 
     globalThis.fetch = previous;
   }
 });
+
+fixtureMediaSafety();
 
 describe('XAIProvider.searchWeb', () => {
   test.each(['search', 'image'])(
@@ -223,7 +255,8 @@ describe('XAIProvider.searchWeb', () => {
         endIndex: 6
       }
     ]);
-    expect(result.model).toBe('grok-search-beta');
+    expect(result.model).toBeUndefined();
+    expect(result.requestedModel).toBe('grok-search-beta');
     expect(result.usage).toEqual({
       promptTokens: 2,
       completionTokens: 3,
@@ -279,6 +312,12 @@ describe('XAIProvider.searchWeb', () => {
         output_tokens: 119,
         total_tokens: 151,
         output_tokens_details: { reasoning_tokens: 110 }
+      },
+      {
+        input_tokens: 32,
+        output_tokens: 9,
+        total_tokens: 151,
+        output_tokens_details: { reasoning_tokens: 110 }
       }
     ];
     globalThis.fetch = mock(async () =>
@@ -288,10 +327,11 @@ describe('XAIProvider.searchWeb', () => {
       })
     ) as unknown as typeof globalThis.fetch;
     const provider = new XAIProvider('xai-key');
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 3; i++) {
       expect((await provider.searchWeb('topic')).usage).toMatchObject({
         promptTokens: 32,
         completionTokens: 119,
+        visibleCompletionTokens: 9,
         totalTokens: 151
       });
     }

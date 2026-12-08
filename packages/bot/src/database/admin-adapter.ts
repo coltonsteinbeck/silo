@@ -671,11 +671,14 @@ export class AdminAdapter {
     try {
       const createdAt = new Date();
       const isSearch = event.command === 'search' || event.command === 'current-status-search';
-      const hasSearchUsage =
-        !isSearch || (event.inputTokens !== undefined && event.outputTokens !== undefined);
+      const hasSearchPricingInputs =
+        !isSearch ||
+        (Boolean(event.model?.trim()) &&
+          event.inputTokens !== undefined &&
+          event.outputTokens !== undefined);
       const hasUsageAnomaly = event.metadata?.usageAnomaly !== undefined;
       const cost =
-        event.provider && hasSearchUsage && !hasUsageAnomaly
+        event.provider && hasSearchPricingInputs && !hasUsageAnomaly
           ? await this.calculateEventCost({
               provider: event.provider,
               model: event.model,

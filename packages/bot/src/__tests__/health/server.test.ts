@@ -1,3 +1,4 @@
+import { TextChannel } from 'discord.js';
 import { PostgresAdapter } from '../../database/postgres';
 import { networkInterfaces } from 'node:os';
 import { describe, expect, mock, spyOn, test } from 'bun:test';
@@ -244,6 +245,42 @@ describe('HealthServer Discord health notifications', () => {
     else expect(notifyDiscordChannels).not.toHaveBeenCalled();
   });
 
+  test('shutdown alerts share a database probe under the notification deadline', async () => {
+    const send = mock(async () => {});
+    const channel = Object.assign(Object.create(TextChannel.prototype), { send });
+    const guild = { channels: { fetch: async () => channel } };
+    const client = {
+      ws: { ping: 25 },
+      isReady: () => true,
+      guilds: {
+        cache: new Map([
+          ['first', guild],
+          ['second', guild]
+        ])
+      }
+    };
+    const healthCheck = mock(async (signal: AbortSignal) => !signal.aborted);
+    const server = new HealthServer(
+      client as never,
+      { pool: {}, healthCheck } as never,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      AbortSignal.abort()
+    );
+    spyOn(
+      (server as unknown as { adminDb: { getAlertsChannel: (id: string) => Promise<string> } })
+        .adminDb,
+      'getAlertsChannel'
+    ).mockResolvedValue('alerts');
+    const deadline = AbortSignal.timeout(2000);
+    await server.notifyShutdown(deadline);
+    expect(healthCheck.mock.calls).toEqual([[deadline]]);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
   test('starts a second guild notification while the first lookup is slow', async () => {
     const shutdown = new AbortController();
     const first = Promise.withResolvers<string>();
@@ -325,7 +362,14 @@ test('HTTP health binds to loopback and shares in-flight and recently completed 
     expect((await second).status).toBe(200);
     await request();
     leader = false;
-    expect((await request()).status).toBe(503);
+    const unhealthy = await request();
+    expect(unhealthy.status).toBe(503);
+    expect(await unhealthy.json()).toMatchObject({
+      status: 'unhealthy',
+      database: { connected: true },
+      leader: { held: false },
+      discord: { ready: true }
+    });
     leader = true;
     expect(probe).toHaveBeenCalledTimes(1);
     probe.mockResolvedValue(buildHealth('unhealthy'));

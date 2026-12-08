@@ -24,9 +24,11 @@ describe('OpenAIProvider.searchWeb', () => {
         output_text: 'No game today.'
       }));
       (provider as any).client = { responses: { create } };
-      await provider.searchWeb('who does Alabama football play today?', {
+      const result = await provider.searchWeb('who does Alabama football play today?', {
         model: 'explicit-model'
       });
+      expect(result.model).toBeUndefined();
+      expect(result.requestedModel).toBe('explicit-model');
       const request = create.mock.calls[0]?.[0];
       expect(request?.instructions).toContain('Current UTC date: 2026-10-09.');
       expect(request?.instructions).toContain('Never call a different calendar date today');

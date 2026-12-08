@@ -1,3 +1,7 @@
+import {
+  unavailable as classifierUnavailable,
+  denied as classifierDenied
+} from '../services/local-media-safety';
 import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { calculateVideoQuotaCost } from '../services/media-quota';
 import { ChatInputCommandInteraction, SlashCommandBuilder } from 'discord.js';
@@ -234,21 +238,22 @@ export class VideoCommand implements Command {
           metadata: buildLangfuseTraceMetadata(generationMetadataInput)
         },
         async generation => {
+          const options = {
+            signal,
+            model: requestedModel,
+            duration,
+            resolution: effectiveResolution,
+            aspectRatio,
+            referenceImages: references
+          };
           const providerResult = await executeCommandMedia(
             interaction,
             this.quotaMiddleware,
             'video_tokens',
             quotaCost,
             signal,
-            () =>
-              provider.generateVideo(effectivePrompt, {
-                signal,
-                model: requestedModel,
-                duration,
-                resolution: effectiveResolution,
-                aspectRatio,
-                referenceImages: references
-              })
+            () => provider.generateVideo(effectivePrompt, options),
+            provider.prepareVideo?.bind(provider, effectivePrompt, options)
           );
 
           generation?.update({
@@ -308,7 +313,9 @@ export class VideoCommand implements Command {
         error
       });
       await interaction.editReply(
-        error instanceof MediaQuotaDeniedError
+        error instanceof MediaQuotaDeniedError ||
+          (error instanceof Error &&
+            [classifierUnavailable, classifierDenied].includes(error.message))
           ? error.message
           : 'Video generation failed. Please try again in a moment.'
       );

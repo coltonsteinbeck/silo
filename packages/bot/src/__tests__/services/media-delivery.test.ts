@@ -1,9 +1,12 @@
+import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { describe, expect, mock, spyOn, test } from 'bun:test';
 import * as mediaDownload from '../../services/media-download';
 import {
   buildMediaReplyPayload,
   resolveDeliverableMediaResult
 } from '../../services/media-delivery';
+
+fixtureMediaSafety();
 
 describe('media delivery', () => {
   test('propagates cancellation from the guarded downloader', async () => {
