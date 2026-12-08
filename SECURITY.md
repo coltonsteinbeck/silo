@@ -6,11 +6,7 @@ Security fixes are applied to the `main` branch. Please update to the latest rel
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities responsibly using one of the following channels (in order of preference):
-
-1. **GitHub Security Advisory** - Use the [Security Advisories](https://github.com/coltonsteinbeck/silo/security/advisories) feature on this repository for confidential disclosure.
-2. **Email** - security@coltonsteinbeck.dev (PGP key available upon request)
-3. **X (Twitter)** - [@coltonsteinbeck](https://x.com/coltonsteinbeck) for non-sensitive inquiries
+Contact [the maintainer on X](https://x.com/coltonsteinbeck) to arrange a private report. Share vulnerability details only after a private channel is established.
 
 **What to include:**
 - Clear description of the vulnerability
