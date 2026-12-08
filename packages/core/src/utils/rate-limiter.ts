@@ -15,43 +15,27 @@ export class RateLimiter {
     setInterval(() => this.cleanup(), windowMs).unref();
   }
 
-  check(
-    key: string,
-    maxRequests = this.maxRequests
-  ): { allowed: boolean; remaining: number; resetAt: number } {
+  hasCapacity(key: string): boolean {
+    return this.evaluate(key, this.maxRequests, false).allowed;
+  }
+
+  check(key: string, maxRequests = this.maxRequests) {
+    return this.evaluate(key, maxRequests, true);
+  }
+
+  private evaluate(key: string, maxRequests: number, consume: boolean) {
     const now = Date.now();
-    const entry = this.store.get(key);
     if (!Number.isFinite(maxRequests) || maxRequests < 1) {
       return { allowed: false, remaining: 0, resetAt: now + this.windowMs };
     }
-
-    if (!entry || now > entry.resetAt) {
-      const newEntry: RateLimitEntry = {
-        count: 1,
-        resetAt: now + this.windowMs
-      };
-      this.store.set(key, newEntry);
-      return {
-        allowed: true,
-        remaining: maxRequests - 1,
-        resetAt: newEntry.resetAt
-      };
+    let entry = this.store.get(key);
+    if (!entry || now > entry.resetAt) entry = { count: 0, resetAt: now + this.windowMs };
+    if (entry.count >= maxRequests) return { allowed: false, remaining: 0, resetAt: entry.resetAt };
+    if (consume) {
+      entry.count++;
+      this.store.set(key, entry);
     }
-
-    if (entry.count >= maxRequests) {
-      return {
-        allowed: false,
-        remaining: 0,
-        resetAt: entry.resetAt
-      };
-    }
-
-    entry.count++;
-    return {
-      allowed: true,
-      remaining: maxRequests - entry.count,
-      resetAt: entry.resetAt
-    };
+    return { allowed: true, remaining: maxRequests - entry.count, resetAt: entry.resetAt };
   }
 
   reset(key: string) {

@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mock } from 'bun:test';
 import { strict as assert } from 'node:assert';
+import type { AnalyticsEvent, TextGenerationResponse } from '@silo/core';
 import { runDiscordRegression, syntheticDiscordId } from './discord-regression.fixture';
 
 // Run with: bun --no-env-file packages/bot/src/__tests__/runtime/offline-startup-smoke.fixture.ts
@@ -20,7 +21,8 @@ globalThis.fetch = (() => {
 
 const startupMembershipChange = process.argv[2];
 const searchEnabled = startupMembershipChange === 'regression-search';
-const regression = startupMembershipChange === 'regression' || searchEnabled;
+const editedHandoff = startupMembershipChange === 'regression-edited';
+const regression = startupMembershipChange === 'regression' || searchEnabled || editedHandoff;
 const changingMembership =
   startupMembershipChange === 'join' || startupMembershipChange === 'leave';
 const scoped = changingMembership || regression;
@@ -50,7 +52,12 @@ const calls: string[] = [];
 const commandWrites: Array<{ route: string; body: Array<{ name: string; type: number }> }> = [];
 const claims = new Set<string>();
 const persisted: unknown[] = [];
+const deletedTurns: unknown[] = [];
+const previousRows: Array<Record<string, unknown>> = [];
 const modelInputs: unknown[] = [];
+const nextTextResponses: Array<TextGenerationResponse | Error> = [];
+const analyticsEvents: Array<Omit<AnalyticsEvent, 'id' | 'createdAt'>> = [];
+const quotaAccuracy: unknown[][] = [];
 let moderationUnavailable = false;
 
 mock.module('pg', () => ({
@@ -101,7 +108,14 @@ mock.module(source('database/postgres.ts'), () => ({
   PostgresAdapter: class {
     pool = {
       options: { connectionString: databaseUrl },
-      query: async (sql: string, values?: unknown[]) => {
+      query: async (query: string | { text: string }, values?: unknown[]) => {
+        const sql = typeof query === 'string' ? query : query.text;
+        if (sql.includes('voice_quota_database_identity'))
+          return { rows: [{ database_id: 'fixture-database-identity' }] };
+        if (sql.includes('app_private.forget_conversation_messages')) deletedTurns.push(values);
+        if (sql.includes('app_private.stage_discord_message_deletions')) {
+          return { rows: (values?.[2] as string[]).map(message_id => ({ message_id })) };
+        }
         if (!sql.includes('INSERT INTO assistant_message_ingress')) return { rows: [] };
         const id = String(values?.[0]);
         if (claims.has(id)) return { rows: [], rowCount: 0 };
@@ -124,7 +138,24 @@ mock.module(source('database/postgres.ts'), () => ({
     ) {
       return PostgresAdapter.prototype.claimAssistantMessage.call(this, message);
     }
-    async getPromptContext() {
+    stageDiscordMessageDeletions(guild: string, channel: string, ids: string[]) {
+      return PostgresAdapter.prototype.stageDiscordMessageDeletions.call(this, guild, channel, ids);
+    }
+    listPendingDiscordMessageDeletions(guild?: string) {
+      return PostgresAdapter.prototype.listPendingDiscordMessageDeletions.call(this, guild);
+    }
+    forgetConversationMessages(guild: string, channel: string, ids: string[]) {
+      return PostgresAdapter.prototype.forgetConversationMessages.call(this, guild, channel, ids);
+    }
+    async getPromptContext(query: { replyToMessageId?: string }) {
+      if (query.replyToMessageId && previousRows.length)
+        return {
+          messages: [...previousRows],
+          scope: 'reply_chain',
+          selectedTurnCount: 1,
+          excludedTurnCount: 0,
+          exclusionReasons: {}
+        };
       return {
         messages: [],
         scope: 'none',
@@ -179,9 +210,11 @@ if (regression) {
   const registry = await import(source('providers/registry.ts'));
   const promptSafety = await import(source('security/prompt-safety.ts'));
   promptSafety.setPromptSafetyRuntimeForTests({
-    moderationRunner: async () => {
+    moderationRunner: async (text: string) => {
       if (moderationUnavailable) throw new Error('Fixture moderation unavailable');
-      return { flaggedCategories: [], scores: {} };
+      return text === 'Fixture rejected candidate.'
+        ? { flaggedCategories: ['harassment'], scores: { harassment: 1 } }
+        : { flaggedCategories: [], scores: {} };
     }
   });
   mock.module(source('providers/registry.ts'), () => ({
@@ -216,11 +249,15 @@ if (regression) {
             isConfigured: () => true,
             generateText: async (messages: unknown) => {
               modelInputs.push(messages);
-              return {
-                content: 'The chain transfers power.',
-                model: 'fixture-text',
-                usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 }
-              };
+              const next = nextTextResponses.shift();
+              if (next instanceof Error) throw next;
+              return (
+                next ?? {
+                  content: 'The chain transfers power.',
+                  model: 'fixture-text',
+                  usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 }
+                }
+              );
             }
           }
         };
@@ -229,6 +266,10 @@ if (regression) {
   }));
   mock.module(source('database/admin-adapter.ts'), () => ({
     AdminAdapter: class {
+      async isGuildExempt(id: string) {
+        assert.equal(id, guildId);
+        return { rateLimitExempt: searchEnabled, quotaExempt: searchEnabled };
+      }
       async getVoiceQuotaDatabaseId() {
         return 'fixture-database-identity';
       }
@@ -242,7 +283,9 @@ if (regression) {
         calls.push('patch-notes-status-read');
         return null;
       }
-      async logEvent() {}
+      async logEvent(event: (typeof analyticsEvents)[number]) {
+        analyticsEvents.push(event);
+      }
     }
   }));
   const { QuotaMiddleware } = await import(source('middleware/quota.ts'));
@@ -257,7 +300,9 @@ if (regression) {
       getChargeableTextTokens() {
         return 6;
       }
-      async logAccuracy() {}
+      async logAccuracy(...args: unknown[]) {
+        quotaAccuracy.push(args);
+      }
       async recordUsage() {}
     }
   }));
@@ -273,6 +318,8 @@ if (regression) sanitizer.prewarmRuntime = async () => {};
 mock.module(source('security/index.ts'), () => ({
   ...security,
   guildManager: {
+    admitsGuild: async (id: string) => id === guildId,
+    acceptWaitlistPromotion: async () => false,
     init: () => calls.push('guild-manager-init-mocked'),
     updateActivity: async () => {},
     setClient: () => calls.push('guild-manager-client-mocked'),
@@ -317,6 +364,7 @@ globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
 const fixtureDirectory = mkdtempSync('/tmp/silo-offline-startup-');
 const cleanupDirectory = () => rmSync(fixtureDirectory, { recursive: true, force: true });
 process.once('exit', cleanupDirectory);
+process.env.SILO_VOICE_QUOTA_DIRECTORY = fixtureDirectory;
 process.chdir(fixtureDirectory);
 
 try {
@@ -337,8 +385,14 @@ try {
       calls,
       claims,
       persisted,
+      deletedTurns,
+      previousRows,
       modelInputs,
+      nextTextResponses,
+      analyticsEvents,
+      quotaAccuracy,
       commandWrites,
+      editedHandoff,
       searchEnabled,
       disableModeration: () => {
         moderationUnavailable = true;

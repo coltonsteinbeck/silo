@@ -1,3 +1,4 @@
+import { defaultModels } from './active-models';
 import { ConfigSchema, type Config } from './schema';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -211,16 +212,16 @@ export class ConfigLoader {
         openai: process.env.OPENAI_API_KEY
           ? {
               apiKey: process.env.OPENAI_API_KEY,
-              model: process.env.OPENAI_MODEL || 'gpt-6-luna',
-              imageModel: process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2.5-flare'
+              model: process.env.OPENAI_MODEL || defaultModels.openai.text,
+              imageModel: process.env.OPENAI_IMAGE_MODEL || defaultModels.openai.image
             }
           : undefined,
         xai: process.env.XAI_API_KEY
           ? {
               apiKey: process.env.XAI_API_KEY,
-              model: process.env.XAI_MODEL || 'grok-4.20-non-reasoning',
-              imageModel: process.env.XAI_IMAGE_MODEL || 'grok-imagine-image',
-              videoModel: process.env.XAI_VIDEO_MODEL || 'grok-imagine-video'
+              model: process.env.XAI_MODEL || defaultModels.xai.text,
+              imageModel: process.env.XAI_IMAGE_MODEL || defaultModels.xai.image,
+              videoModel: process.env.XAI_VIDEO_MODEL || defaultModels.xai.video
             }
           : undefined
       },

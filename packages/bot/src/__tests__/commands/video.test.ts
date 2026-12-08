@@ -1,3 +1,4 @@
+import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { GuildMember } from 'discord.js';
 import * as mediaDownload from '../../services/media-download';
 import { afterEach, beforeEach, describe, expect, mock, test, spyOn } from 'bun:test';
@@ -25,6 +26,8 @@ const testQuota = {
     return { allowed: true, value: await p.execute(p.requestedAmount) };
   }
 };
+
+fixtureMediaSafety();
 
 describe('VideoCommand', () => {
   let registry: any;
@@ -67,9 +70,45 @@ describe('VideoCommand', () => {
     expect(optionNames).not.toContain('videos');
   });
 
+  test.each([false, true])('prepares before marking quota attempted (ready=%p)', async ready => {
+    const events: string[] = [];
+    const dispatch = mock(async () => {
+      events.push('dispatch');
+      return { url: 'https://example.com/video.mp4', moderationPassed: true };
+    });
+    const generateVideo = mock(async () => {
+      throw new Error('unexpected fallback');
+    });
+    registry.getVideoProvider = mock(() => ({
+      name: 'xai',
+      isConfigured: () => true,
+      generateVideo,
+      prepareVideo: async () => {
+        events.push('prepare');
+        if (!ready) throw new Error('Local media safety classifier unavailable.');
+        return dispatch;
+      }
+    }));
+    const video = new VideoCommand(registry, {
+      executeReserved: async (params: any) => {
+        await params.beforeAttempt();
+        events.push('attempted');
+        return { allowed: true, value: await params.execute() };
+      }
+    } as never);
+    const interaction = createMockInteraction({ options: { prompt: 'Ocean waves' } }) as any;
+    interaction.options.getAttachment = mock(() => null);
+    await video.execute(interaction);
+    expect(generateVideo).not.toHaveBeenCalled();
+    expect(events).toEqual(ready ? ['prepare', 'attempted', 'dispatch'] : ['prepare']);
+    if (ready) expect(dispatch).toHaveBeenCalledTimes(1);
+    else expect(interaction._getReplies()).toContain('Local media safety classifier unavailable.');
+  });
+
   test('does not send a count option to provider', async () => {
     const generateVideo = mock(async () => ({
       url: 'https://example.com/video.mp4',
+      moderationPassed: true,
       model: 'grok-imagine-video',
       duration: 8
     }));
@@ -142,6 +181,7 @@ describe('VideoCommand', () => {
   test('blocks video prompt via moderation preflight before provider call', async () => {
     const generateVideo = mock(async () => ({
       url: 'https://example.com/video.mp4',
+      moderationPassed: true,
       model: 'grok-imagine-video',
       duration: 8
     }));
@@ -177,6 +217,7 @@ describe('VideoCommand', () => {
   test('uses moderation processedPrompt when invoking video provider', async () => {
     const generateVideo = mock(async () => ({
       url: 'https://example.com/video.mp4',
+      moderationPassed: true,
       model: 'grok-imagine-video',
       duration: 8
     }));
@@ -219,6 +260,7 @@ describe('VideoCommand', () => {
   test('does not expose prompt text or provider URL in generated video response', async () => {
     const generateVideo = mock(async () => ({
       url: 'https://example.com/video.mp4',
+      moderationPassed: true,
       model: 'grok-imagine-video',
       duration: 8
     }));
@@ -262,6 +304,7 @@ describe('VideoCommand', () => {
 
     const generateVideo = mock(async () => ({
       url: 'https://example.com/video.mp4',
+      moderationPassed: true,
       model: 'grok-imagine-video',
       duration: 8
     }));

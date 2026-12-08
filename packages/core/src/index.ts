@@ -1,3 +1,4 @@
+export * from './config/active-models';
 export * from './config/schema';
 export * from './config/loader';
 export * from './types/provider';

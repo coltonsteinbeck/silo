@@ -1,6 +1,8 @@
 import { expect, spyOn, test } from 'bun:test';
 import { logger } from '@silo/core';
-import { Client } from 'pg';
+import fs from 'node:fs';
+import { networkInterfaces } from 'node:os';
+import { Client, defaults } from 'pg';
 import {
   assertSessionLeaseTarget,
   getPostgresClientTarget,
@@ -83,15 +85,15 @@ test('preserves credentials with a host supplied by the environment or query', (
   expect(transport.ssl).toEqual({ rejectUnauthorized: true });
   expect(configured.ssl).not.toBe(false);
 
-  const local = new Client(
+  const overridden = new Client(
     resolvePostgresTransport(uri + '?host=db.example.test', false, { PGHOST: host })
   );
-  expect(getPostgresClientTarget(local)).toMatchObject({
+  expect(getPostgresClientTarget(overridden)).toMatchObject({
     host: 'db.example.test',
     user: 'fixture',
     password
   });
-  expect(local.ssl).toBe(false);
+  expect(overridden.ssl).toBeTruthy();
 });
 
 test('rejects certificate settings when the environment explicitly disables TLS', () => {
@@ -143,6 +145,88 @@ test('requires verified TLS for hosted Supabase and permits plain local developm
   expect(resolvePostgresTransport('postgresql://127.0.0.1/silo').ssl).toBe(false);
 });
 
+test.each([
+  ['postgresql://db.example.test/silo', {}, 'db.example.test'],
+  ['postgresql://192.0.2.25/silo', {}, '192.0.2.25'],
+  ['postgresql://previous.example/silo?host=db.example.test', {}, 'db.example.test'],
+  ['postgresql:///silo', { PGHOST: 'db.example.test' }, 'db.example.test']
+] as const)(
+  'uses verified TLS by default for the effective remote target %s',
+  (uri, environment, host) => {
+    const transport = resolvePostgresTransport(uri, false, environment);
+    expect(new URL(transport.connectionString).searchParams.get('sslmode')).toBe('verify-full');
+    const target = getPostgresClientTarget(new Client(transport));
+    expect(target.host).toBe(host);
+    expect(target.ssl).toBeTruthy();
+    expect(typeof target.ssl === 'object' && target.ssl?.rejectUnauthorized).not.toBe(false);
+  }
+);
+
+const loopbackAddresses = Object.values(networkInterfaces())
+  .flatMap(entries => entries ?? [])
+  .filter(({ internal }) => internal);
+const loopback =
+  loopbackAddresses.find(({ family }) => family === 'IPv4')?.address ??
+  loopbackAddresses[0]!.address;
+
+test('pins a hosts-file alias to its numeric peer and preserves the TLS identity when requested', () => {
+  const readHosts = spyOn(fs, 'readFileSync').mockReturnValue(
+    loopback + ' primary.example DEV.example # fixture'
+  );
+  try {
+    const url = 'postgresql://dev.example/silo';
+    const plain = new Client(resolvePostgresTransport(url, false, {}));
+    expect(plain.host).toBe(loopback);
+    expect(plain.ssl).toBe(false);
+    const tls = new Client(resolvePostgresTransport(url, true, {}));
+    expect(tls.host).toBe('dev.example');
+    expect(tls.ssl).toBeTruthy();
+    readHosts.mockReturnValue(loopback + ' dev.example\n192.0.2.25 dev.example');
+    expect(new Client(resolvePostgresTransport(url, false, {})).ssl).toBeTruthy();
+    readHosts.mockImplementation(() => {
+      throw new Error('fixture: no hosts file');
+    });
+    expect(new Client(resolvePostgresTransport(url, false, {})).ssl).toBeTruthy();
+  } finally {
+    readHosts.mockRestore();
+  }
+});
+
+test('pins the local target when the URL and environment omit the host', () => {
+  const previousHost = defaults.host;
+  try {
+    defaults.host = 'db.example.test';
+    const config = resolvePostgresTransport('postgresql:///silo', false, {});
+    expect(getPostgresClientTarget(new Client(config))).toMatchObject({
+      host: loopback,
+      ssl: false
+    });
+  } finally {
+    defaults.host = previousHost;
+  }
+});
+
+test('the app pool uses verified TLS even when DB_SSL does not opt in', async () => {
+  const adapter = new PostgresAdapter('postgresql://db.example.test/silo', { ssl: false });
+  try {
+    expect(new URL(adapter.pool.options.connectionString!).searchParams.get('sslmode')).toBe(
+      'verify-full'
+    );
+    expect(new Client(adapter.pool.options).ssl).toBeTruthy();
+  } finally {
+    await adapter.disconnect();
+  }
+});
+
+test.each([
+  ...loopbackAddresses.map(
+    ({ address, family }) => `postgresql://${family === 'IPv6' ? `[${address}]` : address}/silo`
+  ),
+  'postgresql://silo@postgres:5432/silo?sslmode=disable'
+])('preserves local and explicit Compose plaintext settings for %s', uri => {
+  expect(new Client(resolvePostgresTransport(uri, false, {})).ssl).toBe(false);
+});
+
 test('explicit database TLS overrides PGSSLMODE without relaxing URL conflicts', () => {
   const environment = { PGSSLMODE: 'disable' };
   const url = 'postgresql://db.example.test/silo';
@@ -160,6 +244,13 @@ test.each(['false', '0'])('normalizes ssl=%s to disabled for local PostgreSQL', 
   expect(() =>
     resolvePostgresTransport(`postgresql://db.example.supabase.co/silo?ssl=${value}`)
   ).toThrow('server certificate verification');
+});
+
+test('requires a socket path before permitting Unix socket transport', () => {
+  expect(() => resolvePostgresTransport('socket:///?db=silo')).not.toThrow();
+  expect(() => resolvePostgresTransport('socket://?db=silo')).toThrow(
+    'Invalid PostgreSQL socket path'
+  );
 });
 
 test('prefers plaintext for a socket without an explicit TLS requirement', () => {
@@ -201,10 +292,14 @@ test('keeps local allow mode plaintext and upgrades a required TLS connection', 
   );
   expect(uriTransport.ssl).toEqual({ rejectUnauthorized: true });
   expect(new URL(uriTransport.connectionString).searchParams.get('sslmode')).toBe('verify-full');
+  expect(new Client(resolvePostgresTransport('postgresql:///silo', false, environment)).ssl).toBe(
+    false
+  );
   expect(
-    new Client(resolvePostgresTransport('postgresql://db.example.test/silo', false, environment))
-      .ssl
-  ).toBe(false);
+    resolvePostgresTransport('postgresql://db.example.test/silo', false, environment).ssl
+  ).toEqual({
+    rejectUnauthorized: true
+  });
   expect(
     resolvePostgresTransport('postgresql://db.example.supabase.co/silo', false, environment).ssl
   ).toEqual({ rejectUnauthorized: true });
@@ -232,6 +327,7 @@ test('refuses TLS transports when process-wide certificate verification is disab
   const environment = { NODE_TLS_REJECT_UNAUTHORIZED: '0' };
   for (const url of [
     'postgresql://db.example.supabase.co/silo',
+    'postgresql://db.example.test/silo',
     'postgresql://db.example.test/silo?sslmode=require',
     'postgresql://db.example.test/silo?sslrootcert=local-ca.pem'
   ]) {
@@ -239,9 +335,7 @@ test('refuses TLS transports when process-wide certificate verification is disab
       'server certificate verification'
     );
   }
-  expect(
-    resolvePostgresTransport('postgresql://db.example.test/silo', false, environment).ssl
-  ).toBe(false);
+  expect(resolvePostgresTransport('postgresql:///silo', false, environment).ssl).toBe(false);
 });
 
 test.each(['?ssl=no-verify', '?sslmode=no-verify'])(

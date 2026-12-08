@@ -1,6 +1,6 @@
 {
   "name": "@silo/core",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "type": "module",
   "main": "./src/index.ts",
   "scripts": {
@@ -14,6 +14,6 @@
   },
   "devDependencies": {
     "@types/bun": "latest",
-    "typescript": "^5.6.0"
+    "typescript": "^6.0.2"
   }
 }

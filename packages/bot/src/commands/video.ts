@@ -1,7 +1,11 @@
+import {
+  unavailable as classifierUnavailable,
+  denied as classifierDenied
+} from '../services/local-media-safety';
 import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { calculateVideoQuotaCost } from '../services/media-quota';
 import { ChatInputCommandInteraction, SlashCommandBuilder } from 'discord.js';
-import { logger } from '@silo/core';
+import { defaultModels, logger } from '@silo/core';
 import { Command } from './types';
 import { executeCommandMedia, MediaQuotaDeniedError } from './media-execution';
 import { ProviderRegistry } from '../providers/registry';
@@ -16,7 +20,7 @@ import { buildMediaReplyPayload } from '../services/media-delivery';
 import { withLangfuseGeneration, summarizeTextForTrace } from '../telemetry/langfuse-client';
 import { buildLangfuseTags, buildLangfuseTraceMetadata } from '../telemetry/langfuse-metadata';
 
-const XAI_VIDEO_MODEL = 'grok-imagine-video';
+const XAI_VIDEO_MODEL = defaultModels.xai.video;
 
 interface VideoUrlSecurityOptions {
   policy?: UrlPolicyOptions;
@@ -234,21 +238,22 @@ export class VideoCommand implements Command {
           metadata: buildLangfuseTraceMetadata(generationMetadataInput)
         },
         async generation => {
+          const options = {
+            signal,
+            model: requestedModel,
+            duration,
+            resolution: effectiveResolution,
+            aspectRatio,
+            referenceImages: references
+          };
           const providerResult = await executeCommandMedia(
             interaction,
             this.quotaMiddleware,
             'video_tokens',
             quotaCost,
             signal,
-            () =>
-              provider.generateVideo(effectivePrompt, {
-                signal,
-                model: requestedModel,
-                duration,
-                resolution: effectiveResolution,
-                aspectRatio,
-                referenceImages: references
-              })
+            () => provider.generateVideo(effectivePrompt, options),
+            provider.prepareVideo?.bind(provider, effectivePrompt, options)
           );
 
           generation?.update({
@@ -256,7 +261,7 @@ export class VideoCommand implements Command {
             output: {
               hasContent: Boolean(providerResult.url),
               duration: providerResult.duration || duration,
-              moderationPassed: providerResult.moderationPassed ?? true
+              moderationPassed: providerResult.moderationPassed === true
             },
             metadata: buildLangfuseTraceMetadata({
               ...generationMetadataInput,
@@ -288,8 +293,7 @@ export class VideoCommand implements Command {
         logger.warn('Video inline upload unavailable', {
           guildId: interaction.guildId,
           userId: interaction.user.id,
-          reason: inlineVideo.failureReason,
-          mediaUrl: result.url
+          reason: inlineVideo.failureReason
         });
         await interaction.editReply({
           content:
@@ -309,7 +313,9 @@ export class VideoCommand implements Command {
         error
       });
       await interaction.editReply(
-        error instanceof MediaQuotaDeniedError
+        error instanceof MediaQuotaDeniedError ||
+          (error instanceof Error &&
+            [classifierUnavailable, classifierDenied].includes(error.message))
           ? error.message
           : 'Video generation failed. Please try again in a moment.'
       );

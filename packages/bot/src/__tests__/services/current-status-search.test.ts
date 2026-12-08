@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { GuildMember } from 'discord.js';
 import { RateLimiter } from '@silo/core';
 import {
@@ -8,12 +8,20 @@ import {
   ownPriorUserTexts
 } from '../../services/current-status-search';
 
+beforeEach(() => {
+  spyOn(globalThis, 'fetch').mockImplementation(
+    Object.assign(async () => Response.json({}), { preconnect: fetch.preconnect })
+  );
+});
+afterEach(() => mock.restore());
+
 const topic = 'Has Sample Game released yet?';
 const sourced = {
   content: 'The official release page lists the current status.',
   citations: [{ url: 'https://example.org/releases/sample-game' }],
   searchCalls: 1,
   model: 'fixture-search-model',
+  requestedModel: 'configured-search-fixture',
   usage: { promptTokens: 25, completionTokens: 40, totalTokens: 65 }
 };
 
@@ -21,6 +29,7 @@ function fixture(
   options: {
     enabled?: boolean;
     response?: typeof sourced;
+    urlPolicy?: { allowlistDomains?: string[]; safeBrowsingApiKey?: string };
     providerError?: Error;
     shutdownSignal?: AbortSignal;
     limiter?: RateLimiter;
@@ -59,6 +68,7 @@ function fixture(
     quota: { executeReserved } as any,
     permissions: { getRateLimits } as any,
     enabled: options.enabled ?? true,
+    urlPolicy: { safeBrowsingApiKey: 'synthetic-fixture', ...options.urlPolicy },
     limiter: options.limiter,
     shutdownSignal: options.shutdownSignal,
     logUsage,
@@ -293,6 +303,7 @@ describe('bounded current-status search', () => {
       inputTokens: 25,
       outputTokens: 40,
       tokensUsed: 65,
+      metadata: { requestedModel: 'configured-search-fixture' },
       success: true
     });
   });
@@ -334,7 +345,7 @@ describe('bounded current-status search', () => {
       response: { ...sourced, content: 'A'.repeat(3000) }
     }).lookup({ ...f.input, maxResponseLength: 1700 });
     expect(withNotice.content.length).toBeLessThanOrEqual(1700);
-    expect(withNotice.content).toEndWith('https://example.org/releases/sample-game');
+    expect(withNotice.content).toEndWith('<https://example.org/releases/sample-game>');
   });
 
   test('provider failure and safety denial fail honestly', async () => {
@@ -371,4 +382,31 @@ describe('bounded current-status search', () => {
     ).toBe(false);
     expect(wrongGuild.executeReserved).not.toHaveBeenCalled();
   });
+});
+
+test('current status withholds results with no publishable source and retains the provider receipt', async () => {
+  const f = fixture({
+    urlPolicy: { allowlistDomains: ['docs.example'] },
+    response: {
+      ...sourced,
+      content: 'See [more](https://uncited.example/path).',
+      citations: [{ url: 'https://other.example/status' }]
+    }
+  });
+  const result = await f.lookup(f.input);
+  expect(result.searched).toBe(true);
+  expect(result.content).toContain('verify');
+  expect(result.content).not.toContain('https://');
+  expect(f.logUsage).toHaveBeenCalledTimes(1);
+});
+
+test('conversational search withholds citations without a reputation verdict', async () => {
+  const f = fixture({ urlPolicy: { safeBrowsingApiKey: '' } });
+  const result = await f.lookup(f.input);
+  expect(result.content).toContain('verify');
+  expect(result.content).not.toContain('https://');
+  expect(result.searched).toBe(false);
+  expect(f.executeReserved).not.toHaveBeenCalled();
+  expect(f.searchWeb).not.toHaveBeenCalled();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
 });

@@ -1,3 +1,4 @@
+import { withGuardrailQuota, type AuxiliaryQuota } from '../../middleware/auxiliary-quota';
 import { afterEach, describe, expect, mock, test } from 'bun:test';
 import { withEnv } from '@silo/core/test-setup';
 import {
@@ -75,6 +76,70 @@ describe('openai-guardrails adapter', () => {
     }
   });
 
+  test('moderation preserves its exact payload and only chat reserves completion tokens', async () => {
+    cleanup = withEnv({
+      OPENAI_GUARDRAILS_ENABLED: 'true',
+      OPENAI_API_KEY: 'fixture',
+      OPENAI_GUARDRAILS_REASONING_EFFORT: 'low'
+    });
+    const previous = globalThis.fetch;
+    const forwarded: Array<{ path: string; body: string }> = [];
+    const reservations: Array<{ amount: number; actual: number }> = [];
+    const quota = {
+      operationKey: 'fixture',
+      middleware: {
+        executeReserved: async (request: any) => {
+          const value = await request.execute();
+          reservations.push({
+            amount: request.requestedAmount,
+            actual: request.getActualAmount(value)
+          });
+          return { allowed: true, value };
+        }
+      }
+    } as unknown as AuxiliaryQuota;
+    const moderationBody = JSON.stringify({
+      model: 'omni-moderation-latest',
+      input: 'ordinary fixture'
+    });
+    globalThis.fetch = (async (input, init) => {
+      forwarded.push({ path: new URL(String(input)).pathname, body: String(init?.body) });
+      return Response.json({ usage: { completion_tokens: 3 } });
+    }) as typeof fetch;
+    setGuardrailsRuntimeForTests({
+      guardrailLlmClient: { withOptions: ({ fetch }: any) => ({ fetch }) } as any,
+      module: {
+        runGuardrails: async (_text: unknown, _bundle: unknown, context: any) => {
+          await context.guardrailLlm.fetch('https://api.openai.com/v1/moderations', {
+            method: 'POST',
+            body: moderationBody
+          });
+          await context.guardrailLlm.fetch('https://api.openai.com/v1/chat/completions', {
+            method: 'POST',
+            body: JSON.stringify({ model: 'fixture', temperature: 0 })
+          });
+          return [];
+        }
+      } as any
+    });
+    try {
+      const decision = await withGuardrailQuota(
+        () => quota,
+        () => evaluateCustomSystemPromptGuardrails('Be helpful.', { failClosedOnError: true })
+      );
+      expect(decision.allowed).toBe(true);
+      expect(forwarded.map(x => x.path)).toEqual(['/v1/moderations', '/v1/chat/completions']);
+      expect(forwarded[0]?.body).toBe(moderationBody);
+      expect(JSON.parse(forwarded[1]!.body)).toEqual({
+        model: 'fixture',
+        reasoning_effort: 'low',
+        max_completion_tokens: 4096
+      });
+      expect(reservations).toEqual([{ amount: 4096, actual: 3 }]);
+    } finally {
+      globalThis.fetch = previous;
+    }
+  });
   test('reports disabled when env flag is not set', () => {
     cleanup = withEnv({ OPENAI_GUARDRAILS_ENABLED: undefined });
 

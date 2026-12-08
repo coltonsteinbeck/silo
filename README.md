@@ -2,6 +2,8 @@
 
 Self-hosted Discord bot framework with customizable AI providers, advanced memory, realtime voice, and extensible architecture. Supports both self-hosted and hosted/SaaS deployment modes.
 
+User-supplied images and generated media require a healthy local classifier. See [local media safety](docs/LOCAL_MEDIA_SAFETY.md) for configuration and validation.
+
 ## Quick Start
 
 For a contributor setup with no Discord token, provider keys, or hosted database:
@@ -18,17 +20,16 @@ loopback-only database and apply the migrations:
 
 ```bash
 docker compose up -d --wait postgres
-bun run migrate:local --db-url 'postgresql://silo:silo_dev@127.0.0.1:5432/silo'
+MIGRATE_ENV_FILE=.env.example bun run migrate:local
 ```
 
-The connection string above is for the disposable development database. See
+The example environment selects the disposable development database. See
 [Contributing](CONTRIBUTING.md) for development and review checks.
 
 ### Prerequisites
 
 - Bun 1.4.5 (the validated release runtime)
-- PostgreSQL database (local Docker, Supabase, or any Postgres provider)
-- Redis (for rate limiting)
+- PostgreSQL with the pgvector extension (included in the Docker database)
 - Discord Bot Token
 
 ### Local Setup with Docker
@@ -82,6 +83,8 @@ bun run setup  # Installs deps, starts Docker, runs migrations
 
 ### Setup with Supabase (or any Postgres)
 
+Remote migration and refresh clients verify the database hostname and certificate chain. Set `PGSSLROOTCERT` to the trusted CA bundle for your database. Supply connection URLs through the target environment variables.
+
 The bot holds one PostgreSQL session advisory lock per Discord application before migrations or login. Use a direct connection or session-mode pooler; transaction-mode pooling cannot preserve the runtime lease. Every instance of the same application must use the same database. The lease uses one dedicated connection in addition to the application pool, checks ownership every five seconds, and terminates the process on connection loss, a failed ownership check, or an expired ten-second heartbeat window. `/health` includes `leader.held` and requires it for healthy status. Stop the previous instance before starting its replacement.
 
 Build with `bun run build` before using the PM2 example, which runs `packages/bot/dist/index.js`.
@@ -103,8 +106,6 @@ bash scripts/migrate.sh --target remote --status
 # Apply only pending migrations (remote target)
 bash scripts/migrate.sh --target remote
 
-# Start local Redis
-docker run -d -p 6379:6379 redis:7-alpine
 ```
 
 Edit `.env` with your credentials:
@@ -113,7 +114,6 @@ Edit `.env` with your credentials:
 DISCORD_TOKEN=your_bot_token
 DISCORD_CLIENT_ID=your_client_id
 DATABASE_URL=postgresql://...  # Your Postgres connection string
-REDIS_URL=redis://localhost:6379
 OPENAI_API_KEY=your_openai_key  # For text, images, and voice
 # or
 XAI_API_KEY=your_xai_key  # For text, images, and video
@@ -125,7 +125,7 @@ XAI_API_KEY=your_xai_key  # For text, images, and video
 # Development
 bun run dev:bot
 
-# Production (with sharding)
+# Production
 bun run start:prod
 ```
 
@@ -208,6 +208,12 @@ For rollout and trace details, see [docs/AGENT_GRAPH.md](docs/AGENT_GRAPH.md).
 
 For the standalone Docker command below, set `SILO_VOICE_QUOTA_DIRECTORY` in
 `.env` to `/var/lib/voice-quota/journal` so the journal uses the mounted volume.
+Set `DATABASE_URL` to your PostgreSQL server. The bot defaults to certificate-verified
+TLS for remote hosts. Unix sockets and OS-reported loopback addresses allow
+plaintext by default. A name mapped exclusively to loopback in the system hosts
+file is pinned to its numeric address for plaintext connections.
+`DB_SSL=true` requires verified TLS for local connections too. The supplied Compose
+configuration explicitly uses `sslmode=disable` for its private database connection.
 
 ```bash
 # Build a release image from a clean, committed checkout
@@ -220,9 +226,14 @@ docker run -d \
   --mount type=volume,source=silo_voice_quota,target=/var/lib/voice-quota \
   --restart unless-stopped \
   silo-bot:latest
+```
 
-# Or with docker-compose (includes Postgres + Redis)
-docker-compose -f docker-compose.prod.yml up -d
+For bundled PostgreSQL, set `POSTGRES_PASSWORD` in `.env` before the first start.
+Keep the existing password when reusing a volume. The bot connects to the bundled
+database without TLS over the Compose network, and Compose keeps the database port internal.
+
+```bash
+docker compose -f docker-compose.prod.yml up -d
 ```
 
 ### Data Refresh Workflow (Prod -> Local -> Dev Branch)

@@ -1,3 +1,4 @@
+import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { XAIProvider } from '../../providers/xai';
 
@@ -9,6 +10,66 @@ function jsonResponse(payload: unknown, status = 200): Response {
     headers: { 'Content-Type': 'application/json' }
   });
 }
+
+test.each([true, false])(
+  'uses an envelope URL only with its own affirmative decision (%p)',
+  async approved => {
+    const previous = globalThis.fetch;
+    globalThis.fetch = mock(async () =>
+      Response.json({
+        data: [{ model: 'snapshot', respect_moderation: true }],
+        url: 'https://example.invalid/file',
+        respect_moderation: approved
+      })
+    ) as unknown as typeof fetch;
+    try {
+      const result = await new XAIProvider(
+        'test',
+        undefined,
+        undefined,
+        undefined,
+        'https://example.invalid/v1'
+      ).generateImage('scene');
+      expect(result).toMatchObject({
+        model: 'snapshot',
+        moderationPassed: approved,
+        url: approved ? 'https://example.invalid/file' : ''
+      });
+    } finally {
+      globalThis.fetch = previous;
+    }
+  }
+);
+test('keeps the xAI image model reported on the response envelope', async () => {
+  const previous = globalThis.fetch;
+  const fetchResponse = mock(async (_input: unknown, _init?: FetchInit) =>
+    jsonResponse({
+      model: 'reported-image-fixture',
+      data: [{ url: 'https://example.com/image.png' }]
+    })
+  );
+  globalThis.fetch = fetchResponse as unknown as typeof fetch;
+  try {
+    const image = await new XAIProvider(
+      'test',
+      undefined,
+      undefined,
+      undefined,
+      'https://configured.example/v1'
+    ).generateImage('scene', {
+      model: 'grok-imagine-image'
+    });
+    expect(JSON.parse(String(fetchResponse.mock.calls[0]?.[1]?.body)).model).toBe(
+      'grok-imagine-image'
+    );
+    expect(image.model).toBe('reported-image-fixture');
+    expect(image.moderationPassed).toBe(false);
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
+fixtureMediaSafety();
 
 describe('XAIProvider.searchWeb', () => {
   test.each(['search', 'image'])(
@@ -28,7 +89,13 @@ describe('XAIProvider.searchWeb', () => {
         );
       }) as unknown as typeof fetch;
       try {
-        const provider = new XAIProvider('test');
+        const provider = new XAIProvider(
+          'test',
+          undefined,
+          undefined,
+          undefined,
+          'https://configured.example/v1'
+        );
         if (kind === 'image') await provider.generateImage('scene', { signal: caller.signal });
         else await provider.searchWeb('query', { signal: caller.signal });
         expect(timeout).toHaveBeenCalledWith(kind === 'image' ? 180_000 : 30_000);
@@ -50,6 +117,31 @@ describe('XAIProvider.searchWeb', () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+  });
+
+  test.each([true, false])(
+    'bounds successful metadata with and without a declared size (%s)',
+    async declared => {
+      const content = JSON.stringify({ output_text: 'a'.repeat(2 * 1024 * 1024) });
+      globalThis.fetch = mock(
+        async () =>
+          new Response(content, {
+            headers: declared ? { 'content-length': String(content.length) } : {}
+          })
+      ) as unknown as typeof fetch;
+      await expect(new XAIProvider('fixture').searchWeb('test')).rejects.toThrow(/size limit/);
+    }
+  );
+
+  test('oversized error details retain the HTTP status without parsing the body', async () => {
+    globalThis.fetch = mock(
+      async () =>
+        new Response(JSON.stringify({ message: 'moderation' + ' '.repeat(65536) }), { status: 400 })
+    ) as unknown as typeof fetch;
+    await expect(new XAIProvider('fixture').searchWeb('test')).rejects.toMatchObject({
+      status: 400,
+      message: 'xAI API error (400)'
+    });
   });
 
   test('uses only documented web_search tools and maps usage from output_text', async () => {
@@ -87,6 +179,7 @@ describe('XAIProvider.searchWeb', () => {
       searchCalls: undefined,
       citations: [],
       model: 'grok-search',
+      requestedModel: 'grok-4.20-non-reasoning',
       usage: {
         promptTokens: 5,
         completionTokens: 7,
@@ -107,6 +200,10 @@ describe('XAIProvider.searchWeb', () => {
               {
                 text: 'Search ',
                 annotations: [
+                  {
+                    type: 'other_annotation',
+                    url: 'https://uncited.example/irrelevant'
+                  },
                   {
                     type: 'url_citation',
                     url: 'https://example.com/one',
@@ -162,7 +259,8 @@ describe('XAIProvider.searchWeb', () => {
         endIndex: 6
       }
     ]);
-    expect(result.model).toBe('grok-search-beta');
+    expect(result.model).toBeUndefined();
+    expect(result.requestedModel).toBe('grok-search-beta');
     expect(result.usage).toEqual({
       promptTokens: 2,
       completionTokens: 3,
@@ -218,6 +316,12 @@ describe('XAIProvider.searchWeb', () => {
         output_tokens: 119,
         total_tokens: 151,
         output_tokens_details: { reasoning_tokens: 110 }
+      },
+      {
+        input_tokens: 32,
+        output_tokens: 9,
+        total_tokens: 151,
+        output_tokens_details: { reasoning_tokens: 110 }
       }
     ];
     globalThis.fetch = mock(async () =>
@@ -227,10 +331,11 @@ describe('XAIProvider.searchWeb', () => {
       })
     ) as unknown as typeof globalThis.fetch;
     const provider = new XAIProvider('xai-key');
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 3; i++) {
       expect((await provider.searchWeb('topic')).usage).toMatchObject({
         promptTokens: 32,
         completionTokens: 119,
+        visibleCompletionTokens: 9,
         totalTokens: 151
       });
     }

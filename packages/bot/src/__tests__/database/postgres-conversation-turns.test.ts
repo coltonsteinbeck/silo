@@ -53,6 +53,7 @@ function conversationRow(overrides: Partial<ConversationRow> = {}): Conversation
 
 function conversationTurn(overrides: Partial<ConversationTurn> = {}): ConversationTurn {
   return {
+    sourceCreatedAt: new Date(),
     turnId: '00000000-0000-4000-8000-000000000010',
     requesterUserId: 'requester-1',
     promptEligible: true,
@@ -243,10 +244,18 @@ describe('PostgresAdapter prompt context', () => {
     const [sql, params] = query.mock.calls[0] as unknown as [string, unknown[]];
     expect(sql).toContain('WITH RECURSIVE eligible_turns AS');
     expect(sql).toContain('JOIN eligible_turns eligible ON eligible.turn_id = candidate.turn_id');
+    expect(sql).toContain("created_at >= NOW() - ($6 * INTERVAL '1 millisecond')");
     expect(sql).toContain('JOIN conversation_messages current_user_message');
     expect(sql).not.toContain('JOIN conversation_messages current_user\n');
     expect(sql).not.toContain('requester_user_id = $');
-    expect(params).toEqual(['discord-assistant-newer', 'guild-1', 'channel-1', 'prompt-hash-1', 2]);
+    expect(params).toEqual([
+      'discord-assistant-newer',
+      'guild-1',
+      'channel-1',
+      'prompt-hash-1',
+      2,
+      30 * 60 * 1000
+    ]);
     expect(result.scope).toBe('reply_chain');
     expect(result.selectedTurnCount).toBe(2);
     expect(result.excludedTurnCount).toBe(0);
@@ -287,7 +296,14 @@ describe('PostgresAdapter prompt context', () => {
     expect(sql).toContain('AND candidate.prompt_hash = $4');
     expect(sql).toContain('WHERE eligible.turn_id = candidate.turn_id');
     expect(sql).toContain("THEN 'reply_ancestor_ineligible'");
-    expect(params).toEqual(['discord-assistant-1', 'guild-1', 'channel-1', 'prompt-hash-1', 3]);
+    expect(params).toEqual([
+      'discord-assistant-1',
+      'guild-1',
+      'channel-1',
+      'prompt-hash-1',
+      3,
+      30 * 60 * 1000
+    ]);
     expect(result.scope).toBe('reply_chain');
     expect(result.selectedTurnCount).toBe(1);
     expect(result.messages).toHaveLength(2);
@@ -324,6 +340,8 @@ describe('PostgresAdapter storeConversationTurn', () => {
     const client = {
       query: mock(async (sql: string, params?: unknown[]) => {
         calls.push({ sql, params });
+        if (sql.includes('conversation_write_allowed'))
+          return { rows: [{ allowed: true }], rowCount: 1 };
         if (!sql.includes('INSERT INTO conversation_messages')) {
           return { rows: [], rowCount: 0 };
         }
@@ -356,6 +374,7 @@ describe('PostgresAdapter storeConversationTurn', () => {
 
     expect(calls.map(call => call.sql.trim().split(/\s+/)[0])).toEqual([
       'BEGIN',
+      'SELECT',
       'INSERT',
       'INSERT',
       'COMMIT'
@@ -372,6 +391,8 @@ describe('PostgresAdapter storeConversationTurn', () => {
     let insertCount = 0;
     const client = {
       query: mock(async (sql: string) => {
+        if (sql.includes('conversation_write_allowed'))
+          return { rows: [{ allowed: true }], rowCount: 1 };
         if (sql.includes('INSERT INTO conversation_messages')) {
           insertCount += 1;
           if (insertCount === 2) {

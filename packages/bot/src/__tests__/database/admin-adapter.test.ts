@@ -179,6 +179,29 @@ describe('AdminAdapter cost helpers', () => {
     expect(await adapter.calculateEventCost(usage)).toBe(0);
   });
 
+  test.each([
+    ['missing input', [{ input_cost_per_1k: null, output_cost_per_1k: '0.001' }]],
+    ['negative input', [{ input_cost_per_1k: '-0.005', output_cost_per_1k: '0.001' }]],
+    ['non-finite input', [{ input_cost_per_1k: 'NaN', output_cost_per_1k: '0.001' }]],
+    [
+      'overlapping rates',
+      [
+        { input_cost_per_1k: '0.007', output_cost_per_1k: '0.001' },
+        { input_cost_per_1k: '0.005', output_cost_per_1k: '0.001' }
+      ]
+    ]
+  ] as const)('does not calculate a cost with %s', async (_scenario, rows) => {
+    pool._setQueryResults([{ rows: [...rows], rowCount: rows.length }]);
+    expect(
+      await adapter.calculateEventCost({
+        provider: 'fixture',
+        model: 'text',
+        inputTokens: 1000,
+        outputTokens: 1000
+      })
+    ).toBeNull();
+  });
+
   test('prices direct image usage by input modality and keeps missing usage unknown', async () => {
     const row = {
       input_cost_per_1k: '0.005',
@@ -210,6 +233,7 @@ describe('AdminAdapter cost helpers', () => {
       eventType: 'provider_usage',
       command: 'image_generation',
       provider: 'openai',
+      model: 'fixture-model',
       imageInputTokens: 0,
       success: true
     });
@@ -230,6 +254,24 @@ describe('AdminAdapter cost helpers', () => {
     expect(events.map(event => event.estimatedCostUsd)).toEqual([undefined, 0]);
   });
 
+  test('keeps measured text usage unpriced when only the requested model is known', async () => {
+    await adapter.logEvent({
+      guildId: 'guild-1',
+      userId: 'user-1',
+      eventType: 'message_response',
+      provider: 'openai',
+      inputTokens: 12,
+      outputTokens: 14,
+      tokensUsed: 26,
+      metadata: { requestedModel: 'requested-text' },
+      success: true
+    });
+    expect(pool.query.mock.calls).toHaveLength(1);
+    const values = pool.query.mock.calls[0]?.[1];
+    expect(values?.slice(5, 9)).toEqual([null, 12, 14, 26]);
+    expect(values?.[13]).toBeNull();
+  });
+
   test('stores an unknown cost when current-status search usage is unavailable', async () => {
     await adapter.logEvent({
       guildId: 'guild-1',
@@ -243,6 +285,30 @@ describe('AdminAdapter cost helpers', () => {
     expect(pool.query.mock.calls).toHaveLength(1);
     expect(pool.query.mock.calls[0]?.[1]?.[13]).toBeNull();
   });
+
+  test.each(['search', 'current-status-search'])(
+    'stores an unknown %s cost when only the requested model is known',
+    async command => {
+      await adapter.logEvent({
+        guildId: 'guild-1',
+        userId: 'user-1',
+        eventType: 'provider_usage',
+        command,
+        provider: 'openai',
+        inputTokens: 12,
+        outputTokens: 14,
+        tokensUsed: 26,
+        metadata: { requestedModel: 'requested-search' },
+        success: true
+      });
+      expect(pool.query.mock.calls).toHaveLength(1);
+      expect(pool.query.mock.calls[0]?.[1]?.[5]).toBeNull();
+      expect(pool.query.mock.calls[0]?.[1]?.[13]).toBeNull();
+      expect(pool.query.mock.calls[0]?.[1]?.[12]).toBe(
+        JSON.stringify({ requestedModel: 'requested-search' })
+      );
+    }
+  );
 
   test('getGuildCostAggregate uses duration_ms for voice minute aggregation', async () => {
     pool._setQueryResults([

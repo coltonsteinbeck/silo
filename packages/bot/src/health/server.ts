@@ -4,6 +4,7 @@
  * Lightweight HTTP server for Docker healthchecks and healthchecks.io integration
  */
 
+import { networkInterfaces } from 'node:os';
 import { Client, TextChannel } from 'discord.js';
 import { PostgresAdapter } from '../database/postgres';
 import { AdminAdapter } from '../database/admin-adapter';
@@ -35,6 +36,7 @@ export class HealthServer {
   private resourceSampleInterval: Timer | null = null;
   private adminDb: AdminAdapter | null = null;
   private startTime = Date.now();
+  private httpHealth?: { until: number; pending: Promise<HealthStatus> };
   private lastHealthchecksStatus: 'healthy' | 'unhealthy' | null = null;
   private consecutiveUnhealthyChecks = 0;
   private discordConsecutiveUnhealthyChecks = 0;
@@ -63,23 +65,45 @@ export class HealthServer {
 
   async start(): Promise<void> {
     // Try to start server, with fallback ports if primary is in use
+    const loopback = Object.values(networkInterfaces())
+      .flat()
+      .find(entry => entry?.internal && entry.family === 'IPv4');
+    if (!loopback) throw new Error('Health server requires a loopback interface');
     const ports = [this.port, this.port + 1, this.port + 2, 0]; // 0 = random available port
 
     for (const port of ports) {
       try {
         this.server = Bun.serve({
           port,
+          hostname: loopback.address,
           fetch: async req => {
             const url = new URL(req.url);
 
+            if (url.pathname === '/live') return new Response(null, { status: 204 });
             if (url.pathname === '/health') {
-              const health = await this.getHealthStatus();
-              const status = health.status === 'healthy' ? 200 : 503;
-
-              return new Response(JSON.stringify(health, null, 2), {
-                status,
-                headers: { 'Content-Type': 'application/json' }
-              });
+              if (req.method !== 'GET' && req.method !== 'HEAD')
+                return new Response(null, { status: 405 });
+              if (!this.httpHealth || Date.now() >= this.httpHealth.until) {
+                this.httpHealth = {
+                  until: Infinity,
+                  pending: this.getHealthStatus().finally(() => {
+                    if (this.httpHealth) this.httpHealth.until = Date.now() + 1000;
+                  })
+                };
+              }
+              const health = await this.httpHealth.pending;
+              const held = this.hasLeaderLease();
+              const ready = this.hasCompletedStartup() && this.client.isReady();
+              const healthy = ready && held && health.status === 'healthy';
+              return Response.json(
+                {
+                  ...health,
+                  status: healthy ? 'healthy' : 'unhealthy',
+                  discord: { ...health.discord, ready },
+                  leader: { held }
+                },
+                { status: healthy ? 200 : 503 }
+              );
             }
 
             return new Response('Not Found', { status: 404 });
@@ -166,7 +190,7 @@ export class HealthServer {
     ).catch(error => logger.debug('Runtime resource trace failed', error));
   }
 
-  private async getHealthStatus(): Promise<HealthStatus> {
+  private async getHealthStatus(signal = this.shutdownSignal): Promise<HealthStatus> {
     const uptime = Date.now() - this.startTime;
 
     // Check database
@@ -174,7 +198,7 @@ export class HealthServer {
     let dbResponseTime: number | undefined;
     try {
       const start = Date.now();
-      dbConnected = await this.db.healthCheck();
+      dbConnected = await this.db.healthCheck(signal);
       dbResponseTime = Date.now() - start;
     } catch (error) {
       logger.error('Database health check failed:', error);
@@ -400,6 +424,7 @@ export class HealthServer {
     const guilds = [...this.client.guilds.cache].filter(
       ([guildId]) => !this.alertGuildId || guildId === this.alertGuildId
     );
+    let health: Promise<HealthStatus> | undefined;
     let next = 0;
     const notify = async () => {
       while (!signal?.aborted && next < guilds.length) {
@@ -413,9 +438,9 @@ export class HealthServer {
           if (signal?.aborted) return;
           if (!channel || !(channel instanceof TextChannel)) continue;
 
-          const health = await this.getHealthStatus();
+          const current = await (health ??= this.getHealthStatus(signal));
           if (signal?.aborted) return;
-          const embed = this.createHealthEmbed(status, health);
+          const embed = this.createHealthEmbed(status, current);
 
           await channel.send({ embeds: [embed] });
           logger.debug(`Sent health notification to ${guild.name}`);

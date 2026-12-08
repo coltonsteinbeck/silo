@@ -10,6 +10,8 @@ import {
   AnalyticsEvent,
   UserRole,
   ResponseFeedback,
+  defaultModels,
+  reportedModelIds,
   logger
 } from '@silo/core';
 import { hashPrompt } from '../security/prompt-policy';
@@ -668,11 +670,15 @@ export class AdminAdapter {
   async logEvent(event: Omit<AnalyticsEvent, 'id' | 'createdAt'>): Promise<void> {
     try {
       const createdAt = new Date();
-      const hasSearchUsage =
-        event.command !== 'current-status-search' ||
-        (event.inputTokens !== undefined && event.outputTokens !== undefined);
+      const isSearch = event.command === 'search' || event.command === 'current-status-search';
+      const hasSearchPricingInputs =
+        !isSearch ||
+        (Boolean(event.model?.trim()) &&
+          event.inputTokens !== undefined &&
+          event.outputTokens !== undefined);
+      const hasUsageAnomaly = event.metadata?.usageAnomaly !== undefined;
       const cost =
-        event.provider && hasSearchUsage
+        event.provider && hasSearchPricingInputs && !hasUsageAnomaly
           ? await this.calculateEventCost({
               provider: event.provider,
               model: event.model,
@@ -707,9 +713,9 @@ export class AdminAdapter {
           event.command,
           event.provider,
           event.model ?? null,
-          event.inputTokens ?? 0,
-          event.outputTokens ?? 0,
-          event.tokensUsed ?? 0,
+          hasUsageAnomaly ? 0 : (event.inputTokens ?? 0),
+          hasUsageAnomaly ? 0 : (event.outputTokens ?? 0),
+          hasUsageAnomaly ? 0 : (event.tokensUsed ?? 0),
           event.responseTimeMs ?? null,
           event.durationMs ?? null,
           event.success,
@@ -784,7 +790,7 @@ export class AdminAdapter {
                 SUM(COALESCE(input_tokens, 0)) AS input_tokens,
                 SUM(COALESCE(output_tokens, 0)) AS output_tokens,
                 SUM(CASE WHEN command IN ('draw', 'image_generation') AND success AND provider IS NOT NULL THEN 1 ELSE 0 END) AS images,
-                COALESCE(SUM(CASE WHEN command NOT IN ('draw', 'image_generation', 'speak') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS text_cost,
+                COALESCE(SUM(CASE WHEN command IS NULL OR command NOT IN ('draw', 'image_generation', 'speak') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS text_cost,
                 COALESCE(SUM(CASE WHEN command IN ('draw', 'image_generation') THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS image_cost,
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS voice_cost,
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(duration_ms, 0) / 60000.0 ELSE 0 END), 0) AS voice_minutes
@@ -864,15 +870,18 @@ export class AdminAdapter {
     images?: number;
     voiceMinutes?: number;
   }): Promise<number | null> {
-    const provider = params.provider || 'unknown';
-    const model = params.model || 'unknown';
+    const { provider, model } = params;
+    if (!provider?.trim() || !model?.trim()) return null;
     const isFlare =
       provider === 'openai' &&
-      (model === 'gpt-image-2.5-flare' || model === 'gpt-image-2.5-flare-2026-09-08');
+      (model === defaultModels.openai.image || model === reportedModelIds.openaiImage);
     const input = params.inputTokens ?? 0;
     const output = params.outputTokens ?? 0;
     const images = params.images ?? 0;
     const voice = params.voiceMinutes ?? 0;
+    if (params.inputTokens == null && params.outputTokens == null && images === 0 && voice === 0) {
+      return null;
+    }
 
     const pricingDate = (params.occurredAt ?? new Date()).toISOString().slice(0, 10);
     const priceResult = await this.pool.query(
@@ -882,48 +891,56 @@ export class AdminAdapter {
           AND effective_from <= $3::date
           AND (effective_to IS NULL OR effective_to >= $3::date)
         ORDER BY effective_from DESC
-        LIMIT 1`,
+        LIMIT 2`,
       [provider, model, pricingDate]
     );
 
-    if (priceResult.rows.length === 0) {
-      logger.warn('Provider pricing row is missing', { provider, model });
+    if (priceResult.rows.length !== 1) {
+      logger.warn(
+        priceResult.rows.length === 0
+          ? 'Provider pricing row is missing'
+          : 'Provider pricing rows overlap',
+        { provider, model }
+      );
       return null;
     }
 
     const price = priceResult.rows[0];
+    const imageInput = params.imageInputTokens ?? 0;
+    const imageTokenPricing =
+      images > 0 && (isFlare || price.image_input_cost_per_1k != null || imageInput > 0);
     if (
-      images > 0 &&
-      isFlare &&
-      (price.input_cost_per_1k == null ||
-        price.image_input_cost_per_1k == null ||
-        price.output_cost_per_1k == null)
+      ![input, imageInput, output, images].every(
+        value => Number.isSafeInteger(value) && value >= 0
+      ) ||
+      !Number.isFinite(voice) ||
+      voice < 0 ||
+      imageInput > input ||
+      (imageTokenPricing &&
+        (params.inputTokens == null || params.imageInputTokens == null || output === 0))
     ) {
       return null;
     }
-    if (
-      images > 0 &&
-      price.image_input_cost_per_1k != null &&
-      (params.inputTokens == null ||
-        params.imageInputTokens == null ||
-        params.outputTokens == null ||
-        ![input, params.imageInputTokens, output].every(
-          tokens => Number.isSafeInteger(tokens) && tokens >= 0
-        ) ||
-        params.imageInputTokens > input ||
-        output === 0)
-    ) {
-      return null;
-    }
-    const imageInput = price.image_input_cost_per_1k != null ? (params.imageInputTokens ?? 0) : 0;
-    const costTokens =
-      ((input - imageInput) / 1000) * (price.input_cost_per_1k || 0) +
-      (imageInput / 1000) * (price.image_input_cost_per_1k || 0) +
-      (output / 1000) * (price.output_cost_per_1k || 0);
-    const costImages = images * (price.image_cost || 0);
-    const costVoice = voice * (price.voice_cost_per_minute || 0);
 
-    return Number((costTokens + costImages + costVoice).toFixed(6));
+    const charges = [
+      [(input - imageInput) / 1000, price.input_cost_per_1k, imageTokenPricing],
+      [imageInput / 1000, price.image_input_cost_per_1k, imageTokenPricing],
+      [output / 1000, price.output_cost_per_1k, imageTokenPricing],
+      [imageTokenPricing && price.image_cost == null ? 0 : images, price.image_cost, false],
+      [voice, price.voice_cost_per_minute, false]
+    ] as const;
+    let cost = 0;
+    for (const [units, rate, required] of charges) {
+      if (!required && units === 0) continue;
+      const amount =
+        typeof rate === 'number' || (typeof rate === 'string' && rate.trim()) ? Number(rate) : NaN;
+      if (!Number.isFinite(amount) || amount < 0) {
+        logger.warn('Provider pricing rate is missing or invalid', { provider, model });
+        return null;
+      }
+      cost += units * amount;
+    }
+    return Number.isFinite(cost) ? Number(cost.toFixed(6)) : null;
   }
 
   // User Roles
@@ -971,7 +988,8 @@ export class AdminAdapter {
   async logFeedback(feedback: Omit<ResponseFeedback, 'id' | 'createdAt'>): Promise<void> {
     await this.pool.query(
       `INSERT INTO response_feedback (guild_id, channel_id, message_id, user_id, feedback_type, original_provider)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (guild_id, message_id, user_id, feedback_type) DO NOTHING`,
       [
         feedback.guildId,
         feedback.channelId,
@@ -1941,6 +1959,23 @@ export class AdminAdapter {
 
     try {
       await client.query('BEGIN');
+
+      // The cooldown spans calendar days. Serialize it independently of daily usage rows.
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('quota-override:' || $1::text || ':' || $2::text, 0))",
+        [guildId, adminUserId]
+      );
+      await client.query(
+        `INSERT INTO guild_daily_usage (guild_id, usage_date)
+         VALUES ($1, ${QUOTA_LOCAL_DATE_SQL}) ON CONFLICT DO NOTHING`,
+        [guildId]
+      );
+      // Reservation and settlement also acquire the guild row before any user rows.
+      await client.query(
+        `SELECT guild_id FROM guild_daily_usage
+         WHERE guild_id = $1 AND usage_date = ${QUOTA_LOCAL_DATE_SQL} FOR UPDATE`,
+        [guildId]
+      );
 
       const cooldownResult = await client.query(
         `SELECT MAX(applied_at) as last_applied_at

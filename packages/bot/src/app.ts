@@ -1,11 +1,21 @@
+import { AssistantAdmission } from './middleware/assistant-admission';
+import {
+  withGuardrailQuota,
+  interactionAuxiliaryQuota,
+  type AuxiliaryQuota
+} from './middleware/auxiliary-quota';
 import { performance } from 'node:perf_hooks';
 import { toLangfuseUsage } from './telemetry/langfuse-usage';
 import {
   Client,
+  ChannelType,
+  InteractionType,
+  ApplicationCommandType,
   GatewayIntentBits,
   Events,
   REST,
   MessageFlags,
+  Partials,
   PermissionFlagsBits,
   InteractionReplyOptions,
   ButtonInteraction,
@@ -14,7 +24,7 @@ import {
 } from 'discord.js';
 import dns from 'node:dns';
 import { randomUUID } from 'node:crypto';
-import { ConfigLoader, logger, RateLimiter } from '@silo/core';
+import { ConfigLoader, logger, RateLimiter, type TextGenerationResponse } from '@silo/core';
 import {
   acceptsScopedGuildEvent,
   admitsScopedDiscordIngress,
@@ -145,10 +155,15 @@ import {
 import { shouldHandleAssistantMessage } from './services/message-trigger';
 import { fetchUrlContextBlock, hasUrlContextCandidate } from './services/url-context';
 import {
+  assessVisionResult,
   buildVisionResponseInstruction,
   decideVisionRouting,
-  enforceVisionRoutingPrecheck
+  enforceVisionRoutingPrecheck,
+  VISION_OUTPUT_TOKEN_LIMIT,
+  VISION_TOKEN_RESERVATION,
+  visionQuotaDebit
 } from './services/vision-routing';
+import { quotaOutputTokens } from './providers/usage';
 import {
   initializeLangfuseTracing,
   shutdownLangfuseTracing,
@@ -171,8 +186,20 @@ import { ProviderQuotaJournal } from './middleware/provider-quota-journal';
 import { shutdownApplication } from './runtime/shutdown';
 import { Client as PostgresClient } from 'pg';
 import { RuntimeLeaderLease } from './runtime/leader-lease';
+import { retryDatabaseStartup } from './runtime/startup-database-retry';
 import { executeCommandWithAnalytics } from './runtime/command-execution';
 import { handleReactionFeedback } from './runtime/reaction-feedback';
+import { CommunityMemoryStore } from './database/community-memory';
+import { DiscordDeletionRecovery, openDeletionJournal } from './runtime/discord-deletion-recovery';
+import {
+  captureCommunityMessage,
+  CommunityCaptureQueue,
+  communityMemoryCommand,
+  communityRecallQuery,
+  findCommunitySourceLinks,
+  handleCommunityMemoryCommand,
+  saveCommunitySourceCommand
+} from './services/community-memory-discord';
 
 const MAX_STARTUP_CUSTOM_PROMPT_WARMUPS = 10;
 const PROMPT_FALLBACK_NOTICE_COOLDOWN_MS = 30 * 60 * 1000;
@@ -608,47 +635,50 @@ export async function startBot(): Promise<void> {
   commandShutdown.signal.addEventListener('abort', () => voiceSessionManager.shutdown(), {
     once: true
   });
-  const leaseClient = new PostgresClient({
-    ...db.pool.options,
-    connectionTimeoutMillis: 5000,
-    application_name: 'silo-runtime-leader'
-  });
-  assertSessionLeaseTarget(leaseClient);
-  const runtimeLease = await RuntimeLeaderLease.acquire(
-    leaseClient,
-    config.discord.clientId,
-    () => {
-      commandShutdown.abort();
-      logger.error('Runtime leader lease lost; terminating to prevent duplicate bot activity');
-      try {
-        const providerOutcomes = providerQuotaJournal?.finishOnLeaseLoss() ?? [];
-        let voiceMeasurements: [string, number][] = [];
-        voiceQuotaJournal?.finishOnLeaseLoss(measurements => {
-          voiceMeasurements = measurements;
-        });
-        settleVoiceQuotaOnLeaseLoss(
-          getPostgresClientTarget(leaseClient),
-          voiceMeasurements,
-          providerOutcomes,
-          deadline => {
-            if (voiceMeasurements.length > 0) {
-              const voiceDeadline =
-                providerOutcomes.length > 0 ? (performance.now() + deadline) / 2 : deadline;
-              voiceQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(voiceDeadline);
-            }
-            if (providerOutcomes.length > 0) {
-              providerQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(deadline);
-            }
-          },
-          reconcileGuildId
-        );
-      } finally {
-        process.exit(1);
-      }
+  const onLeaderLost = (leaseClient: PostgresClient) => {
+    commandShutdown.abort();
+    logger.error('Runtime leader lease lost; terminating to prevent duplicate bot activity');
+    try {
+      const providerOutcomes = providerQuotaJournal?.finishOnLeaseLoss() ?? [];
+      let voiceMeasurements: [string, number][] = [];
+      voiceQuotaJournal?.finishOnLeaseLoss(measurements => {
+        voiceMeasurements = measurements;
+      });
+      settleVoiceQuotaOnLeaseLoss(
+        getPostgresClientTarget(leaseClient),
+        voiceMeasurements,
+        providerOutcomes,
+        deadline => {
+          if (voiceMeasurements.length > 0) {
+            const voiceDeadline =
+              providerOutcomes.length > 0 ? (performance.now() + deadline) / 2 : deadline;
+            voiceQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(voiceDeadline);
+          }
+          if (providerOutcomes.length > 0) {
+            providerQuotaJournal?.retryDeferredPersistenceOnLeaseLoss(deadline);
+          }
+        },
+        reconcileGuildId
+      );
+    } finally {
+      process.exit(1);
     }
-  );
+  };
+  const logDatabaseRetry = (reason: string, delayMs: number) =>
+    logger.warn('PostgreSQL unavailable during startup. Retrying.', { reason, delayMs });
+  const runtimeLease = await retryDatabaseStartup(() => {
+    const leaseClient = new PostgresClient({
+      ...db.pool.options,
+      connectionTimeoutMillis: 5000,
+      application_name: 'silo-runtime-leader'
+    });
+    assertSessionLeaseTarget(leaseClient);
+    return RuntimeLeaderLease.acquire(leaseClient, config.discord.clientId, () =>
+      onLeaderLost(leaseClient)
+    );
+  }, logDatabaseRetry);
   logger.info('Runtime leader lease acquired');
-  await db.connect();
+  await retryDatabaseStartup(() => db.connect(), logDatabaseRetry);
   await initializeManagedGuildPolicyRegistry(db.pool, [
     ...(config.providers.openai?.apiKey ? ['openai'] : []),
     ...(config.providers.xai?.apiKey ? ['xai'] : [])
@@ -663,6 +693,7 @@ export async function startBot(): Promise<void> {
 
   // Initialize admin database
   const adminDb = new AdminAdapter(db.pool);
+  const communityMemory = new CommunityMemoryStore(db.pool);
   const permissions = new PermissionManager(adminDb);
   let databaseIdentity: Promise<string> | undefined;
   const getDatabaseIdentity = () =>
@@ -706,6 +737,7 @@ export async function startBot(): Promise<void> {
   const agentGraphConfig = createAgentGraphRuntimeConfig();
   const searchLimiter = new RateLimiter(1);
   const lookupCurrentStatus = createCurrentStatusSearch({
+    urlPolicy: config.security.urlPolicy,
     registry: providers,
     quota: quotaMiddleware,
     permissions,
@@ -724,7 +756,20 @@ export async function startBot(): Promise<void> {
   });
 
   // Create commands
+  const devGuild =
+    config.app.environment === 'development' &&
+    process.env.NODE_ENV === 'development' &&
+    detectEnvironment() === 'development' &&
+    commandSyncMode !== 'none'
+      ? config.discord.guildId
+      : undefined;
+  const cooldownExemptGuild =
+    devGuild && (await adminDb.isGuildExempt(devGuild)).rateLimitExempt ? devGuild : undefined;
   const commandLimiter = new RateLimiter(config.rateLimits.commandsPerUser);
+  const assistantAdmission = new AssistantAdmission(
+    config.rateLimits.commandsPerUser,
+    config.rateLimits.aiRequestsPerGuild
+  );
   const commands = createCommands(
     db,
     providers,
@@ -759,7 +804,8 @@ export async function startBot(): Promise<void> {
       GatewayIntentBits.GuildMembers,
       GatewayIntentBits.GuildVoiceStates,
       GatewayIntentBits.GuildMessageReactions
-    ]
+    ],
+    partials: [Partials.Message]
   });
 
   // Initialize health server
@@ -818,6 +864,22 @@ export async function startBot(): Promise<void> {
     scopedReady &&
     admitsScopedDiscordIngress(commandSyncMode, guildId, config.discord.guildId);
 
+  const deletionRecovery =
+    commandSyncMode === 'none'
+      ? undefined
+      : new DiscordDeletionRecovery(
+          db,
+          communityMemory,
+          guildId => runtimeLease.isHeld() && admitsEvent(guildId),
+          async () => !commandShutdown.signal.aborted && (await runtimeLease.verify()),
+          error =>
+            logger.error('Discord message deletion could not finish', {
+              errorType: error instanceof Error ? error.name : 'unknown'
+            }),
+          openDeletionJournal(config.discord.clientId, await getDatabaseIdentity())
+        );
+  commandShutdown.signal.addEventListener('abort', () => deletionRecovery?.stop(), { once: true });
+
   client.once(Events.ClientReady, async readyClient => {
     if (commandShutdown.signal.aborted || !(await runtimeLease.verify())) return;
     if (commandShutdown.signal.aborted) return;
@@ -874,7 +936,11 @@ export async function startBot(): Promise<void> {
     }
 
     // Register slash commands
-    const commandData = Array.from(commands.values()).map(cmd => cmd.data.toJSON());
+    const commandData = [
+      ...Array.from(commands.values(), cmd => cmd.data.toJSON()),
+      communityMemoryCommand.toJSON(),
+      saveCommunitySourceCommand.toJSON()
+    ];
 
     try {
       await syncApplicationCommands({
@@ -903,6 +969,31 @@ export async function startBot(): Promise<void> {
       quotaReconciler?.start(commandShutdown.signal);
       providerQuotaJournal?.start(commandShutdown.signal);
       voiceQuotaJournal?.start(commandShutdown.signal);
+      void deletionRecovery?.reconcile(reconcileGuildId);
+      let purgingCommunityMemory = false;
+      const cleanup = setInterval(() => {
+        void deletionRecovery?.reconcile(reconcileGuildId);
+        if (purgingCommunityMemory || !runtimeLease.isHeld() || commandShutdown.signal.aborted)
+          return;
+        purgingCommunityMemory = true;
+        void communityMemory
+          .purgeExpired(
+            reconcileGuildId,
+            () => runtimeLease.isHeld() && !commandShutdown.signal.aborted
+          )
+          .catch(error =>
+            logger.warn('Community memory expiry failed', {
+              errorType: error instanceof Error ? error.name : 'unknown'
+            })
+          )
+          .finally(() => {
+            purgingCommunityMemory = false;
+          });
+      }, 60_000);
+      cleanup.unref();
+      commandShutdown.signal.addEventListener('abort', () => clearInterval(cleanup), {
+        once: true
+      });
     }
 
     if (commandSyncMode !== 'none')
@@ -925,6 +1016,12 @@ export async function startBot(): Promise<void> {
       })();
   });
 
+  const recordGuildActivity = (guildId: string) => {
+    void guildManager
+      .updateActivity(guildId)
+      .catch(err => logger.error('Failed to update guild activity:', err));
+  };
+
   // Handle slash command interactions
   client.on(Events.InteractionCreate, async interaction => {
     // Application commands can reach the app without bot membership in the caller's guild.
@@ -934,6 +1031,66 @@ export async function startBot(): Promise<void> {
       !admitsEvent(interaction.guildId)
     )
       return;
+    const waitlistAction =
+      interaction.isButton() &&
+      ['waitlist_check_position', 'waitlist_activate'].includes(interaction.customId);
+    const admitted =
+      waitlistAction ||
+      !interaction.guildId ||
+      (await guildManager.admitsGuild(interaction.guildId, {
+        reactivateInactive:
+          client.guilds.cache.has(interaction.guildId) &&
+          interaction.type === InteractionType.ApplicationCommand &&
+          (interaction.commandType === ApplicationCommandType.ChatInput ||
+            interaction.commandType === ApplicationCommandType.Message)
+      }));
+    if (!admitted) {
+      // Members must be able to withdraw and erase previously captured sources after admission changes.
+      const withdrawing =
+        interaction.isChatInputCommand() &&
+        interaction.commandName === communityMemoryCommand.name &&
+        interaction.options.getSubcommand(false) === 'consent' &&
+        interaction.options.getBoolean('enabled') === false;
+      if (!withdrawing) return;
+    }
+    if (interaction.isChatInputCommand() || interaction.isMessageContextMenuCommand()) {
+      if (
+        interaction.guildId !== cooldownExemptGuild &&
+        !commandLimiter.check(interaction.user.id).allowed
+      ) {
+        await interaction.reply({
+          content: 'Command limit reached. Please try again in a minute.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+      if (
+        interaction.guildId &&
+        interaction.guildId !== cooldownExemptGuild &&
+        !assistantAdmission.allowCommand(interaction.commandName, interaction.guildId)
+      ) {
+        await interaction.reply({
+          content: 'This server has reached its AI request limit. Try again in a minute.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+      if (admitted && interaction.guildId) recordGuildActivity(interaction.guildId);
+    }
+    if (
+      'commandName' in interaction &&
+      ((interaction.commandName === communityMemoryCommand.name &&
+        interaction.isChatInputCommand()) ||
+        (interaction.commandName === saveCommunitySourceCommand.name &&
+          interaction.isMessageContextMenuCommand()))
+    ) {
+      await handleCommunityMemoryCommand(
+        interaction,
+        communityMemory,
+        () => runtimeLease.isHeld() && admitsEvent(interaction.guildId)
+      );
+      return;
+    }
     const withInteractionRootTrace = async <T>(
       options: {
         name: string;
@@ -963,7 +1120,11 @@ export async function startBot(): Promise<void> {
           metadata: buildLangfuseTraceMetadata(metadataInput),
           tags: buildLangfuseTags(metadataInput)
         },
-        async () => fn()
+        async () =>
+          withGuardrailQuota(() => {
+            const quota = interactionAuxiliaryQuota(options.interactionTarget, quotaMiddleware);
+            return quota && { ...quota, signal: commandShutdown.signal };
+          }, fn)
       );
     };
 
@@ -1080,21 +1241,6 @@ export async function startBot(): Promise<void> {
             ephemeral: true
           });
           return;
-        }
-
-        if (!commandLimiter.check(interaction.user.id).allowed) {
-          await interaction.reply({
-            content: 'Command limit reached. Please try again in a minute.',
-            ephemeral: true
-          });
-          return;
-        }
-
-        // Update guild activity on any command
-        if (interaction.guildId) {
-          guildManager.updateActivity(interaction.guildId).catch(err => {
-            logger.error('Failed to update guild activity:', err);
-          });
         }
 
         let execution: Promise<void> | undefined;
@@ -1268,18 +1414,80 @@ export async function startBot(): Promise<void> {
     );
   });
 
+  const acceptsCommunityEvent = (guildId: string | null) =>
+    runtimeLease.isHeld() && admitsEvent(guildId);
+  const logCommunityEventError = (error: unknown) =>
+    logger.warn('Community memory update failed', {
+      errorType: error instanceof Error ? error.name : 'unknown'
+    });
+  const verifyCommunityEvent = async (guildId: string | null) =>
+    admitsEvent(guildId) && (await runtimeLease.verify()) && acceptsCommunityEvent(guildId);
+
+  const captures = new CommunityCaptureQueue();
+  const captureAdmission = new AssistantAdmission(
+    config.rateLimits.commandsPerUser,
+    config.rateLimits.aiRequestsPerGuild
+  );
+  client.on(Events.MessageUpdate, (_prior, message) => {
+    if (!admitsEvent(message.guildId)) return;
+    void captures
+      .run(message.id, async () => {
+        if (
+          (await verifyCommunityEvent(message.guildId)) &&
+          (await guildManager.admitsGuild(message.guildId!))
+        ) {
+          await captureCommunityMessage(communityMemory, message, true, () =>
+            acceptsCommunityEvent(message.guildId)
+          );
+        }
+      })
+      .catch(logCommunityEventError);
+  });
+  client.on(Events.MessageDelete, message => {
+    if (!message.guildId) return;
+    return deletionRecovery?.deleteMessages(message.guildId, message.channelId, [message.id]);
+  });
+  client.on(Events.MessageBulkDelete, (messages, channel) =>
+    deletionRecovery?.deleteMessages(channel.guildId, channel.id, [...messages.keys()])
+  );
+
   // Handle mentions for conversational AI
   client.on(Events.MessageCreate, async message => {
     if (message.author.bot) return;
     if (!message.guildId) return;
+    const botUserId = client.user?.id;
+    if (!botUserId || !admitsEvent(message.guildId)) return;
+    if (!(await guildManager.admitsGuild(message.guildId))) return;
+    const recall = communityRecallQuery(message.content, botUserId);
     if (
-      !admitsEvent(message.guildId) ||
-      !(await runtimeLease.verify()) ||
-      !admitsEvent(message.guildId)
+      recall &&
+      message.guildId !== cooldownExemptGuild &&
+      !assistantAdmission.allowMessage(message.author.id, message.guildId)
     )
       return;
-    const botUserId = client.user?.id;
-    if (!botUserId) return;
+    const admitted = verifyCommunityEvent(message.guildId);
+    if (
+      !recall &&
+      message.channel.type === ChannelType.GuildText &&
+      message.content.length <= 2000 &&
+      !message.attachments.size &&
+      captures.canStart(message.id) &&
+      captureAdmission.hasCapacity(`${message.guildId}:${message.author.id}`, message.guildId)
+    ) {
+      void captures
+        .run(message.id, async () => {
+          if (await admitted)
+            await captureCommunityMessage(
+              communityMemory,
+              message,
+              false,
+              () => acceptsCommunityEvent(message.guildId),
+              (guild, author) => captureAdmission.allowMessage(`${guild}:${author}`, guild)
+            );
+        })
+        .catch(logCommunityEventError);
+    }
+    if (!(await admitted) || !acceptsCommunityEvent(message.guildId)) return;
     if (!(await shouldHandleAssistantMessage(message, botUserId)) || !admitsEvent(message.guildId))
       return;
 
@@ -1325,12 +1533,51 @@ export async function startBot(): Promise<void> {
       return;
     }
 
-    // Update guild activity
-    guildManager.updateActivity(guildId).catch(err => {
-      logger.error('Failed to update guild activity:', err);
-    });
+    if (
+      !recall &&
+      guildId !== cooldownExemptGuild &&
+      !assistantAdmission.allowMessage(message.author.id, guildId)
+    )
+      return;
+    recordGuildActivity(guildId);
+    if (recall && message.inGuild()) {
+      try {
+        const links = await findCommunitySourceLinks(
+          communityMemory,
+          message.guild,
+          message.channelId,
+          message.author.id,
+          recall
+        );
+        if (acceptsCommunityEvent(guildId)) {
+          await message.reply({
+            content: links.length
+              ? links.map(link => `<${link}>`).join('\n')
+              : 'No accessible community sources matched.',
+            allowedMentions: { repliedUser: false, parse: [] }
+          });
+        }
+      } catch (error) {
+        logCommunityEventError(error);
+        if (acceptsCommunityEvent(guildId)) {
+          await message
+            .reply({
+              content: 'Community memory is temporarily unavailable. Please try again later.',
+              allowedMentions: { repliedUser: false, parse: [] }
+            })
+            .catch(() => {});
+        }
+      }
+      return;
+    }
 
-    await withLangfuseRootTrace(
+    let requestQuota: AuxiliaryQuota | undefined;
+    const withMentionTrace: typeof withLangfuseRootTrace = (options, fn) =>
+      withGuardrailQuota(
+        () => requestQuota,
+        () => withLangfuseRootTrace(options, fn)
+      );
+    await withMentionTrace(
       {
         name: 'discord.message.mention',
         traceName: 'discord.message.mention',
@@ -1387,10 +1634,47 @@ export async function startBot(): Promise<void> {
             memberPromise,
             adminDb.getServerRuntimeConfig(guildId)
           ]);
+          const auxiliaryQuota = {
+            middleware: quotaMiddleware,
+            guildId,
+            userId: message.author.id,
+            member,
+            operationKey: `message:${message.id}`,
+            signal: commandShutdown.signal
+          };
+          requestQuota = auxiliaryQuota;
           const { systemPrompt: systemPromptResult } = runtimeConfig;
           const managedPersona = resolveManagedGuildPersonaPolicy(guildId);
           const managedAllowMildProfanity = Boolean(managedPersona?.allowMildAssistantProfanity);
 
+          // Decline exhausted requests before remote moderation or optional enrichment.
+          const hasVisionInput =
+            currentImageUrls.length > 0 ||
+            replyContext.chain.some(item => item.imageUrls.length > 0);
+          if (
+            hasVisionInput ||
+            (!deterministicRangeRequest && !isCurrentDateQuestion(userContent))
+          ) {
+            const admission = await quotaMiddleware.checkQuota(
+              guildId,
+              message.author.id,
+              member,
+              hasVisionInput ? 'vision_tokens' : 'text_tokens',
+              1
+            );
+            if (!admission.allowed || admission.remaining <= 0) {
+              await quotaMiddleware.markForResetNotification(
+                guildId,
+                message.author.id,
+                message.channelId
+              );
+              await message.reply({
+                content: 'Your request could not be admitted. Check your quota privately.',
+                allowedMentions: { parse: [], repliedUser: false }
+              });
+              return;
+            }
+          }
           const moderationResult = await withLangfuseGuardrail(
             {
               name: 'input-guardrail',
@@ -1569,7 +1853,7 @@ export async function startBot(): Promise<void> {
             isCurrentStatusQuestion(processedContent) ||
             isCurrentStatusFollowup(processedContent)
               ? classifyPromptDeterministic(processedContent)
-              : await sentimentClassifier.classifyPrompt(processedContent);
+              : await sentimentClassifier.classifyPrompt(processedContent, auxiliaryQuota);
           const sentimentApplied = shouldApplySentiment(promptSentiment);
           logger.info('Sentiment classification for prompt', {
             guildId,
@@ -1639,7 +1923,6 @@ export async function startBot(): Promise<void> {
           }
 
           let estimatedTokens = 0;
-          let visionUserLimit: number | undefined;
           const configuredTextResponseTokens =
             textRoute.options.maxTokens || DEFAULT_MAX_TEXT_RESPONSE_TOKENS;
           let maxTextResponseTokens = configuredTextResponseTokens;
@@ -1666,8 +1949,6 @@ export async function startBot(): Promise<void> {
               });
               return;
             }
-
-            visionUserLimit = visionQuotaCheck.max;
           } else if (!deterministicRangeRequest && !deterministicDateRequest) {
             const quotaStatus = await quotaMiddleware.checkQuota(
               guildId,
@@ -1860,6 +2141,7 @@ export async function startBot(): Promise<void> {
             : (async () => {
                 try {
                   const selection = await selectMemoryContext({
+                    quota: auxiliaryQuota,
                     db,
                     registry: providers,
                     config,
@@ -1972,6 +2254,47 @@ export async function startBot(): Promise<void> {
             memoryPromise,
             urlContextPromise
           ]);
+          if (
+            promptContext.scope === 'reply_chain' &&
+            promptContext.messages.some(row => row.requesterUserId !== message.author.id)
+          ) {
+            const channel = message.channel;
+            const canRead =
+              member &&
+              !channel.isDMBased() &&
+              channel
+                .permissionsFor(member)
+                ?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory]);
+            const visible =
+              canRead &&
+              (
+                await Promise.all(
+                  promptContext.messages.map(async row => {
+                    if (!row.discordMessageId || row.channelId !== message.channelId) return false;
+                    try {
+                      const source = await channel.messages.fetch({
+                        message: row.discordMessageId,
+                        force: true
+                      });
+                      return (
+                        source.id === row.discordMessageId &&
+                        source.channelId === row.channelId &&
+                        source.guildId === guildId &&
+                        source.editedTimestamp === null
+                      );
+                    } catch {
+                      return false;
+                    }
+                  })
+                )
+              ).every(Boolean);
+            if (!visible) {
+              promptContext.messages = [];
+              promptContext.scope = 'none';
+              promptContext.excludedTurnCount += promptContext.selectedTurnCount;
+              promptContext.selectedTurnCount = 0;
+            }
+          }
           const personaResolution = managedPersona
             ? resolvePersonaState({
                 enabled: managedPersona.alternatePersonaEnabled,
@@ -2296,7 +2619,7 @@ export async function startBot(): Promise<void> {
           // === Phase 4: LLM call ===
           const llmStart = Date.now();
           let usedVision = false;
-          let visionTokensUsed = 0;
+          let visionTokensUsed: number | null = 0;
           let imageSummaryBlock = '';
           const imageSummaries: string[] = [];
           let imageSummaryExcludedCount = 0;
@@ -2329,7 +2652,61 @@ export async function startBot(): Promise<void> {
           const directOutputAssessment: { current: DirectCandidateAssessment | null } = {
             current: null
           };
-          const response = await withLangfuseSpan(
+          const recordAttempt = (
+            attempt: TextGenerationResponse,
+            delivered: boolean,
+            metadata: Record<string, unknown>
+          ) => {
+            const output = attempt.usageAnomaly ? undefined : quotaOutputTokens(attempt.usage);
+            return Promise.all([
+              adminDb.logEvent({
+                guildId,
+                userId: message.author.id,
+                eventType: delivered ? 'message_response' : 'provider_usage',
+                provider: isDeterministicGeneration ? undefined : attempt.provider,
+                model: isDeterministicGeneration ? undefined : attempt.model || undefined,
+                inputTokens: attempt.usage?.promptTokens,
+                outputTokens: attempt.usage?.completionTokens,
+                tokensUsed: attempt.usage?.totalTokens,
+                responseTimeMs: delivered ? Date.now() - llmStart : undefined,
+                success: true,
+                metadata: {
+                  requestedModel: attempt.requestedModel ?? requestedTextModel,
+                  ...(attempt.usageAnomaly && { usageAnomaly: attempt.usageAnomaly }),
+                  generationSource,
+                  langfuseTraceId,
+                  ...metadata
+                }
+              }),
+              !usedVision && !isDeterministicGeneration && output !== undefined
+                ? quotaMiddleware.logAccuracy(
+                    guildId,
+                    message.author.id,
+                    processedContent.length,
+                    estimatedTokens,
+                    output
+                  )
+                : undefined
+            ]);
+          };
+          async function accountRecovery<T extends { retryCount: number }>(
+            primary: TextGenerationResponse | undefined,
+            recovery: Promise<T>
+          ): Promise<T> {
+            let superseded = true;
+            try {
+              const result = await recovery;
+              superseded = result.retryCount > 0;
+              return result;
+            } finally {
+              if (primary && superseded) {
+                await recordAttempt(primary, false, { recoveryAttempt: 0 }).catch(error =>
+                  logger.error('Failed to record primary generation usage:', error)
+                );
+              }
+            }
+          }
+          const response = await withLangfuseSpan<TextGenerationResponse>(
             {
               name: 'generate-assistant-response',
               tags: buildLangfuseTags(generationMetadataInput),
@@ -2434,9 +2811,40 @@ export async function startBot(): Promise<void> {
                     ...(effectiveUserPrompt ? [`User text: ${effectiveUserPrompt}`] : [])
                   ].join('\n');
 
-                  const visionResult = await visionProvider.analyzeImage(target.url, visionPrompt, {
-                    maxTokens: 140
+                  const visionOptions = {
+                    maxTokens: VISION_OUTPUT_TOKEN_LIMIT,
+                    signal: commandShutdown.signal
+                  };
+                  let analyze = () =>
+                    visionProvider.analyzeImage!(target.url, visionPrompt, visionOptions);
+                  const reserved = await quotaMiddleware.executeReserved({
+                    operationKey: `message:${message.id}:vision:${index}`,
+                    guildId,
+                    userId: message.author.id,
+                    member,
+                    usageType: 'vision_tokens',
+                    requestedAmount: VISION_TOKEN_RESERVATION,
+                    signal: commandShutdown.signal,
+                    beforeAttempt: async () => {
+                      if (visionProvider.prepareImageAnalysis) {
+                        analyze = await visionProvider.prepareImageAnalysis(
+                          target.url,
+                          visionPrompt,
+                          visionOptions
+                        );
+                      }
+                    },
+                    execute: async () => assessVisionResult(await analyze(), visionProvider.name),
+                    getActualAmount: visionQuotaDebit
                   });
+                  if (!reserved.allowed) throw new Error('Vision quota reservation denied');
+                  const visionResult = reserved.value;
+                  usedVision = true;
+                  const measuredVisionTokens = visionResult.usage?.totalTokens;
+                  visionTokensUsed =
+                    visionTokensUsed === null || measuredVisionTokens === undefined
+                      ? null
+                      : visionTokensUsed + measuredVisionTokens;
 
                   const normalizedSummary = visionResult.content.replace(/\s+/g, ' ').trim();
                   const imageSummarySafety = await evaluateSafetyDecision(normalizedSummary, {
@@ -2460,14 +2868,7 @@ export async function startBot(): Promise<void> {
                       categories: imageSummarySafety.categories
                     });
                   }
-                  visionTokensUsed +=
-                    visionResult.usage?.totalTokens ||
-                    visionResult.usage?.completionTokens ||
-                    visionResult.usage?.promptTokens ||
-                    120;
                 }
-
-                usedVision = visionTokensUsed > 0;
               }
 
               imageSummaryBlock = buildImageSummaryBlock(imageSummaries);
@@ -2552,6 +2953,10 @@ export async function startBot(): Promise<void> {
                 webSearchEnabled: agentGraphConfig.searchEnabled
               });
               let providerResponse: Awaited<ReturnType<typeof textProvider.generateText>>;
+              const generationAttribution = (response: TextGenerationResponse) => ({
+                provider: response.provider || textProvider.name,
+                requestedModel: response.requestedModel ?? requestedTextModel
+              });
 
               if (graphActive) {
                 if (
@@ -2575,13 +2980,15 @@ export async function startBot(): Promise<void> {
                   );
                 }
                 const providerToolExecutor = createProviderToolExecutor({
+                  guildId,
+                  userId: message.author.id,
                   registry: providers,
                   signal: textRoute.options.signal,
                   preferredProviderName: textProvider.name,
                   onImageRejectionSettlement: pending => {
                     imageRejectionSettlementPending = pending;
                   },
-                  onImageUsage: (provider, model, usage) => {
+                  onImageUsage: ({ provider, model, requestedModel, usage }) => {
                     void adminDb.logEvent({
                       guildId,
                       userId: message.author.id,
@@ -2590,6 +2997,7 @@ export async function startBot(): Promise<void> {
                       provider,
                       model,
                       success: true,
+                      metadata: { requestedModel },
                       ...usage
                     });
                   },
@@ -2669,7 +3077,7 @@ export async function startBot(): Promise<void> {
                 if (imageRejectionSettlementPending) {
                   throw new Error(IMAGE_QUOTA_SETTLEMENT_PENDING);
                 }
-                const recovery = await recoverUnsafeAgentResponse({
+                const pendingRecovery = recoverUnsafeAgentResponse({
                   primaryResult: primaryGraphResult,
                   inputSafetyAction: inputSafetyDecision?.action || 'block',
                   runContextFreeRetry: async () => {
@@ -2794,6 +3202,10 @@ export async function startBot(): Promise<void> {
                       }
                     : {})
                 });
+                const recovery = await accountRecovery(
+                  primaryGraphResult.response,
+                  pendingRecovery
+                );
                 activeGraphResult.current = recovery.result;
                 outputRetryCount = recovery.retryCount;
                 outputRetrySucceeded = recovery.retrySucceeded;
@@ -2850,6 +3262,7 @@ export async function startBot(): Promise<void> {
                     });
                     directGeneration?.update({
                       model: candidate.model || requestedTextModel || textProvider.name,
+                      metadata: generationAttribution(candidate),
                       usageDetails: toLangfuseUsage(candidate.usage),
                       output: {
                         outputCharacters: candidate.content.length,
@@ -2885,7 +3298,7 @@ export async function startBot(): Promise<void> {
                     latestUserText
                   })
                 });
-                const directRecovery = await recoverUnsafeDirectResponse({
+                const pendingRecovery = recoverUnsafeDirectResponse({
                   primaryResponse,
                   inputSafetyAction: inputSafetyDecision?.action || 'block',
                   assess: assessDirectCandidate,
@@ -2944,6 +3357,7 @@ export async function startBot(): Promise<void> {
                         });
                         retryGeneration?.update({
                           model: candidate.model || requestedTextModel || textProvider.name,
+                          metadata: generationAttribution(candidate),
                           usageDetails: toLangfuseUsage(candidate.usage),
                           output: {
                             outputCharacters: candidate.content.length,
@@ -2997,6 +3411,7 @@ export async function startBot(): Promise<void> {
                               });
                               retryGeneration?.update({
                                 model: candidate.model || requestedTextModel || textProvider.name,
+                                metadata: generationAttribution(candidate),
                                 usageDetails: toLangfuseUsage(candidate.usage),
                                 output: {
                                   outputCharacters: candidate.content.length,
@@ -3048,6 +3463,7 @@ export async function startBot(): Promise<void> {
                               });
                               retryGeneration?.update({
                                 model: candidate.model || requestedTextModel || textProvider.name,
+                                metadata: generationAttribution(candidate),
                                 usageDetails: toLangfuseUsage(candidate.usage),
                                 output: {
                                   outputCharacters: candidate.content.length,
@@ -3067,6 +3483,7 @@ export async function startBot(): Promise<void> {
                       ? 'My brain got stuck repeating itself. Give me one more shot with a little more detail.'
                       : buildSafetyDecisionMessage(assessment.decision)
                 });
+                const directRecovery = await accountRecovery(primaryResponse, pendingRecovery);
                 providerResponse = directRecovery.response;
                 directOutputAssessment.current = directRecovery.assessment;
                 outputRetryCount = directRecovery.retryCount;
@@ -3104,8 +3521,10 @@ export async function startBot(): Promise<void> {
                 metadata: {
                   ...buildLangfuseTraceMetadata({
                     ...generationMetadataInput,
+                    provider: providerResponse.provider || textProvider.name,
                     model: providerResponse.model || requestedTextModel || textProvider.name
                   }),
+                  requestedModel: providerResponse.requestedModel ?? requestedTextModel,
                   visionTokensUsed,
                   urlContextCount: urlContext.items.length,
                   usedVision,
@@ -3428,7 +3847,9 @@ export async function startBot(): Promise<void> {
             outputBlockedBySafety || outputRejectedForQuality
           );
           if (mediaResult) {
-            const mediaReply = await buildMediaReplyPayload(mediaResult);
+            const mediaReply = await buildMediaReplyPayload(mediaResult, {
+              signal: commandShutdown.signal
+            });
             if (mediaReply.uploaded) {
               replyFiles.push(...mediaReply.files);
               responseContent = '';
@@ -3437,8 +3858,7 @@ export async function startBot(): Promise<void> {
                 guildId,
                 userId: message.author.id,
                 kind: mediaResult.kind,
-                reason: mediaReply.failureReason,
-                mediaUrl: mediaResult.url
+                reason: mediaReply.failureReason
               });
               responseContent =
                 mediaReply.content ||
@@ -3527,22 +3947,6 @@ export async function startBot(): Promise<void> {
             }
           }
 
-          const actualTokens = isDeterministicGeneration
-            ? 0
-            : quotaMiddleware.getChargeableTextTokens(response.usage, responseContent);
-          if (usedVision) {
-            const safeVisionUserLimit = Number.isFinite(visionUserLimit)
-              ? visionUserLimit
-              : undefined;
-            await quotaMiddleware.recordUsage(
-              guildId,
-              message.author.id,
-              'vision_tokens',
-              visionTokensUsed,
-              safeVisionUserLimit
-            );
-          }
-
           const finalSafetyCategories = Array.from(
             new Set([
               ...(inputSafetyDecision?.categories || moderation.flaggedCategories),
@@ -3621,6 +4025,7 @@ export async function startBot(): Promise<void> {
             metadata: {
               ...buildLangfuseTraceMetadata({
                 ...generationMetadataInput,
+                provider: response.provider || generationMetadataInput.provider,
                 model: response.model || requestedTextModel || undefined,
                 generationSource,
                 configuredMaxOutputTokens: configuredTextResponseTokens,
@@ -3639,6 +4044,7 @@ export async function startBot(): Promise<void> {
                 modelCircuitContextDisabledUntil:
                   assistantCircuitDecision?.contextDisabledUntil?.toISOString() || null
               }),
+              requestedModel: response.requestedModel ?? requestedTextModel,
               usedVision,
               memoryItemCount,
               managedPersonaId: managedPersona?.personaId || null,
@@ -3755,6 +4161,7 @@ export async function startBot(): Promise<void> {
             );
           const conversationWrite = canStoreConversation
             ? db.storeConversationTurn({
+                sourceCreatedAt: message.createdAt,
                 turnId: randomUUID(),
                 requesterUserId: message.author.id,
                 promptEligible: finalPersistenceEligible,
@@ -3799,53 +4206,19 @@ export async function startBot(): Promise<void> {
               categories: finalSafetyCategories
             });
           }
-          const sentimentEvent = adminDb.logEvent({
-            guildId,
-            userId: message.author.id,
-            eventType: 'message_response',
-            command: undefined,
-            provider: isDeterministicGeneration ? undefined : textProvider.name,
-            model: isDeterministicGeneration ? undefined : response.model || undefined,
-            inputTokens: response.usage?.promptTokens || 0,
-            outputTokens: response.usage?.completionTokens || actualTokens,
-            tokensUsed: response.usage?.totalTokens || actualTokens,
-            responseTimeMs: Date.now() - llmStart,
-            success: true,
-            metadata: {
-              sentiment: {
-                applied: sentimentApplied,
-                source: promptSentiment?.source || null
-              },
-              safetyFlags: {
-                managedPersonaId: managedPersona?.personaId || null,
-                customPromptsDisabled: managedCustomPromptsDisabled
-              },
-              moderationAction: assistantModeration.action,
-              usedVision,
-              generationSource,
-              langfuseTraceId
-            }
+          const analyticsWrite = recordAttempt(response, true, {
+            ...(outputRetryCount > 0 && { recoveryAttempt: outputRetryCount }),
+            sentiment: { applied: sentimentApplied, source: promptSentiment?.source || null },
+            safetyFlags: {
+              managedPersonaId: managedPersona?.personaId || null,
+              customPromptsDisabled: managedCustomPromptsDisabled
+            },
+            moderationAction: assistantModeration.action,
+            usedVision
           });
-
-          if (usedVision || isDeterministicGeneration) {
-            Promise.all([conversationWrite, sentimentEvent]).catch(err => {
-              logger.error('Failed to complete post-response writes:', err);
-            });
-          } else {
-            Promise.all([
-              conversationWrite,
-              sentimentEvent,
-              quotaMiddleware.logAccuracy(
-                guildId,
-                message.author.id,
-                processedContent.length,
-                estimatedTokens,
-                actualTokens
-              )
-            ]).catch(err => {
-              logger.error('Failed to complete post-response writes:', err);
-            });
-          }
+          Promise.all([conversationWrite, analyticsWrite]).catch(err => {
+            logger.error('Failed to complete post-response writes:', err);
+          });
         } catch (error) {
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
           messageTrace?.update({
@@ -3871,7 +4244,12 @@ export async function startBot(): Promise<void> {
 
   // Handle message reactions for feedback
   client.on(Events.MessageReactionAdd, async (reaction, user) => {
-    if (!admitsEvent(reaction.message.guildId)) return;
+    if (
+      !admitsEvent(reaction.message.guildId) ||
+      !reaction.message.guildId ||
+      !(await guildManager.admitsGuild(reaction.message.guildId))
+    )
+      return;
     await handleReactionFeedback({ reaction, user, client, adminDb, permissions, log: logger });
   });
 
@@ -3879,11 +4257,15 @@ export async function startBot(): Promise<void> {
     logger.error('Discord client error:', error);
   });
 
-  // These cleanup queries cover every guild in the database.
-  if (commandSyncMode === 'legacy') {
+  if (commandSyncMode === 'legacy' || reconcileGuildId) {
     const cleanupTimer = setInterval(
       async () => {
+        if (!scopedReady || !runtimeLease.isHeld() || commandShutdown.signal.aborted) return;
         try {
+          if (reconcileGuildId) {
+            await db.cleanupAssistantMessageIngress(reconcileGuildId);
+            return;
+          }
           const [count] = await Promise.all([
             db.cleanupExpiredMemories(),
             db.cleanupAssistantMessageIngress()
@@ -3944,6 +4326,16 @@ async function handleButtonInteraction(interaction: ButtonInteraction): Promise<
         return;
       }
 
+      if (
+        interaction.guild?.ownerId !== interaction.user.id &&
+        !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)
+      ) {
+        await interaction.reply({
+          content: 'A server administrator must accept the invitation.',
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
       const success = await guildManager.acceptWaitlistPromotion(interaction.guildId);
 
       if (success) {

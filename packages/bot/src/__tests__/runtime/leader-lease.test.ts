@@ -2,6 +2,7 @@ import { afterEach, describe, expect, mock, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { RuntimeLeaderLease } from '../../runtime/leader-lease';
+import { retryDatabaseStartup } from '../../runtime/startup-database-retry';
 
 const leases: RuntimeLeaderLease[] = [];
 afterEach(async () => {
@@ -58,6 +59,68 @@ describe('runtime leader lease', () => {
     });
     await expect(acquire()).rejects.toThrow('connection unavailable');
     expect(client.end).toHaveBeenCalledTimes(1);
+  });
+
+  test('startup outlasts the restart budget and opens a fresh session on every attempt', async () => {
+    const failed = Array.from({ length: 11 }, () => harness().client);
+    const { client, onLost } = harness();
+    const wait = mock(async (_delayMs: number) => {});
+    const onRetry = mock((_reason: string, _delayMs: number) => {});
+    for (const attempt of failed) {
+      attempt.connect.mockImplementationOnce(async () => {
+        throw Object.assign(new Error('DNS unavailable'), { code: 'EAI_AGAIN' });
+      });
+    }
+    const lease = await retryDatabaseStartup(
+      () =>
+        RuntimeLeaderLease.acquire(
+          (failed[wait.mock.calls.length] ?? client) as never,
+          'application-one',
+          onLost
+        ),
+      onRetry,
+      wait
+    );
+    leases.push(lease);
+    expect(lease.isHeld()).toBe(true);
+    expect(failed.every(attempt => attempt.end.mock.calls.length === 1)).toBe(true);
+    expect(wait.mock.calls.flat()).toEqual([
+      1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000, 30000, 30000
+    ]);
+    expect(onRetry).toHaveBeenCalledTimes(11);
+  });
+
+  test('retries an uncoded PostgreSQL connection loss', async () => {
+    const attempt = mock(async () => 'connected');
+    attempt.mockRejectedValueOnce(new Error('Connection terminated unexpectedly'));
+    const retry = mock(() => {});
+    expect(await retryDatabaseStartup(attempt, retry, async () => {})).toBe('connected');
+    expect(retry).toHaveBeenCalledWith('ECONNRESET', 1000);
+  });
+
+  test('startup fails immediately on invalid credentials or lease contention', async () => {
+    const invalid = harness().client;
+    invalid.connect.mockImplementationOnce(async () => {
+      throw Object.assign(new Error('invalid credentials'), { code: '28P01' });
+    });
+    const occupied = harness(false).client;
+    for (const client of [invalid, occupied]) {
+      const wait = mock(async () => {});
+      await expect(
+        retryDatabaseStartup(
+          () =>
+            RuntimeLeaderLease.acquire(
+              client as never,
+              'application-one',
+              mock(() => {})
+            ),
+          mock(() => {}),
+          wait
+        )
+      ).rejects.toThrow(/invalid credentials|Runtime leader lease unavailable/);
+      expect(wait).not.toHaveBeenCalled();
+      expect(client.end).toHaveBeenCalledTimes(1);
+    }
   });
 
   test('closes the session before attempting ownership if PostgreSQL rejects the idle timeout', async () => {

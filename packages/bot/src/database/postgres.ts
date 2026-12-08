@@ -1,5 +1,7 @@
+import { SnowflakeUtil } from 'discord.js';
 import { escapeIdentifier, Pool, PoolClient, type Client, type ClientConfig } from 'pg';
 import { readFileSync, readdirSync, existsSync, statSync } from 'fs';
+import { loopbackPeer } from './loopback-peer';
 import { dirname, join, resolve } from 'path';
 import {
   DatabaseAdapter,
@@ -13,10 +15,17 @@ import {
   logger
 } from '@silo/core';
 
+function discordSourceCreatedAt(messageId?: string | null): Date | null {
+  if (!messageId) return new Date();
+  return /^\d{1,20}$/.test(messageId) ? new Date(SnowflakeUtil.timestampFrom(messageId)) : null;
+}
+
 const QUOTA_SKIP_LOCKED = '20261130220500_skip_locked_quota_reservations.sql';
 const QUOTA_GRANTORS = '20261130221000_record_voice_provider_quota_grantors.sql';
 const IMAGE_GRANTORS = '20261130231100_record_image_rejection_grantors.sql';
 const QUOTA_REPLAY_SUCCESSORS: Readonly<Record<string, readonly string[]>> = {
+  // Replaying this policy migration would revoke the quota recovery schema grant.
+  '20261002232142_managed_guild_policies.sql': ['20261129235900_confirm_quota_recovery.sql'],
   '027_atomic_quota_reservations.sql': [
     '20261129235900_confirm_quota_recovery.sql',
     '20261130130000_lock_quota_guild_before_user.sql',
@@ -137,13 +146,17 @@ export function resolvePostgresTransport(
   };
   const host =
     url.searchParams.getAll('host').at(-1) || (hostless ? '' : decodeURIComponent(url.hostname));
-  if (url.protocol !== 'socket:' && !host && environment.PGHOST) {
-    url.searchParams.set('host', environment.PGHOST);
+  const effectiveHost = host || environment.PGHOST || '';
+  const socketUri = url.protocol === 'socket:';
+  if (socketUri && !url.pathname.startsWith('/')) throw new Error('Invalid PostgreSQL socket path');
+  const hostedSupabase = !socketUri && isHostedPostgres(effectiveHost);
+  const unixSocket = socketUri || effectiveHost.startsWith('/');
+  const peer = !unixSocket && !hostedSupabase ? loopbackPeer(effectiveHost) : undefined;
+  if (!socketUri && !host) {
+    const target = effectiveHost || peer;
+    if (!target) throw new Error('No loopback interface available for PostgreSQL.');
+    url.searchParams.set('host', target);
   }
-  const hostedSupabase =
-    url.protocol !== 'socket:' && isHostedPostgres(host || environment.PGHOST || '');
-  const unixSocket =
-    url.protocol === 'socket:' || (host || environment.PGHOST || '').startsWith('/');
   const urlMode = url.searchParams.getAll('sslmode').at(-1);
   const urlSsl = url.searchParams.getAll('ssl').at(-1);
   const mode = urlMode || (ssl || urlSsl ? undefined : environment.PGSSLMODE);
@@ -160,6 +173,7 @@ export function resolvePostgresTransport(
   }
   if (
     hostedSupabase ||
+    (!unixSocket && !peer && !tlsDisabled) ||
     ssl ||
     (!unixSocket && urlMode === 'allow') ||
     (mode && mode !== 'disable' && mode !== 'allow' && !(unixSocket && mode === 'prefer')) ||
@@ -174,6 +188,7 @@ export function resolvePostgresTransport(
     if (url.protocol === 'socket:') url.searchParams.delete('ssl');
     return { connectionString: stringify(), ssl: { rejectUnauthorized: true } };
   }
+  if (peer) url.searchParams.set('host', peer);
   if (urlSslDisabled) {
     url.searchParams.delete('ssl');
     url.searchParams.set('sslmode', 'disable');
@@ -826,33 +841,61 @@ export class PostgresAdapter implements DatabaseAdapter {
     logger.info('Database disconnected');
   }
 
-  async healthCheck(): Promise<boolean> {
+  async healthCheck(shutdown?: AbortSignal): Promise<boolean> {
+    const timeout = AbortSignal.timeout(2_000);
+    const signal = shutdown ? AbortSignal.any([shutdown, timeout]) : timeout;
+    if (signal.aborted) return false;
+
+    const expired = Promise.withResolvers<never>();
+    const onAbort = () => expired.reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    let client: PoolClient | undefined;
+    let reusable = false;
     try {
-      const result = await this.pool.query('SELECT 1');
+      const checkout = this.pool.connect();
+      try {
+        client = await Promise.race([checkout, expired.promise]);
+      } catch {
+        // pg cannot cancel a queued checkout. Return it unused if it arrives after the deadline.
+        void checkout.then(
+          late => late.release(),
+          () => {}
+        );
+        return false;
+      }
+      signal.throwIfAborted();
+      const result = await Promise.race([client.query('SELECT 1'), expired.promise]);
+      reusable = true;
       return result.rows.length > 0;
     } catch {
       return false;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      // Discard an active query's socket instead of returning a stalled client to the pool.
+      client?.release(!reusable);
     }
   }
 
   // User Memory
   async getUserMemoryCount(userId: string): Promise<number> {
     const result = await this.pool.query(
-      'SELECT COUNT(*)::int AS count FROM user_memory WHERE user_id = $1',
+      'SELECT COUNT(*)::int AS count FROM user_memory WHERE expires_at > NOW() AND user_id = $1',
       [userId]
     );
     return result.rows[0]?.count ?? 0;
   }
 
   async getAllMemoryCount(): Promise<number> {
-    const result = await this.pool.query('SELECT COUNT(*)::int AS count FROM user_memory');
+    const result = await this.pool.query(
+      'SELECT COUNT(*)::int AS count FROM user_memory WHERE expires_at > NOW()'
+    );
     return result.rows[0]?.count ?? 0;
   }
 
   async getUserMemories(userId: string, contextType?: string, limit = 50): Promise<UserMemory[]> {
     const query = contextType
-      ? 'SELECT * FROM user_memory WHERE user_id = $1 AND context_type = $2 ORDER BY created_at DESC LIMIT $3'
-      : 'SELECT * FROM user_memory WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2';
+      ? 'SELECT * FROM user_memory WHERE expires_at > NOW() AND user_id = $1 AND context_type = $2 ORDER BY created_at DESC LIMIT $3'
+      : 'SELECT * FROM user_memory WHERE expires_at > NOW() AND user_id = $1 ORDER BY created_at DESC LIMIT $2';
 
     const params = contextType ? [userId, contextType, limit] : [userId, limit];
     const result = await this.pool.query<UserMemoryRow>(query, params);
@@ -871,8 +914,8 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   async getAllMemories(contextType?: string, limit = 50): Promise<UserMemory[]> {
     const query = contextType
-      ? 'SELECT * FROM user_memory WHERE context_type = $1 ORDER BY created_at DESC LIMIT $2'
-      : 'SELECT * FROM user_memory ORDER BY created_at DESC LIMIT $1';
+      ? 'SELECT * FROM user_memory WHERE expires_at > NOW() AND context_type = $1 ORDER BY created_at DESC LIMIT $2'
+      : 'SELECT * FROM user_memory WHERE expires_at > NOW() ORDER BY created_at DESC LIMIT $1';
 
     const params = contextType ? [contextType, limit] : [limit];
     const result = await this.pool.query<UserMemoryRow>(query, params);
@@ -976,7 +1019,7 @@ export class PostgresAdapter implements DatabaseAdapter {
   async findUserMemoryByIdPrefix(userId: string, idPrefix: string): Promise<UserMemory | null> {
     const result = await this.pool.query<UserMemoryRow>(
       `SELECT * FROM user_memory 
-       WHERE user_id = $1 AND id::text LIKE $2
+       WHERE expires_at > NOW() AND user_id = $1 AND id::text LIKE $2
        LIMIT 1`,
       [userId, `${idPrefix}%`]
     );
@@ -1001,7 +1044,7 @@ export class PostgresAdapter implements DatabaseAdapter {
   async searchUserMemories(userId: string, query: string, limit = 20): Promise<UserMemory[]> {
     const result = await this.pool.query<UserMemoryRow>(
       `SELECT * FROM user_memory 
-       WHERE user_id = $1 AND memory_content ILIKE $2 
+       WHERE expires_at > NOW() AND user_id = $1 AND memory_content ILIKE $2
        ORDER BY created_at DESC LIMIT $3`,
       [userId, `%${query}%`, limit]
     );
@@ -1040,12 +1083,12 @@ export class PostgresAdapter implements DatabaseAdapter {
       const query = contextType
         ? `SELECT *, (1 - (embedding <=> $3::vector)) as similarity 
            FROM user_memory 
-           WHERE user_id = $1 AND context_type = $2 AND embedding IS NOT NULL 
+           WHERE expires_at > NOW() AND user_id = $1 AND context_type = $2 AND embedding IS NOT NULL
            ORDER BY embedding <=> $3::vector 
            LIMIT $4`
         : `SELECT *, (1 - (embedding <=> $2::vector)) as similarity 
            FROM user_memory 
-           WHERE user_id = $1 AND embedding IS NOT NULL 
+           WHERE expires_at > NOW() AND user_id = $1 AND embedding IS NOT NULL
            ORDER BY embedding <=> $2::vector 
            LIMIT $3`;
 
@@ -1100,9 +1143,11 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   async cleanupExpiredMemories(): Promise<number> {
     const result = await this.pool.query(
-      'DELETE FROM user_memory WHERE expires_at IS NOT NULL AND expires_at < NOW() RETURNING id'
+      `WITH expired_server AS (DELETE FROM server_memory WHERE expires_at <= NOW() RETURNING id),
+            expired_user AS (DELETE FROM user_memory WHERE expires_at <= NOW() RETURNING id)
+       SELECT (SELECT count(*) FROM expired_server) + (SELECT count(*) FROM expired_user) AS removed`
     );
-    return result.rowCount || 0;
+    return Number(result.rows[0]?.removed ?? 0);
   }
 
   /** Atomic ingress admission, including after a process restart. */
@@ -1122,9 +1167,15 @@ export class PostgresAdapter implements DatabaseAdapter {
     return result.rowCount === 1;
   }
 
-  async cleanupAssistantMessageIngress(): Promise<void> {
+  async cleanupAssistantMessageIngress(guildId?: string): Promise<void> {
     await this.pool.query(
-      "DELETE FROM assistant_message_ingress WHERE created_at < NOW() - INTERVAL '90 days'"
+      `WITH expired_deletions AS (
+        DELETE FROM app_private.conversation_message_deletions
+        WHERE ($1::text IS NULL OR guild_id = $1) AND NOT (conversation_pending OR community_pending)
+          AND deleted_at < clock_timestamp() - INTERVAL '24 hours'
+       ) DELETE FROM assistant_message_ingress
+         WHERE ($1::text IS NULL OR guild_id = $1) AND created_at < NOW() - INTERVAL '90 days'`,
+      [guildId ?? null]
     );
   }
 
@@ -1422,6 +1473,48 @@ export class PostgresAdapter implements DatabaseAdapter {
     return result.rows.map(row => this.mapConversationMessageRow(row));
   }
 
+  async stageDiscordMessageDeletions(guildId: string, channelId: string, messageIds: string[]) {
+    const result = await this.pool.query<{ message_id: string }>(
+      'SELECT message_id FROM app_private.stage_discord_message_deletions($1, $2, $3::text[])',
+      [guildId, channelId, messageIds]
+    );
+    return result.rows.map(row => row.message_id);
+  }
+
+  async listPendingDiscordMessageDeletions(
+    guildId?: string,
+    after?: { guild_id: string; channel_id: string; message_id: string }
+  ) {
+    const result = await this.pool.query<{
+      guild_id: string;
+      channel_id: string;
+      message_id: string;
+      conversation_pending: boolean;
+      community_pending: boolean;
+    }>(
+      `SELECT guild_id, channel_id, message_id, conversation_pending, community_pending
+       FROM app_private.conversation_message_deletions
+       WHERE (conversation_pending OR community_pending)
+         AND ($1::text IS NULL OR guild_id = $1)
+         AND (guild_id, channel_id, message_id) > ($2, $3, $4)
+       ORDER BY guild_id, channel_id, message_id LIMIT 100`,
+      [guildId ?? null, after?.guild_id ?? '', after?.channel_id ?? '', after?.message_id ?? '']
+    );
+    return result.rows;
+  }
+
+  async forgetConversationMessages(
+    guildId: string,
+    channelId: string,
+    ids: string[]
+  ): Promise<void> {
+    await this.pool.query('SELECT app_private.forget_conversation_messages($1,$2,$3::text[])', [
+      guildId,
+      channelId,
+      ids
+    ]);
+  }
+
   async getPromptContext(query: PromptContextQuery): Promise<PromptContextResult> {
     const requestedMaxTurns =
       typeof query.maxTurns === 'number' && Number.isFinite(query.maxTurns)
@@ -1429,16 +1522,31 @@ export class PostgresAdapter implements DatabaseAdapter {
         : 5;
     const maxTurns = Math.min(Math.max(requestedMaxTurns, 1), 5);
 
+    const requestedMaxAgeMs =
+      typeof query.maxAgeMs === 'number' && Number.isFinite(query.maxAgeMs)
+        ? Math.trunc(query.maxAgeMs)
+        : 30 * 60 * 1000;
+    const maxAgeMs = Math.min(Math.max(requestedMaxAgeMs, 60_000), 86_400_000);
+    const visibleSource = `NOT EXISTS (SELECT FROM app_private.conversation_message_deletions d
+      WHERE d.guild_id = message.guild_id AND d.channel_id = message.channel_id
+        AND d.message_id = message.discord_message_id)`;
+    // Replies fetch references from Discord. Stored quotations can outlive an edit or deletion.
+    const promptMessage = (row: ConversationMessageRow) => ({
+      ...this.mapConversationMessageRow(row),
+      referencedContent: null
+    });
     if (query.replyToMessageId) {
       const replyResult = await this.pool.query<ReplyPromptContextRow>(
         `WITH RECURSIVE eligible_turns AS (
            SELECT turn_id
-           FROM conversation_messages
+           FROM conversation_messages message
            WHERE guild_id = $2
+             AND ${visibleSource}
              AND channel_id = $3
              AND prompt_hash = $4
              AND prompt_eligible = TRUE
              AND turn_id IS NOT NULL
+             AND created_at >= NOW() - ($6 * INTERVAL '1 millisecond')
            GROUP BY turn_id
            HAVING COUNT(*) FILTER (WHERE turn_sequence = 0 AND role = 'user') = 1
               AND COUNT(*) FILTER (WHERE turn_sequence = 1 AND role = 'assistant') = 1
@@ -1519,7 +1627,14 @@ export class PostgresAdapter implements DatabaseAdapter {
          JOIN conversation_messages message ON message.turn_id = selected_turns.turn_id
          WHERE message.prompt_eligible = TRUE
          ORDER BY selected_turns.depth DESC, message.turn_sequence ASC`,
-        [query.replyToMessageId, query.guildId, query.channelId, query.promptHash, maxTurns]
+        [
+          query.replyToMessageId,
+          query.guildId,
+          query.channelId,
+          query.promptHash,
+          maxTurns,
+          maxAgeMs
+        ]
       );
 
       if (replyResult.rows.length === 0) {
@@ -1541,7 +1656,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       const exclusionReason =
         firstReplyRow?.reply_ancestor_exclusion_reason || 'reply_ancestor_ineligible';
       return {
-        messages: replyResult.rows.map(row => this.mapConversationMessageRow(row)),
+        messages: replyResult.rows.map(promptMessage),
         scope: 'reply_chain',
         selectedTurnCount: turnIds.size,
         excludedTurnCount,
@@ -1549,16 +1664,12 @@ export class PostgresAdapter implements DatabaseAdapter {
       };
     }
 
-    const requestedMaxAgeMs =
-      typeof query.maxAgeMs === 'number' && Number.isFinite(query.maxAgeMs)
-        ? Math.trunc(query.maxAgeMs)
-        : 30 * 60 * 1000;
-    const maxAgeMs = Math.min(Math.max(requestedMaxAgeMs, 60_000), 86_400_000);
     const sameUserResult = await this.pool.query<PromptContextAggregateRow>(
       `WITH scoped_rows AS (
          SELECT message.*
          FROM conversation_messages message
          WHERE message.guild_id = $1
+           AND ${visibleSource}
            AND message.channel_id = $2
            AND message.prompt_hash = $3
            AND message.requester_user_id = $4
@@ -1675,7 +1786,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     const rows = this.parseConversationMessageRows(aggregate?.messages);
     const selectedTurnCount = Math.max(0, Number(aggregate?.selected_turn_count) || 0);
     return {
-      messages: rows.map(row => this.mapConversationMessageRow(row)),
+      messages: rows.map(promptMessage),
       scope: selectedTurnCount > 0 ? 'same_user' : 'none',
       selectedTurnCount,
       excludedTurnCount: Math.max(0, Number(aggregate?.excluded_turn_count) || 0),
@@ -1700,7 +1811,8 @@ export class PostgresAdapter implements DatabaseAdapter {
          referenced_content,
          image_summary
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+       WHERE app_private.conversation_write_allowed($1,$2,ARRAY[$4,$8]::text[],$12)
        RETURNING *`,
       [
         message.guildId,
@@ -1713,11 +1825,13 @@ export class PostgresAdapter implements DatabaseAdapter {
         message.replyToMessageId ?? null,
         message.replyToUserId ?? null,
         message.referencedContent ?? null,
-        message.imageSummary ?? null
+        message.imageSummary ?? null,
+        discordSourceCreatedAt(message.discordMessageId)
       ]
     );
 
     const row = result.rows[0] as ConversationMessageRow;
+    if (!row) throw new Error('Conversation source expired or deleted');
     return this.mapConversationMessageRow(row);
   }
 
@@ -1752,6 +1866,21 @@ export class PostgresAdapter implements DatabaseAdapter {
     try {
       await client.query('BEGIN');
       transactionStarted = true;
+      const admission = await client.query<{ allowed: boolean }>(
+        'SELECT app_private.conversation_write_allowed($1,$2,$3::text[],$4) AS allowed',
+        [
+          turn.userMessage.guildId,
+          turn.userMessage.channelId,
+          rows
+            .flatMap(message => [message.discordMessageId, message.replyToMessageId])
+            .filter(Boolean),
+          turn.sourceCreatedAt ?? discordSourceCreatedAt(turn.userMessage.discordMessageId)
+        ]
+      );
+      if (admission.rows[0]?.allowed !== true) {
+        await client.query('COMMIT');
+        return [];
+      }
       const stored: ConversationMessageRow[] = [];
 
       for (const message of rows) {

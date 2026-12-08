@@ -14,4 +14,6 @@ shim_dir="$(mktemp -d)"
 trap 'rm -rf "$shim_dir"' EXIT
 ln -s "$bun_binary" "$shim_dir/node"
 export YOUTUBE_DL_HOST="${YOUTUBE_DL_HOST:-https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp}"
-PATH="$shim_dir:$PATH" bun install --frozen-lockfile "$@"
+# Build Opus for the pinned Bun ABI without using node-pre-gyp's tar extractor.
+PATH="$shim_dir:$PATH" npm_config_build_from_source=@discordjs/opus \
+  bun install --frozen-lockfile "$@"

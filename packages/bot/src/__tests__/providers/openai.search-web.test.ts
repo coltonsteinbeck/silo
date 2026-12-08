@@ -2,6 +2,20 @@ import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { OpenAIProvider } from '../../providers/openai';
 
 describe('OpenAIProvider.searchWeb', () => {
+  test.each([{ input_tokens: 11, total_tokens: 11 }, null])(
+    'keeps incomplete search token usage unknown (%j)',
+    async usage => {
+      const provider = new OpenAIProvider('sk-test');
+      const create = mock(async () => ({
+        output_text: 'Answer',
+        model: 'reported-search-fixture',
+        usage
+      }));
+      (provider as any).client = { responses: { create } };
+      expect((await provider.searchWeb('topic')).usage).toBeUndefined();
+    }
+  );
+
   test('anchors relative dates to the request clock while preserving the user query and override', async () => {
     const clock = spyOn(Date.prototype, 'toISOString').mockReturnValue('2026-10-09T22:00:00.000Z');
     try {
@@ -10,9 +24,11 @@ describe('OpenAIProvider.searchWeb', () => {
         output_text: 'No game today.'
       }));
       (provider as any).client = { responses: { create } };
-      await provider.searchWeb('who does Alabama football play today?', {
+      const result = await provider.searchWeb('who does Alabama football play today?', {
         model: 'explicit-model'
       });
+      expect(result.model).toBeUndefined();
+      expect(result.requestedModel).toBe('explicit-model');
       const request = create.mock.calls[0]?.[0];
       expect(request?.instructions).toContain('Current UTC date: 2026-10-09.');
       expect(request?.instructions).toContain('Never call a different calendar date today');
@@ -51,7 +67,7 @@ describe('OpenAIProvider.searchWeb', () => {
       requestBody = request;
       return {
         output_text: 'Latest answer',
-        model: 'gpt-5.4-search',
+        model: 'reported-search-fixture',
         usage: {
           input_tokens: 11,
           output_tokens: 7,
@@ -89,7 +105,8 @@ describe('OpenAIProvider.searchWeb', () => {
       refused: false,
       searchCalls: undefined,
       citations: [],
-      model: 'gpt-5.4-search',
+      model: 'reported-search-fixture',
+      requestedModel: 'gpt-5.4-search',
       usage: {
         promptTokens: 11,
         completionTokens: 7,

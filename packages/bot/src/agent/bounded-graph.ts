@@ -345,7 +345,7 @@ async function toolPlanningNode(state: State): Promise<StateUpdate> {
     {
       name: 'agent.tool-planning',
       input: {
-        requestedTools: state.requestedTools || [],
+        requestedTools: state.requestedTools?.map(tool => tool.name) || [],
         toolsAllowed: state.toolsAllowed
       },
       metadata: buildNodeMetadata(state, 'tool_planning'),
@@ -380,7 +380,7 @@ async function toolExecutionNode(state: State): Promise<StateUpdate> {
     {
       name: 'agent.tool-execution',
       input: {
-        requestedTools: state.requestedTools || [],
+        requestedTools: state.requestedTools?.map(tool => tool.name) || [],
         toolsAllowed: state.toolsAllowed
       },
       metadata: buildNodeMetadata(state, 'tool_execution'),
@@ -404,7 +404,7 @@ async function toolExecutionNode(state: State): Promise<StateUpdate> {
       observation?.update({
         output: {
           toolsCalled: execution.toolsCalled,
-          toolResults: execution.toolResults,
+          toolResults: execution.toolResults.map(({ name, status }) => ({ name, status })),
           citationCount: citations.length,
           mediaKind: mediaResult?.kind || null
         },
@@ -478,7 +478,7 @@ async function modelGenerationNode(state: State): Promise<StateUpdate> {
       const generationMessages = toolContextMessage
         ? [...state.messages, toolContextMessage]
         : state.messages;
-      const response =
+      const response: TextGenerationResponse =
         state.intent === 'clarify'
           ? {
               content:
@@ -501,17 +501,20 @@ async function modelGenerationNode(state: State): Promise<StateUpdate> {
           citationCount: state.citations.length,
           mediaKind: state.mediaResult?.kind || null
         },
-        metadata: buildNodeMetadata(
-          {
-            ...state,
-            metadata: {
-              ...state.metadata,
-              provider: state.provider.providerName,
-              model: response.model || model
-            }
-          },
-          'model_generation'
-        )
+        metadata: {
+          ...buildNodeMetadata(
+            {
+              ...state,
+              metadata: {
+                ...state.metadata,
+                provider: response.provider || state.provider.providerName,
+                model: response.model || model
+              }
+            },
+            'model_generation'
+          ),
+          requestedModel: response.requestedModel ?? model
+        }
       });
 
       return {

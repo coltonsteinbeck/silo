@@ -2,10 +2,17 @@ import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { RealtimeSession } from '../../voice/realtime-session';
 import { VoiceOutputGate } from '../../voice/output-gate';
 import * as promptSafety from '../../security/prompt-safety';
-import { PassThrough } from 'node:stream';
+import * as safetyDecision from '../../security/safety-decision';
+import { addAbortSignal, PassThrough } from 'node:stream';
 import { EventEmitter, once } from 'node:events';
 import { OpusEncoder } from 'mediaplex';
-import { AudioPlayerStatus, createAudioResource, StreamType } from '@discordjs/voice';
+import {
+  AudioPlayerStatus,
+  createAudioResource,
+  StreamType,
+  type AudioPlayer,
+  type VoiceConnection
+} from '@discordjs/voice';
 
 function setup(approve = async () => true) {
   const delivered = mock(() => {});
@@ -24,7 +31,217 @@ function setup(approve = async () => true) {
   return { session, internal, delivered, sent, event, token };
 }
 
+function pcmTone(rate: number, channels: number, durationMs: number, frequency: number): Buffer {
+  const frames = (rate * durationMs) / 1000;
+  const pcm = Buffer.alloc(frames * channels * 2);
+  for (let frame = 0; frame < frames; frame++) {
+    const sample = Math.round(9000 * Math.sin((2 * Math.PI * frequency * frame) / rate));
+    for (let channel = 0; channel < channels; channel++) {
+      pcm.writeInt16LE(sample, (frame * channels + channel) * 2);
+    }
+  }
+  return pcm;
+}
+
+function peakPcm16(pcm: Buffer, channel = 0, channels = 1): number {
+  let peak = 0;
+  for (let offset = channel * 2; offset + 1 < pcm.length; offset += channels * 2) {
+    peak = Math.max(peak, Math.abs(pcm.readInt16LE(offset)));
+  }
+  return peak;
+}
+
+test.each([true, false])(
+  'joins inbound Discord Opus to guarded outbound Opus (approved %s)',
+  async approved => {
+    const signal = AbortSignal.timeout(3000);
+    const provider = new EventEmitter();
+    const receiverAudio = new PassThrough();
+    const speaking = Object.assign(new EventEmitter(), { users: new Map() });
+    const subscribeReceiver = mock((_userId: string) => receiverAudio);
+    const subscribePlayer = mock((_player: AudioPlayer) => {});
+    const onAudioResponse = mock((audio: Buffer) => provider.emit('approved.audio', audio));
+    const session = new RealtimeSession('fixture-key', 'fixture-speaker', { onAudioResponse });
+    const transport = session as unknown as {
+      ws: { readyState: number; send: (value: string) => void; close: () => void };
+      handleMessage: (value: Buffer) => void;
+    };
+    const sent: Array<{ type: string; audio?: string }> = [];
+    transport.ws = {
+      readyState: 1,
+      send: value => {
+        const frame = JSON.parse(value);
+        sent.push(frame);
+        provider.emit(frame.type, frame);
+      },
+      close: () => {}
+    };
+    const inputSafety = spyOn(promptSafety, 'evaluatePromptSafety').mockResolvedValue({
+      allowed: true
+    } as promptSafety.PromptSafetyResult);
+    const approval = Promise.withResolvers<safetyDecision.SafetyDecision>();
+    const outputSafety = spyOn(safetyDecision, 'evaluateSafetyDecision').mockImplementation(() => {
+      provider.emit('output.review');
+      return approval.promise;
+    });
+    const event = (value: unknown) => transport.handleMessage(Buffer.from(JSON.stringify(value)));
+
+    try {
+      session.attachConnection({
+        receiver: { speaking, subscribe: subscribeReceiver },
+        subscribe: subscribePlayer
+      } as unknown as VoiceConnection);
+      const player = subscribePlayer.mock.calls[0]![0];
+      const play = spyOn(player, 'play');
+      try {
+        speaking.emit('start', 'fixture-speaker');
+        expect(subscribeReceiver).toHaveBeenCalledTimes(1);
+        const encoder = new OpusEncoder(48000, 2);
+        receiverAudio.write(encoder.encode(pcmTone(48000, 2, 20, 440)));
+        const append = sent.find(frame => frame.type === 'input_audio_buffer.append');
+        const receivedPcm = Buffer.from(append?.audio ?? '', 'base64');
+        expect(receivedPcm).toHaveLength(960);
+        expect(peakPcm16(receivedPcm)).toBeGreaterThan(1000);
+
+        const responseRequested = once(provider, 'response.create', { signal });
+        event({ type: 'input_audio_buffer.speech_started', item_id: 'fixture-turn' });
+        event({
+          type: 'conversation.item.input_audio_transcription.completed',
+          item_id: 'fixture-turn',
+          transcript: 'Play a test note.'
+        });
+        const [request] = await responseRequested;
+        expect(inputSafety).toHaveBeenCalledWith(
+          'Play a test note.',
+          expect.objectContaining({
+            profile: 'strict_tool_input',
+            source: 'voice_transcript'
+          })
+        );
+        const id = 'fixture-answer';
+        event({ type: 'response.created', response: { id, metadata: request.response.metadata } });
+        const replyPcm = pcmTone(24000, 1, 60, 660);
+        for (const delta of [replyPcm.subarray(0, 960), replyPcm.subarray(960)]) {
+          event({
+            type: 'response.output_audio.delta',
+            response_id: id,
+            delta: delta.toString('base64')
+          });
+        }
+        expect(play).not.toHaveBeenCalled();
+
+        const reviewing = once(provider, 'output.review', { signal });
+        const finished = once(provider, approved ? 'approved.audio' : 'conversation.item.delete', {
+          signal
+        });
+        event({
+          type: 'response.done',
+          response: {
+            id,
+            status: 'completed',
+            output: [
+              {
+                id: 'fixture-output-item',
+                type: 'message',
+                content: [{ transcript: 'Here is the test note.' }]
+              }
+            ]
+          }
+        });
+        await reviewing;
+        expect(outputSafety).toHaveBeenCalledWith(
+          'Here is the test note.',
+          expect.objectContaining({
+            stage: 'assistant_output',
+            source: 'voice_output',
+            failurePolicy: 'fail_closed'
+          })
+        );
+        expect(play).not.toHaveBeenCalled();
+        expect(onAudioResponse).not.toHaveBeenCalled();
+
+        approval.resolve({
+          action: approved ? 'allow' : 'block',
+          stage: 'assistant_output',
+          categories: [],
+          scores: {},
+          reasons: [],
+          detectorSources: ['deterministic'],
+          contextEligible: approved,
+          failed: false,
+          semanticRisk: false
+        });
+        const [outcome] = await finished;
+        if (approved) {
+          expect(outcome).toEqual(replyPcm);
+          expect(play).toHaveBeenCalledTimes(1);
+          const resource = play.mock.calls[0]![0];
+          expect(resource.audioPlayer).toBe(player);
+          const decoder = new OpusEncoder(48000, 2);
+          const decoded: Buffer[] = [];
+          for await (const packet of addAbortSignal(signal, resource.playStream)) {
+            decoded.push(Buffer.from(decoder.decode(packet)));
+          }
+          expect(decoded.map(frame => frame.length)).toEqual([3840, 3840, 3840]);
+          const audiblePcm = Buffer.concat(decoded);
+          expect(peakPcm16(audiblePcm, 0, 2)).toBeGreaterThan(1000);
+          expect(peakPcm16(audiblePcm, 1, 2)).toBeGreaterThan(1000);
+        } else {
+          expect(outcome).toMatchObject({ item_id: 'fixture-output-item' });
+          expect(play).not.toHaveBeenCalled();
+          expect(onAudioResponse).not.toHaveBeenCalled();
+          expect(player.state.status).toBe(AudioPlayerStatus.Idle);
+        }
+      } finally {
+        play.mockRestore();
+      }
+    } finally {
+      await session.disconnect();
+      receiverAudio.destroy();
+      inputSafety.mockRestore();
+      outputSafety.mockRestore();
+    }
+  }
+);
+
 describe('Realtime GA session', () => {
+  test.each([
+    [undefined, 'gpt-realtime-2.1'],
+    ['  ', 'gpt-realtime-2.1'],
+    ['gpt-realtime', 'gpt-realtime-2.1'],
+    ['gpt-realtime-2025-08-28', 'gpt-realtime-2.1'],
+    ['gpt-realtime-2', 'gpt-realtime-2.1'],
+    ['gpt-realtime-2.1-mini', 'gpt-realtime-2.1-mini'],
+    ['  custom-model+snapshot  ', 'custom-model+snapshot']
+  ] as const)('selects the WebSocket model for configuration %s', (configured, expected) => {
+    const previous = process.env.OPENAI_REALTIME_MODEL;
+    try {
+      if (configured === undefined) delete process.env.OPENAI_REALTIME_MODEL;
+      else process.env.OPENAI_REALTIME_MODEL = configured;
+      const session = new RealtimeSession('fixture', 'user') as any;
+      expect(session.realtimeUrl()).toBe(
+        `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(expected)}`
+      );
+    } finally {
+      if (previous === undefined) delete process.env.OPENAI_REALTIME_MODEL;
+      else process.env.OPENAI_REALTIME_MODEL = previous;
+    }
+  });
+
+  test('traces the model confirmed in the Realtime session update', async () => {
+    const { session, internal, event } = setup();
+    const trace = spyOn(internal, 'traceStage').mockImplementation(() => {});
+    try {
+      event({ type: 'session.updated', session: {} });
+      expect(trace).not.toHaveBeenCalled();
+      event({ type: 'session.updated', session: { model: 'gpt-realtime-2.1' } });
+      expect(trace).toHaveBeenCalledWith('session_ready', { model: 'gpt-realtime-2.1' });
+    } finally {
+      trace.mockRestore();
+      await session.disconnect();
+    }
+  });
+
   test('starts a greeting while the session has no user turn', async () => {
     const session = new RealtimeSession('test', 'user');
     const sendText = mock();

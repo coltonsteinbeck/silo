@@ -42,8 +42,8 @@ export function createCommands(
 
   // Memory commands
   const viewMemory = new ViewMemoryCommand(db, permissions);
-  const userSetMemory = new UserMemorySetCommand(db, registry);
-  const serverSetMemory = new ServerMemorySetCommand(db, permissions, registry);
+  const userSetMemory = new UserMemorySetCommand(db, registry, quotaMiddleware);
+  const serverSetMemory = new ServerMemorySetCommand(db, permissions, registry, quotaMiddleware);
   const clearMemory = new ClearMemoryCommand(db, permissions);
 
   commands.set(viewMemory.data.name, viewMemory);
@@ -111,7 +111,9 @@ export function createCommands(
       quotaMiddleware,
       permissions,
       shutdownSignal,
-      searchLimiter
+      searchLimiter,
+      event => adminDb.logEvent(event),
+      config.security?.urlPolicy
     );
     commands.set(search.data.name, search);
   }

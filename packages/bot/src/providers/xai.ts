@@ -1,4 +1,7 @@
 import OpenAI from 'openai';
+import { readBoundedResponseBody } from '../services/public-fetch';
+import { defaultModels } from '@silo/core';
+import { assessProviderUsage, SEARCH_OUTPUT_TOKEN_LIMIT } from './usage';
 import type {
   TextProvider,
   ImageProvider,
@@ -16,7 +19,26 @@ import type {
   WebSearchProvider,
   WebSearchResponse
 } from '@silo/core';
+import { localMediaSafety, prepareXaiImageInputs } from '../services/local-media-safety';
+import { prepareNativeXaiImage } from './xai-native-image';
 import { normalizeTextGenerationFinishReason } from './finish-reason';
+
+// These endpoints return JSON metadata and text. Image and video bytes are downloaded separately.
+async function fetchXaiMetadata(...args: Parameters<typeof fetch>): Promise<Response> {
+  const response = await fetch(...args);
+  const bytes = await readBoundedResponseBody(
+    response,
+    response.ok ? 2 * 1024 * 1024 : 64 * 1024
+  ).catch(error => {
+    if (response.ok) throw error;
+    return null;
+  });
+  return new Response(bytes?.toString('utf8') || null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers
+  });
+}
 
 interface XAIErrorResponse {
   error?: string | { message?: string };
@@ -31,11 +53,10 @@ interface XAIImageEntry {
   respect_moderation?: boolean;
 }
 
-interface XAIImageResponse {
+interface XAIImageResponse extends XAIImageEntry {
   data?: XAIImageEntry[];
   images?: XAIImageEntry[];
   image?: XAIImageEntry;
-  url?: string;
 }
 
 interface XAIVideoStatusResponse {
@@ -90,25 +111,50 @@ interface XAIUsage {
   total_tokens?: number;
   prompt_tokens?: number;
   completion_tokens?: number;
+  input_tokens_details?: { cached_tokens?: number | null } | null;
+  prompt_tokens_details?: { cached_tokens?: number | null } | null;
   completion_tokens_details?: { reasoning_tokens?: number | null } | null;
+  output_tokens_details?: { reasoning_tokens?: number | null } | null;
 }
 
-function normalizeXAIUsage(usage: XAIUsage | undefined): TextGenerationResponse['usage'] {
+function normalizeXAIUsage(usage: XAIUsage | undefined) {
   if (!usage) return undefined;
   const promptTokens = usage.input_tokens ?? usage.prompt_tokens;
-  const completionTokens = usage.output_tokens ?? usage.completion_tokens;
+  const reportedOutput = usage.output_tokens ?? usage.completion_tokens;
   const totalTokens = usage.total_tokens;
-  // Incomplete usage must retain the callers' conservative quota fallback.
-  if (promptTokens === undefined || completionTokens === undefined || totalTokens === undefined) {
-    return undefined;
+  const reasoningTokens =
+    usage.output_tokens_details?.reasoning_tokens ??
+    usage.completion_tokens_details?.reasoning_tokens ??
+    undefined;
+  const cacheReadTokens =
+    usage.input_tokens_details?.cached_tokens ??
+    usage.prompt_tokens_details?.cached_tokens ??
+    undefined;
+  let completionTokens = reportedOutput;
+  let visibleCompletionTokens: number | undefined;
+  if (
+    typeof reportedOutput === 'number' &&
+    Number.isSafeInteger(reportedOutput) &&
+    reportedOutput >= 0 &&
+    typeof reasoningTokens === 'number' &&
+    Number.isSafeInteger(reasoningTokens) &&
+    reasoningTokens > 0
+  ) {
+    // Legacy reports split reasoning. xAI's Responses examples show both wire formats.
+    const separateReasoning =
+      usage.output_tokens === undefined ||
+      (typeof promptTokens === 'number' &&
+        totalTokens === promptTokens + reportedOutput + reasoningTokens);
+    completionTokens = separateReasoning ? reportedOutput + reasoningTokens : reportedOutput;
+    visibleCompletionTokens = separateReasoning ? reportedOutput : reportedOutput - reasoningTokens;
   }
-  // xAI's legacy completion counter excludes separately billed reasoning tokens.
-  // Responses output_tokens is already the aggregate output counter.
-  const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens ?? 0;
   return {
     promptTokens,
-    completionTokens: usage.output_tokens ?? completionTokens + reasoningTokens,
-    totalTokens
+    completionTokens,
+    totalTokens,
+    ...(visibleCompletionTokens !== undefined && { visibleCompletionTokens }),
+    ...(reasoningTokens !== undefined && { reasoningTokens }),
+    ...(cacheReadTokens !== undefined && { cacheReadTokens })
   };
 }
 
@@ -154,10 +200,10 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
 
   constructor(
     apiKey?: string,
-    model: string = 'grok-4.20-non-reasoning',
-    imageModel: string = 'grok-imagine-image',
-    videoModel: string = 'grok-imagine-video',
-    baseURL: string = 'https://api.x.ai/v1'
+    model: string = defaultModels.xai.text,
+    imageModel: string = defaultModels.xai.image,
+    videoModel: string = defaultModels.xai.video,
+    baseURL: string = defaultModels.xai.baseURL
   ) {
     this.defaultModel = model;
     this.defaultImageModel = imageModel;
@@ -168,6 +214,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       this.client = new OpenAI({
         apiKey,
         baseURL: this.baseUrl,
+        fetch: fetchXaiMetadata,
         timeout: 60000
       });
     }
@@ -185,6 +232,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       throw new Error('xAI provider not configured');
     }
 
+    const maxOutputTokens = options?.maxTokens ?? 1024;
     const response = await this.client.chat.completions.create(
       {
         model: options?.model || this.defaultModel,
@@ -193,7 +241,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
           content: m.content
         })),
         temperature: options?.temperature ?? 0.8,
-        max_tokens: options?.maxTokens ?? 1024,
+        max_completion_tokens: maxOutputTokens,
         stream: false,
         ...(options?.reasoning?.effort ? { reasoning_effort: options.reasoning.effort } : {})
       },
@@ -207,7 +255,11 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
 
     return {
       content: choice.message.content,
-      usage: normalizeXAIUsage(response.usage),
+      ...assessProviderUsage(normalizeXAIUsage(response.usage), {
+        provider: this.name,
+        model: response.model,
+        maxOutputTokens
+      }),
       model: response.model,
       finishReason: normalizeTextGenerationFinishReason(choice.finish_reason),
       providerFinishReason: choice.finish_reason || undefined
@@ -223,7 +275,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       throw new Error('xAI provider not configured');
     }
 
-    const response = await fetch(`${this.baseUrl}${path}`, {
+    const response = await fetchXaiMetadata(`${this.baseUrl}${path}`, {
       ...init,
       signal: AbortSignal.any([
         AbortSignal.timeout(timeoutMs),
@@ -262,13 +314,9 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
             { status: response.status, refused: true }
           );
         }
-
-        throw Object.assign(new Error(`xAI API error (${response.status}): ${parsedError}`), {
-          status: response.status
-        });
       }
 
-      throw Object.assign(new Error(`xAI API error (${response.status}): ${body.slice(0, 300)}`), {
+      throw Object.assign(new Error(`xAI API error (${response.status})`), {
         status: response.status
       });
     }
@@ -285,8 +333,40 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
     prompt: string,
     options?: ImageGenerationOptions
   ): Promise<ImageGenerationResponse> {
+    return (await this.prepareImage(prompt, options))();
+  }
+
+  async prepareImage(
+    prompt: string,
+    options?: ImageGenerationOptions
+  ): Promise<() => Promise<ImageGenerationResponse>> {
+    options?.signal?.throwIfAborted();
+    if (!this.apiKey) throw new Error('xAI provider not configured');
+    if ((options?.referenceImages?.length ?? 0) > 5) throw new Error('Too many reference images');
+    await localMediaSafety.ready('output-image', options?.signal);
+    const referenceImages = await prepareXaiImageInputs(
+      options?.referenceImages ?? [],
+      options?.signal
+    );
+    if (referenceImages.length) await localMediaSafety.ready('output-image', options?.signal);
+    options = { ...options, referenceImages };
+    if (this.baseUrl === defaultModels.xai.baseURL) {
+      return prepareNativeXaiImage(
+        this.apiKey,
+        options?.model || this.defaultImageModel,
+        prompt,
+        options
+      );
+    }
+    // Keep custom REST deployments on the explicitly configured origin.
+    return () => this.generateRestImage(prompt, options);
+  }
+
+  private async generateRestImage(
+    prompt: string,
+    options?: ImageGenerationOptions
+  ): Promise<ImageGenerationResponse> {
     const references = options?.referenceImages || [];
-    if (references.length > 5) throw new Error('Too many reference images');
 
     const payload: {
       model: string;
@@ -325,25 +405,52 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       180_000
     );
 
-    const imageEntry: XAIImageEntry | undefined =
-      response.data?.[0] || response.images?.[0] || response.image;
-    const url = imageEntry?.url || response.url;
-
-    if (!url || typeof url !== 'string') {
-      throw new Error('xAI image generation returned no URL');
-    }
-
+    const imageEntry = response.data?.[0] || response.images?.[0] || response.image || response;
+    const entryUrl = typeof imageEntry.url === 'string' ? imageEntry.url.trim() : '';
+    const envelopeUrl = typeof response.url === 'string' ? response.url.trim() : '';
+    const url = entryUrl || envelopeUrl;
+    if (!url) throw new Error('xAI image generation returned no URL');
+    const matchingApproval =
+      (entryUrl === url && imageEntry.respect_moderation === true) ||
+      (envelopeUrl === url && response.respect_moderation === true);
+    const approved =
+      matchingApproval &&
+      imageEntry.respect_moderation !== false &&
+      response.respect_moderation !== false;
+    const reportedModel = [imageEntry.model, response.model].find(
+      model => typeof model === 'string' && model.trim()
+    );
     return {
-      url,
-      revisedPrompt: imageEntry?.revised_prompt,
-      model: imageEntry?.model || payload.model,
-      moderationPassed: imageEntry?.respect_moderation ?? true
+      url: approved ? url : '',
+      ...(approved && imageEntry.revised_prompt && { revisedPrompt: imageEntry.revised_prompt }),
+      model: reportedModel?.trim() || payload.model,
+      moderationPassed: approved
     };
   }
 
   async generateVideo(
     prompt: string,
     options?: VideoGenerationOptions
+  ): Promise<VideoGenerationResponse> {
+    return (await this.prepareVideo(prompt, options))();
+  }
+
+  async prepareVideo(
+    prompt: string,
+    options?: VideoGenerationOptions
+  ): Promise<() => Promise<VideoGenerationResponse>> {
+    await localMediaSafety.ready('output-video', options?.signal);
+    const referenceImages = await prepareXaiImageInputs(
+      options?.referenceImages ?? [],
+      options?.signal
+    );
+    if (referenceImages.length) await localMediaSafety.ready('output-video', options?.signal);
+    return () => this.requestVideo(prompt, { ...options, referenceImages });
+  }
+
+  private async requestVideo(
+    prompt: string,
+    options: VideoGenerationOptions
   ): Promise<VideoGenerationResponse> {
     const signal = AbortSignal.any([
       AbortSignal.timeout(12 * 60 * 1000),
@@ -413,13 +520,12 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
           url,
           model: status.model || payload.model,
           duration: typeof video.duration === 'number' ? video.duration : undefined,
-          moderationPassed: video.respect_moderation ?? true
+          moderationPassed: video.respect_moderation === true
         };
       }
 
       if (state === 'failed') {
-        const message = typeof status.error === 'string' ? status.error : status.error?.message;
-        throw new Error(message || 'xAI video generation failed');
+        throw new Error('xAI video generation failed');
       }
 
       if (state === 'expired') {
@@ -449,7 +555,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       model: options?.model?.trim() || this.defaultModel,
       input: [{ role: 'user', content: query }],
       tools: [{ type: 'web_search' }],
-      max_output_tokens: 1200,
+      max_output_tokens: SEARCH_OUTPUT_TOKEN_LIMIT,
       max_tool_calls: 2,
       max_turns: 2,
       store: false,
@@ -475,7 +581,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
     const citations = (response.output || [])
       .flatMap(item => item.content || [])
       .flatMap(item => item.annotations || [])
-      .filter(annotation => Boolean(annotation.url))
+      .filter(annotation => annotation.type === 'url_citation' && annotation.url)
       .slice(0, options?.maxResults || 5)
       .map(annotation => ({
         url: annotation.url as string,
@@ -484,6 +590,8 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
         endIndex: annotation.end_index
       }));
 
+    const reportedModel =
+      typeof response.model === 'string' ? response.model.trim() || undefined : undefined;
     return {
       content: outputText,
       refused: (response.output || []).some(item =>
@@ -491,8 +599,13 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       ),
       searchCalls: response.output?.filter(item => item.type === 'web_search_call').length,
       citations,
-      model: response.model || options?.model || this.defaultModel,
-      usage: normalizeXAIUsage(response.usage)
+      model: reportedModel,
+      requestedModel: request.model,
+      ...assessProviderUsage(normalizeXAIUsage(response.usage), {
+        provider: this.name,
+        model: reportedModel,
+        maxOutputTokens: request.max_output_tokens
+      })
     };
   }
 
@@ -501,33 +614,59 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
     prompt: string,
     options?: ImageAnalysisOptions
   ): Promise<ImageAnalysisResponse> {
+    return (await this.prepareImageAnalysis(imageUrl, prompt, options))();
+  }
+  async prepareImageAnalysis(
+    imageUrl: string,
+    prompt: string,
+    options?: ImageAnalysisOptions
+  ): Promise<() => Promise<ImageAnalysisResponse>> {
+    const signal = AbortSignal.any([
+      AbortSignal.timeout(120_000),
+      ...(options?.signal ? [options.signal] : [])
+    ]);
+    signal.throwIfAborted();
+    const [approved] = await prepareXaiImageInputs([imageUrl], signal);
+    return () => this.requestVision(approved!, prompt, options, signal);
+  }
+  private async requestVision(
+    imageUrl: string,
+    prompt: string,
+    options: ImageAnalysisOptions | undefined,
+    signal: AbortSignal
+  ): Promise<ImageAnalysisResponse> {
+    signal.throwIfAborted();
     if (!this.client) {
       throw new Error('xAI provider not configured');
     }
 
-    const response = await this.client.chat.completions.create({
-      model: options?.model || this.defaultModel,
-      messages: [
-        {
-          role: 'user',
-          content: [
-            {
-              type: 'image_url' as const,
-              image_url: {
-                url: imageUrl,
-                detail: 'high' as const
+    const maxOutputTokens = options?.maxTokens ?? 1024;
+    const response = await this.client.chat.completions.create(
+      {
+        model: options?.model || this.defaultModel,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'image_url' as const,
+                image_url: {
+                  url: imageUrl,
+                  detail: 'high' as const
+                }
+              },
+              {
+                type: 'text' as const,
+                text: prompt
               }
-            },
-            {
-              type: 'text' as const,
-              text: prompt
-            }
-          ]
-        }
-      ],
-      max_tokens: options?.maxTokens ?? 1024,
-      stream: false
-    } as any);
+            ]
+          }
+        ],
+        max_completion_tokens: maxOutputTokens,
+        stream: false
+      } as any,
+      { signal, maxRetries: 0 }
+    );
 
     const choice = response.choices[0];
     if (!choice?.message?.content) {
@@ -536,7 +675,11 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
 
     return {
       content: choice.message.content,
-      usage: normalizeXAIUsage(response.usage)
+      ...assessProviderUsage(normalizeXAIUsage(response.usage), {
+        provider: this.name,
+        model: response.model,
+        maxOutputTokens
+      })
     };
   }
 }

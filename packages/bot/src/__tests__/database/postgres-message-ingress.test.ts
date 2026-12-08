@@ -39,6 +39,6 @@ describe('message ingress admission', () => {
   test('ingress cleanup retains the bounded replay window', async () => {
     const query = mock(async () => ({ rowCount: 0 }));
     await adapterWithQuery(query).cleanupAssistantMessageIngress();
-    expect(query).toHaveBeenCalledWith(expect.stringContaining("INTERVAL '90 days'"));
+    expect(query).toHaveBeenCalledWith(expect.stringContaining("INTERVAL '90 days'"), [null]);
   });
 });

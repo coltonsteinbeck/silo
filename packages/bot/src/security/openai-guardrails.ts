@@ -1,3 +1,8 @@
+import {
+  hasGuardrailQuotaScope,
+  guardrailQuotaSignal,
+  fetchGuardrailWithQuota
+} from '../middleware/auxiliary-quota';
 import OpenAI from 'openai';
 import { logger } from '@silo/core';
 import { deploymentDetector } from './deployment';
@@ -502,7 +507,7 @@ async function evaluateWithPipeline(
     return { allowed: true, evaluated: false };
   }
 
-  const failClosed = shouldFailClosed(options);
+  const failClosed = hasGuardrailQuotaScope() || shouldFailClosed(options);
 
   if (!process.env.OPENAI_API_KEY) {
     if (!warnedMissingApiKey) {
@@ -533,15 +538,26 @@ async function evaluateWithPipeline(
 
     const context = {
       guardrailLlm:
-        options.signal || process.env.OPENAI_GUARDRAILS_REASONING_EFFORT
+        hasGuardrailQuotaScope() || options.signal || process.env.OPENAI_GUARDRAILS_REASONING_EFFORT
           ? client.withOptions({
               maxRetries: 0,
               fetch: (input, init) => {
+                const quotaSignal = guardrailQuotaSignal();
                 const signal = AbortSignal.any([
+                  ...(quotaSignal ? [quotaSignal] : []),
                   ...(options.signal ? [options.signal] : []),
                   ...(init?.signal ? [init.signal] : [])
                 ]);
                 signal.throwIfAborted();
+                const endpoint = new URL(
+                  input instanceof globalThis.Request ? input.url : String(input)
+                ).pathname;
+                if (endpoint.endsWith('/moderations')) {
+                  return globalThis.fetch(input, { ...init, signal });
+                }
+                if (!endpoint.endsWith('/chat/completions')) {
+                  throw new Error('Unsupported semantic safety endpoint');
+                }
                 const effort = process.env.OPENAI_GUARDRAILS_REASONING_EFFORT;
                 if (effort && !['none', 'low', 'medium', 'high', 'xhigh'].includes(effort))
                   throw new Error('Unsupported guardrail reasoning effort');
@@ -551,11 +567,30 @@ async function evaluateWithPipeline(
                   body.reasoning_effort = effort;
                   body.max_completion_tokens = 4096;
                 }
-                return globalThis.fetch(input, {
-                  ...init,
-                  ...(body ? { body: JSON.stringify(body) } : {}),
-                  signal
-                });
+                if (!hasGuardrailQuotaScope())
+                  return globalThis.fetch(input, {
+                    ...init,
+                    ...(body ? { body: JSON.stringify(body) } : {}),
+                    signal
+                  });
+                if (!body) throw new Error('Semantic safety request is missing a model payload');
+                const completionBudget = Number(
+                  body.max_completion_tokens ?? body.max_tokens ?? 512
+                );
+                if (
+                  !Number.isSafeInteger(completionBudget) ||
+                  completionBudget < 1 ||
+                  completionBudget > 4096
+                )
+                  throw new Error('Invalid semantic safety completion budget');
+                if (!body.max_tokens) body.max_completion_tokens = completionBudget;
+                return fetchGuardrailWithQuota(completionBudget, () =>
+                  globalThis.fetch(input, {
+                    ...init,
+                    body: JSON.stringify(body),
+                    signal
+                  })
+                );
               }
             })
           : client,

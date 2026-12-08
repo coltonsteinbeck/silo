@@ -5,12 +5,34 @@
  */
 
 import { describe, test, expect, mock, beforeEach } from 'bun:test';
-import { createMockInteraction, createMockDatabaseAdapter } from '@silo/core/test-setup';
+import { GuildMember } from 'discord.js';
+import {
+  createMockInteraction as createBaseInteraction,
+  createMockDatabaseAdapter
+} from '@silo/core/test-setup';
 import { logger } from '@silo/core';
 import { ViewMemoryCommand } from '../../commands/memory/view';
 import { UserMemorySetCommand, userMemorySetInternals } from '../../commands/memory/user-set';
 import { ServerMemorySetCommand, serverMemorySetInternals } from '../../commands/memory/server-set';
 import { ClearMemoryCommand } from '../../commands/memory/clear';
+
+const admittedQuota = {
+  executeReserved: async ({ execute }: { execute: () => Promise<unknown> }) => ({
+    allowed: true,
+    value: await execute()
+  })
+} as any;
+function createMockInteraction(options?: Parameters<typeof createBaseInteraction>[0]) {
+  const interaction = createBaseInteraction(options);
+  Object.assign(interaction, {
+    id: 'interaction-1',
+    member: Object.assign(Object.create(GuildMember.prototype), {
+      user: interaction.user,
+      guild: { id: interaction.guildId }
+    })
+  });
+  return interaction;
+}
 
 const ORIGINAL_USER_SAFETY_GATES = {
   hasPromptInjectionPattern: userMemorySetInternals.hasPromptInjectionPattern,
@@ -178,7 +200,7 @@ describe('UserMemorySetCommand', () => {
     userMemorySetInternals.hasUnsafeSexualContext =
       ORIGINAL_USER_SAFETY_GATES.hasUnsafeSexualContext;
 
-    command = new UserMemorySetCommand(mockDb, mockRegistry);
+    command = new UserMemorySetCommand(mockDb, mockRegistry, admittedQuota);
   });
 
   describe('data', () => {
@@ -216,7 +238,7 @@ describe('UserMemorySetCommand', () => {
         })
       }));
 
-      command = new UserMemorySetCommand(mockDb, mockRegistry);
+      command = new UserMemorySetCommand(mockDb, mockRegistry, admittedQuota);
 
       const interaction = createMockInteraction({
         options: {
@@ -420,9 +442,12 @@ describe('ServerMemorySetCommand', () => {
 
   beforeEach(() => {
     mockDb = createMockDatabaseAdapter();
-    mockDb.storeServerMemory = mock(async () => ({ id: 'new-server-memory-id' }));
+    mockDb.storeServerMemory = mock(async (input: { expiresAt?: Date }) => ({
+      id: 'new-server-memory-id',
+      expiresAt: input.expiresAt
+    }));
     mockPermissions = {
-      canModerate: mock(async () => true)
+      isAdmin: mock(async () => true)
     };
     mockRegistry = {
       getEmbeddingProvider: mock(() => ({
@@ -437,7 +462,7 @@ describe('ServerMemorySetCommand', () => {
     serverMemorySetInternals.hasUnsafeSexualContext =
       ORIGINAL_SERVER_SAFETY_GATES.hasUnsafeSexualContext;
 
-    command = new ServerMemorySetCommand(mockDb, mockPermissions, mockRegistry);
+    command = new ServerMemorySetCommand(mockDb, mockPermissions, mockRegistry, admittedQuota);
   });
 
   describe('data', () => {
@@ -466,9 +491,9 @@ describe('ServerMemorySetCommand', () => {
       expect(mockDb.storeServerMemory).not.toHaveBeenCalled();
     });
 
-    test('rejects users without moderator permissions', async () => {
-      mockPermissions.canModerate = mock(async () => false);
-      command = new ServerMemorySetCommand(mockDb, mockPermissions, mockRegistry);
+    test('rejects users without administrator permissions', async () => {
+      mockPermissions.isAdmin = mock(async () => false);
+      command = new ServerMemorySetCommand(mockDb, mockPermissions, mockRegistry, admittedQuota);
 
       const interaction = createMockInteraction({
         options: {
@@ -486,7 +511,7 @@ describe('ServerMemorySetCommand', () => {
       await command.execute(interaction as any);
 
       expect(interaction.editReply).toHaveBeenCalledWith(
-        'You need moderator permissions to store server-scoped memories.'
+        'You need administrator permissions to store server-scoped memories.'
       );
       expect(mockDb.storeServerMemory).not.toHaveBeenCalled();
     });
@@ -677,7 +702,7 @@ describe('ServerMemorySetCommand', () => {
           throw new Error('embedding unavailable');
         })
       }));
-      command = new ServerMemorySetCommand(mockDb, mockPermissions, mockRegistry);
+      command = new ServerMemorySetCommand(mockDb, mockPermissions, mockRegistry, admittedQuota);
 
       const interaction = createMockInteraction({
         options: {
@@ -731,7 +756,7 @@ describe('ServerMemorySetCommand', () => {
       const payload = mockDb.storeServerMemory.mock.calls[0]?.[0];
       expect(payload.metadata).toMatchObject({
         entities: ['dragon', 'citadel'],
-        source: 'server_moderator_command',
+        source: 'server_admin_command',
         sourcePriority: 777,
         trustScore: 0.55,
         verified: true,

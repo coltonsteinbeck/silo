@@ -1,15 +1,13 @@
 import type { Database } from 'bun:sqlite';
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir } from 'node:os';
 import { performance } from 'node:perf_hooks';
-import { join } from 'node:path';
 import { logger } from '@silo/core';
 import type { ClientConfig } from 'pg';
 import type { AdminAdapter } from '../database/admin-adapter';
 import {
   isRetryableQuotaJournalError,
+  localJournalPath,
   openLocalQuotaJournal,
   retryQuotaJournalWrites,
   type ScopedQuotaJournalReplay
@@ -44,18 +42,14 @@ export class VoiceQuotaJournal {
     >,
     private readonly applicationId: string,
     private readonly databaseId: string | (() => Promise<string>),
-    private readonly directory = process.env.SILO_VOICE_QUOTA_DIRECTORY ??
-      join(homedir(), '.local', 'state', 'silo', 'voice-quota'),
+    private readonly directory?: string,
     private readonly replayScope?: ScopedQuotaJournalReplay
   ) {
     if (typeof databaseId === 'string') this.path = this.pathFor(databaseId);
   }
 
   private pathFor(databaseId: string): string {
-    const namespace = createHash('sha256')
-      .update(JSON.stringify([this.applicationId, databaseId]))
-      .digest('hex');
-    return join(this.directory, `${namespace}.sqlite`);
+    return localJournalPath(this.applicationId, databaseId, '', this.directory);
   }
 
   private open(waitForWriter = true): Database {

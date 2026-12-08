@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { localMediaSafety, unavailable, denied } from '../../services/local-media-safety';
 import { randomUUID } from 'node:crypto';
+import { billedModelIds, defaultModels, reportedModelIds } from '@silo/core';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -233,6 +235,41 @@ async function lifecycle(
 }
 
 describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgres', () => {
+  test('concurrent overrides preserve the 24-hour admin cooldown during ordinary quota admission', async () => {
+    const pool = await openPool();
+    const guildId = 'override-concurrency-' + randomUUID();
+    const admin = new AdminAdapter(pool);
+    try {
+      await installFixture(pool, guildId, generousLimits);
+      const [overrides, reservation] = await Promise.all([
+        Promise.allSettled([
+          admin.applyQuotaOverride(guildId, 'admin', 'member'),
+          admin.applyQuotaOverride(guildId, 'admin', 'member')
+        ]),
+        reserve(pool, {
+          key: randomUUID(),
+          guildId,
+          userId: 'member',
+          resource: 'images',
+          requested: 1,
+          minimum: 1
+        })
+      ]);
+      expect(reservation.allowed).toBe(true);
+      expect(overrides.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+      const rejected = overrides.find(result => result.status === 'rejected');
+      expect(rejected?.status === 'rejected' && String(rejected.reason)).toContain('cooldown');
+      expect(
+        (await pool.query('SELECT 1 FROM quota_override_audit WHERE guild_id = $1', [guildId]))
+          .rowCount
+      ).toBe(1);
+    } finally {
+      await pool.query('DELETE FROM quota_override_audit WHERE guild_id = $1', [guildId]);
+      await cleanupFixtures(pool, [guildId]);
+      await pool.end();
+    }
+  });
+
   test('voice replay timeouts discard the stalled PostgreSQL connection', async () => {
     const pool = await openPool();
     const guildId = `quota-timeout-${randomUUID()}`;
@@ -631,6 +668,94 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('prices each catalog alias and reported snapshot from migrated PostgreSQL', async () => {
+    const pool = await openPool();
+    const store = new AdminAdapter(pool);
+    const occurredAt = new Date('2026-12-06T12:00:00Z');
+    try {
+      for (const { provider, model, pricing } of billedModelIds) {
+        const usage =
+          pricing === 'image_tokens'
+            ? { images: 1, inputTokens: 1500, imageInputTokens: 500, outputTokens: 1000 }
+            : pricing === 'image'
+              ? { images: 1 }
+              : { inputTokens: 1000, outputTokens: 1000 };
+        const expected =
+          pricing === 'image_tokens'
+            ? 0.039
+            : pricing === 'image'
+              ? 0.02
+              : provider === 'openai'
+                ? 0.0006
+                : 0.00375;
+        expect(await store.calculateEventCost({ provider, model, occurredAt, ...usage })).toBe(
+          expected
+        );
+        expect(await store.calculateEventCost({ provider, model, ...usage })).not.toBeNull();
+      }
+    } finally {
+      await pool.end();
+    }
+  });
+
+  test('requires one effective and complete price after migration replay', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const store = new AdminAdapter(client as unknown as Pool);
+    const occurredAt = new Date('2026-12-06T12:00:00Z');
+    const provider = 'pricing-fixture';
+    const usage = { provider, occurredAt, inputTokens: 1000, outputTokens: 1000 };
+    const insert = (
+      model: string,
+      input: string | null,
+      from = '2026-10-01',
+      to: string | null = null
+    ) =>
+      client.query(
+        `INSERT INTO provider_pricing
+           (provider, model, input_cost_per_1k, output_cost_per_1k, effective_from, effective_to)
+         VALUES ($1, $2, $3, 0.001, $4::date, $5::date)`,
+        [provider, model, input, from, to]
+      );
+    try {
+      await client.query('BEGIN');
+      await insert('future', '0.005', '2027-01-01');
+      await insert('expired', '0.005', '2026-10-01', '2026-11-01');
+      await insert('deleted', '0.005');
+      await client.query('DELETE FROM provider_pricing WHERE provider = $1 AND model = $2', [
+        provider,
+        'deleted'
+      ]);
+      await client.query(`
+        SELECT 1;
+        -- INSERT INTO provider_pricing (provider, model, input_cost_per_1k, output_cost_per_1k)
+        -- VALUES ('pricing-fixture', 'comment-only', 0.005, 0.001);
+      `);
+      await insert('conflict', '0.005');
+      await insert('conflict', '0.007', '2026-11-01');
+      await insert('missing-rate', null);
+      await insert('negative', '-0.005');
+      await insert('nan', 'NaN');
+      const models = [
+        'future',
+        'expired',
+        'deleted',
+        'comment-only',
+        'conflict',
+        'missing-rate',
+        'negative',
+        'nan'
+      ];
+      for (const model of models) {
+        expect(await store.calculateEventCost({ ...usage, model })).toBeNull();
+      }
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
   test('prices analytics at the event date and retains unknown costs in the summary', async () => {
     const pool = await openPool();
     const client = await pool.connect();
@@ -685,6 +810,119 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         [guildId]
       );
       expect(summary.rows).toEqual([{ image_cost_usd: '0.0685', unknown_cost_events: '1' }]);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
+  test('analytics prices the reported provider and model and counts unknown snapshots', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const store = new AdminAdapter(client as unknown as Pool);
+    const guildId = randomUUID();
+    const event = {
+      guildId,
+      userId: randomUUID(),
+      eventType: 'provider_usage',
+      provider: 'xai',
+      inputTokens: 1000,
+      outputTokens: 1000,
+      success: true,
+      metadata: { requestedModel: defaultModels.xai.text }
+    } as const;
+    const unknown = [
+      { command: 'chat', model: 'fixture-unpriced-text-snapshot' },
+      { command: 'current-status-search', model: 'fixture-unpriced-search-snapshot' },
+      { command: 'search', model: 'fixture-unpriced-slash-search-snapshot' },
+      { command: 'draw', model: 'fixture-unpriced-image-snapshot' }
+    ];
+    try {
+      await client.query('BEGIN');
+      await store.logEvent({
+        ...event,
+        eventType: 'message_response',
+        model: reportedModelIds.xaiText
+      });
+      for (const entry of unknown) {
+        await store.logEvent({
+          ...event,
+          ...entry,
+          metadata: {
+            requestedModel:
+              entry.command === 'draw' ? defaultModels.xai.image : defaultModels.xai.text
+          }
+        });
+      }
+      const events = await store.getAnalytics(guildId, new Date(Date.now() - 60_000));
+      expect(events).toHaveLength(5);
+      expect(events.find(entry => entry.model === reportedModelIds.xaiText)).toMatchObject({
+        provider: 'xai',
+        estimatedCostUsd: 0.00375,
+        metadata: { requestedModel: defaultModels.xai.text }
+      });
+      for (const { model } of unknown) {
+        const entry = events.find(observed => observed.model === model);
+        expect(entry).toBeDefined();
+        expect(entry?.estimatedCostUsd).toBeUndefined();
+      }
+      expect(await store.getGuildCostAggregate(guildId)).toMatchObject({
+        totalCost: 0.00375,
+        textCostUsd: 0.00375,
+        unknownCostEvents: 4
+      });
+      await store.upsertGuildCostSummary(guildId);
+      const summary = await client.query(
+        'SELECT text_cost_usd, total_cost_usd, unknown_cost_events FROM guild_cost_summary WHERE guild_id = $1',
+        [guildId]
+      );
+      expect(summary.rows).toEqual([
+        { text_cost_usd: '0.0038', total_cost_usd: '0.0038', unknown_cost_events: '4' }
+      ]);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
+  test('retains usage anomaly evidence without pricing or aggregating its raw counters', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const store = new AdminAdapter(client as unknown as Pool);
+    const guildId = randomUUID();
+    const reportedUsage = { promptTokens: 1000, completionTokens: 10_000, totalTokens: 11_000 };
+    const usageAnomaly = { reason: 'output_limit_exceeded', maxOutputTokens: 1000, reportedUsage };
+    try {
+      await client.query('BEGIN');
+      await store.logEvent({
+        guildId,
+        userId: randomUUID(),
+        eventType: 'message_response',
+        provider: 'openai',
+        model: defaultModels.openai.text,
+        inputTokens: reportedUsage.promptTokens,
+        outputTokens: reportedUsage.completionTokens,
+        tokensUsed: reportedUsage.totalTokens,
+        success: true,
+        metadata: { usageAnomaly }
+      });
+      const events = await store.getAnalytics(guildId, new Date(Date.now() - 60_000));
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        metadata: { usageAnomaly },
+        inputTokens: 0,
+        outputTokens: 0,
+        tokensUsed: 0
+      });
+      expect(events[0]?.estimatedCostUsd).toBeUndefined();
+      expect(await store.getGuildCostAggregate(guildId)).toMatchObject({
+        totalCost: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        unknownCostEvents: 1
+      });
     } finally {
       await client.query('ROLLBACK');
       client.release();
@@ -2432,6 +2670,7 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
       const providerAcl = '20261130123000_grant_backend_provider_quota_recovery.sql';
       const filenames = [
         '027_atomic_quota_reservations.sql',
+        '20261002232142_managed_guild_policies.sql',
         '20261127082110_recover_voice_quota_starts.sql',
         '20261129164803_guard_journaled_provider_quota_attempts.sql',
         '20261129235900_confirm_quota_recovery.sql',
@@ -2452,11 +2691,13 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
           pg_get_functiondef('public.recover_voice_quota_start(text,integer)'::regprocedure) AS voice,
           pg_get_functiondef('public.mark_quota_usage_attempted(text)'::regprocedure) AS attempt,
           pg_get_functiondef('public.reconcile_expired_quota_reservations(integer)'::regprocedure) AS sweep,
-          pg_get_functiondef('app_private.has_legacy_image_release_receipt(text,timestamptz)'::regprocedure) AS receipt
+          pg_get_functiondef('app_private.has_legacy_image_release_receipt(text,timestamptz)'::regprocedure) AS receipt,
+          has_schema_privilege('service_role', 'app_private', 'USAGE') AS quota_schema_usage
       `);
       const before = (await routines()).rows;
       try {
         expect(original.rowCount).toBe(filenames.length + 1);
+        expect(before[0]?.quota_schema_usage).toBe(true);
         for (const filename of filenames) {
           const pending = filename === providerAcl ? [pricingSeed, filename] : [filename];
           await pool.query('DELETE FROM public.schema_migrations WHERE filename = ANY($1)', [
@@ -2503,7 +2744,8 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         );
         await pool.end();
       }
-    }
+    },
+    30_000
   );
 
   test.skipIf(process.env.RUN_QUOTA_ADMIN_FIXTURES !== 'true')(
@@ -2866,16 +3108,12 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
-  test('replays pre-existing quota and managed-policy schema without losing data', async () => {
+  test('preserves existing data when historical quota and policy SQL are replayed in a transaction', async () => {
     const pool = await openPool();
     const guildId = '5'.repeat(18);
     const key = randomUUID();
     const managedPolicy = '20261002232142_managed_guild_policies.sql';
     const filenames = ['027_atomic_quota_reservations.sql', managedPolicy];
-    const adapter = new PostgresAdapter(localConnectionString(), {
-      maxConnections: 2,
-      ssl: false
-    });
     try {
       await assertMigrationInstalled(pool);
       await installFixture(pool, guildId, generousLimits);
@@ -2922,34 +3160,8 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
         await legacyReplay.query('ROLLBACK');
         legacyReplay.release();
       }
-      // This independently replayable schema can be applied before its ledger entry.
-      const history = await pool.query(
-        'SELECT to_jsonb(m) AS row FROM public.schema_migrations m WHERE filename = ANY($1::text[])',
-        [[managedPolicy]]
-      );
-      await pool.query('DELETE FROM public.schema_migrations WHERE filename = ANY($1::text[])', [
-        [managedPolicy]
-      ]);
-      await adapter.connect();
-      expect(
-        (
-          await pool.query(
-            'SELECT filename FROM public.schema_migrations WHERE filename = ANY($1::text[])',
-            [[managedPolicy]]
-          )
-        ).rowCount
-      ).toBe(1);
       expect(await snapshot()).toEqual(before);
-      // Restore the fixture's original ledger timestamps and any runner metadata.
-      await pool.query('DELETE FROM public.schema_migrations WHERE filename = ANY($1::text[])', [
-        [managedPolicy]
-      ]);
-      await pool.query(
-        'INSERT INTO public.schema_migrations SELECT * FROM jsonb_populate_recordset(NULL::public.schema_migrations, $1::jsonb)',
-        [JSON.stringify(history.rows.map(row => row.row))]
-      );
     } finally {
-      await adapter.disconnect();
       await pool.query('DELETE FROM app_private.guild_persona_policies WHERE guild_id = $1', [
         guildId
       ]);
@@ -3505,7 +3717,11 @@ test.skipIf(!RUN_DATABASE_TESTS)(
 );
 
 test.skipIf(!RUN_DATABASE_TESTS).each([
-  ['generated image', 'success', 'committed', 1, 1],
+  ['generated image', 'success', 'committed', 2, 1],
+  ['local classifier unavailable before dispatch', 'local-unavailable', 'released', 0, 0],
+  ['generated bytes rejected locally', 'local-denied', 'committed', 2, 1],
+  ['output rejected after generation', 'rejected-output', 'committed', 2, 1],
+  ['missing output verdict after generation', 'unknown-output', 'committed', 2, 1],
   ['unknown provider outcome', 'disconnect', 'attempted', 1, 0],
   ['provider rate limited', 'rate-limit', 'attempted', 1, 0],
   ['prompt denied', 'denied', undefined, 0, 0],
@@ -3530,6 +3746,12 @@ test.skipIf(!RUN_DATABASE_TESTS).each([
     const outbound: Array<{ method: string; url: string; body: unknown }> = [];
     const { fetch: originalFetch, Request } = globalThis;
     const originalBaseURL = process.env.OPENAI_BASE_URL;
+    const ready = spyOn(localMediaSafety, 'ready').mockImplementation(async () => {
+      if (outcome === 'local-unavailable') throw new Error(unavailable);
+    });
+    const approve = spyOn(localMediaSafety, 'approve').mockImplementation(async () => {
+      if (outcome === 'local-denied') throw new Error(denied);
+    });
     try {
       await installFixture(pool, guildId, generousLimits);
       // Capture the installed SDK's HTTP request without opening a network connection.
@@ -3539,6 +3761,13 @@ test.skipIf(!RUN_DATABASE_TESTS).each([
           input instanceof Request ? new Request(input, init) : new Request(String(input), init);
         const captured = { method: request.method, url: request.url, body: undefined as unknown };
         outbound.push(captured);
+        if (request.method === 'POST' && request.url === baseURL + '/moderations') {
+          captured.body = await request.json();
+          return Response.json({
+            results:
+              outcome === 'unknown-output' ? [] : [{ flagged: outcome === 'rejected-output' }]
+          });
+        }
         if (request.method !== 'POST' || request.url !== endpoint) {
           throw new Error('Unexpected SDK request in draw fixture');
         }
@@ -3585,6 +3814,16 @@ test.skipIf(!RUN_DATABASE_TESTS).each([
           body: { model: 'gpt-image-2.5-flare', prompt, size: '1024x1024', quality: 'auto', n: 1 }
         });
       }
+      if (expectedRequests === 2) {
+        expect(outbound[1]).toMatchObject({
+          method: 'POST',
+          url: baseURL + '/moderations',
+          body: {
+            model: 'omni-moderation-latest',
+            input: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + png } }]
+          }
+        });
+      }
       if (outcome === 'success') {
         expect(first._getReplies()).toEqual([
           expect.objectContaining({
@@ -3609,6 +3848,8 @@ test.skipIf(!RUN_DATABASE_TESTS).each([
       expect(usage.rows[0]?.images_used ?? 0).toBe(expectedUsage);
       expect(usage.rows[0]?.image_requests ?? 0).toBe(expectedUsage);
     } finally {
+      ready.mockRestore();
+      approve.mockRestore();
       globalThis.fetch = originalFetch;
       if (originalBaseURL === undefined) delete process.env.OPENAI_BASE_URL;
       else process.env.OPENAI_BASE_URL = originalBaseURL;

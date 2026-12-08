@@ -1,5 +1,14 @@
 import { APIError } from 'openai';
 
+export const imageModerationUnavailable =
+  'Image safety checks are temporarily unavailable. Please try again later.';
+
+export class ImageModerationDeniedError extends Error {
+  constructor() {
+    super('The image did not pass safety checks.');
+  }
+}
+
 export interface ImageModelRejectionEvidence {
   provider: 'openai';
   status: 400 | 404;

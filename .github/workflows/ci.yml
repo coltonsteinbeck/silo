@@ -17,12 +17,12 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
         with:
           persist-credentials: false
 
       - name: Set up Bun
-        uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7 # v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
@@ -42,29 +42,23 @@ jobs:
             echo "Secret scan found a match or failed. Investigate with redacted local output."
             exit 1
           fi
-          for mode in production full; do
-            if [ "$mode" = production ]; then
-              set -- --production
-            else
-              set --
-            fi
-            if ! bun --no-env-file audit --json "$@" > "$scan_dir/audit.json" ||
-                ! jq -e 'type == "object" and length == 0' "$scan_dir/audit.json" >/dev/null; then
-              echo "Dependency audit found findings or could not complete."
-              exit 1
-            fi
-          done
+          mkdir "$scan_dir/fixture"
+          printf 'const token = "%s_%s";\n' 'ghp' 'KwVpbu47OJP62NvKZLRPiATBM4013Q6MO70l' > "$scan_dir/fixture/source.js"
+          fixture_result=0
+          "$scan_dir/gitleaks" dir --no-banner --redact=100 --exit-code 23 "$scan_dir/fixture" >/dev/null 2>&1 || fixture_result=$?
+          test "$fixture_result" -eq 23
+          bun --no-env-file scripts/verify-dependency-audit.ts
 
   safety-regression:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
         with:
           persist-credentials: false
 
       - name: Set up Bun
-        uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7 # v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
@@ -81,12 +75,13 @@ jobs:
     needs: [safety-regression]
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Set up Bun
-        uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7 # v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
@@ -104,8 +99,10 @@ jobs:
       - name: Repo Hygiene
         run: bun run hygiene:check
 
-      - name: Diff Whitespace
-        run: git diff --check
+      # The first parent of GitHub's PR merge commit is the base revision.
+      - name: Pull request whitespace
+        if: github.event_name == 'pull_request'
+        run: git diff --check HEAD^1 HEAD
 
       - name: Build
         run: bun run build
@@ -119,10 +116,7 @@ jobs:
       - name: Format
         run: bun run format:check
 
-      - name: Headless regression
-        run: bun run test:regression
-
-      - name: Database and SDK regression
+      - name: Offline Discord regression
         env:
           RELEASE_REGRESSION: >-
             ${{ startsWith(github.base_ref || github.ref_name, 'release/') ||
@@ -131,13 +125,10 @@ jobs:
                  startsWith(github.head_ref, 'release/')) }}
         run: |
           if [[ "$RELEASE_REGRESSION" == true ]]; then
-            bash scripts/run-regression-postgres.sh
+            bun run test:discord-regression
           else
-            bash scripts/run-regression-postgres.sh --pr
+            bun run test:discord-regression --pr
           fi
-
-      - name: Validate radio encoder
-        run: bun run radio:validate --offline
 
   release-gate:
     if: ${{ always() }}

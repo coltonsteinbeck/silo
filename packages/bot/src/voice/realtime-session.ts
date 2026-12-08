@@ -21,6 +21,12 @@ import { VoiceOutputGate } from './output-gate';
 import { withLangfuseRootTrace, type TraceMetadata } from '../telemetry/langfuse-client';
 
 const REALTIME_API_URL = 'wss://api.openai.com/v1/realtime';
+const DEFAULT_REALTIME_MODEL = 'gpt-realtime-2.1';
+const DEPRECATED_FULL_REALTIME_MODELS = new Set([
+  'gpt-realtime',
+  'gpt-realtime-2025-08-28',
+  'gpt-realtime-2'
+]);
 const INPUT_SILENCE_MS = 500;
 const DISCORD_OPUS_SILENCE = Buffer.from([0xf8, 0xff, 0xfe]);
 
@@ -146,19 +152,25 @@ export class RealtimeSession {
     ).catch(error => logger.warn('[RealtimeSession] Voice timing trace failed', error));
   }
 
+  private realtimeUrl(): string {
+    const configured = process.env.OPENAI_REALTIME_MODEL?.trim();
+    const model =
+      configured && !DEPRECATED_FULL_REALTIME_MODELS.has(configured)
+        ? configured
+        : DEFAULT_REALTIME_MODEL;
+    return `${REALTIME_API_URL}?model=${encodeURIComponent(model)}`;
+  }
+
   /**
    * Connect to the OpenAI Realtime API
    */
   async connect(): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.ws = new WebSocket(
-        `${REALTIME_API_URL}?model=${encodeURIComponent(process.env.OPENAI_REALTIME_MODEL || 'gpt-realtime')}`,
-        {
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`
-          }
+      this.ws = new WebSocket(this.realtimeUrl(), {
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`
         }
-      );
+      });
 
       const timeout = setTimeout(() => {
         reject(new Error('Connection timeout'));
@@ -244,8 +256,12 @@ export class RealtimeSession {
 
       switch (message.type) {
         case 'session.created':
+          break;
+
         case 'session.updated':
-          // Session is ready
+          if (typeof message.session?.model === 'string' && message.session.model.trim()) {
+            this.traceStage('session_ready', { model: message.session.model });
+          }
           break;
 
         case 'response.created':

@@ -1,3 +1,4 @@
+import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { XAIProvider } from '../../providers/xai';
 
@@ -7,6 +8,8 @@ function jsonResponse(payload: unknown, status = 200): Response {
     headers: { 'Content-Type': 'application/json' }
   });
 }
+
+fixtureMediaSafety();
 
 describe('XAIProvider.generateVideo', () => {
   let originalFetch: typeof globalThis.fetch;
@@ -63,8 +66,8 @@ describe('XAIProvider.generateVideo', () => {
 
   test.each([
     { referenceImages: [] },
-    { referenceImages: ['https://example.com/boat.png'] },
-    { referenceImages: ['https://example.com/boat.png', 'https://example.com/water.png'] }
+    { referenceImages: ['data:image/png;base64,AQ=='] },
+    { referenceImages: ['data:image/png;base64,AQ==', 'data:image/png;base64,Ag=='] }
   ])(
     'sends documented REST image fields for references: $referenceImages',
     async ({ referenceImages }) => {
@@ -134,7 +137,7 @@ describe('XAIProvider.generateVideo', () => {
 
     const provider = new XAIProvider('xai-key');
     await expect(provider.generateVideo('make a sunrise timelapse')).rejects.toThrow(
-      'generation failed upstream'
+      'xAI video generation failed'
     );
   });
 

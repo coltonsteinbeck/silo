@@ -18,6 +18,19 @@ const baseConfig = {
   }
 } as any;
 
+const admittedQuota = {
+  middleware: {
+    executeReserved: async ({ execute }: { execute: () => Promise<unknown> }) => ({
+      allowed: true,
+      value: await execute()
+    })
+  },
+  guildId: 'guild-1',
+  userId: 'user-1',
+  member: {},
+  operationKey: 'message:test'
+} as any;
+
 describe('selectMemoryContext', () => {
   test('requires the latest user message to explicitly reference selected lore', () => {
     const lore = {
@@ -63,6 +76,7 @@ describe('selectMemoryContext', () => {
     } as any;
 
     const result = await selectMemoryContext({
+      quota: admittedQuota,
       db,
       registry,
       config: baseConfig,
@@ -118,6 +132,7 @@ describe('selectMemoryContext', () => {
     } as any;
 
     const result = await selectMemoryContext({
+      quota: admittedQuota,
       db,
       registry,
       config: baseConfig,
@@ -149,6 +164,7 @@ describe('selectMemoryContext', () => {
     } as any;
 
     const result = await selectMemoryContext({
+      quota: admittedQuota,
       db,
       registry,
       config: baseConfig,
@@ -215,6 +231,7 @@ describe('selectMemoryContext', () => {
     } as any;
 
     const result = await selectMemoryContext({
+      quota: admittedQuota,
       db,
       registry,
       config: baseConfig,
@@ -280,6 +297,7 @@ describe('selectMemoryContext', () => {
     } as any;
 
     const result = await selectMemoryContext({
+      quota: admittedQuota,
       db,
       registry,
       config: baseConfig,
@@ -322,6 +340,7 @@ describe('selectMemoryContext', () => {
     } as any;
 
     const result = await selectMemoryContext({
+      quota: admittedQuota,
       db,
       registry,
       config: baseConfig,
@@ -366,6 +385,7 @@ describe('selectMemoryContext', () => {
     } as any;
 
     const result = await selectMemoryContext({
+      quota: admittedQuota,
       db,
       registry,
       config: baseConfig,
@@ -421,6 +441,7 @@ describe('selectMemoryContext', () => {
     } as any;
 
     const result = await selectMemoryContext({
+      quota: admittedQuota,
       db,
       registry,
       config: baseConfig,
@@ -480,6 +501,7 @@ describe('selectMemoryContext', () => {
     } as any;
 
     const positiveResult = await selectMemoryContext({
+      quota: admittedQuota,
       db,
       registry,
       config: baseConfig,
@@ -490,6 +512,7 @@ describe('selectMemoryContext', () => {
     });
 
     const negativeResult = await selectMemoryContext({
+      quota: admittedQuota,
       db,
       registry,
       config: baseConfig,

@@ -1,6 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
-import { dirname, isAbsolute } from 'node:path';
+import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 export function isRetryableQuotaJournalError(error: unknown): boolean {
@@ -56,6 +58,19 @@ export class ScopedQuotaJournalReplay {
     }
     return selected;
   }
+}
+
+export function localJournalPath(
+  applicationId: string,
+  databaseId: string,
+  prefix = '',
+  directory = process.env.SILO_VOICE_QUOTA_DIRECTORY ??
+    join(homedir(), '.local', 'state', 'silo', 'voice-quota')
+): string {
+  const namespace = createHash('sha256')
+    .update(JSON.stringify([applicationId, databaseId]))
+    .digest('hex');
+  return join(directory, `${prefix}${namespace}.sqlite`);
 }
 
 export function openLocalQuotaJournal(path: string, waitForWriter = true): Database {

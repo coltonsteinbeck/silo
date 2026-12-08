@@ -1,6 +1,8 @@
 import { strict as assert } from 'node:assert';
 import type { EventEmitter } from 'node:events';
 import { access } from 'node:fs/promises';
+import { setImmediate as yieldToEvents } from 'node:timers/promises';
+import type { AnalyticsEvent, TextGenerationResponse } from '@silo/core';
 import type * as Discord from 'discord.js';
 
 export function syntheticDiscordId(sequence: number): string {
@@ -18,8 +20,14 @@ export async function runDiscordRegression({
   calls,
   claims,
   persisted,
+  deletedTurns,
+  previousRows,
   modelInputs,
+  nextTextResponses,
+  analyticsEvents,
+  quotaAccuracy,
   commandWrites,
+  editedHandoff,
   searchEnabled,
   disableModeration
 }: {
@@ -31,8 +39,14 @@ export async function runDiscordRegression({
   calls: string[];
   claims: Set<string>;
   persisted: unknown[];
+  deletedTurns: unknown[];
+  previousRows: Array<Record<string, unknown>>;
   modelInputs: unknown[];
+  nextTextResponses: Array<TextGenerationResponse | Error>;
+  analyticsEvents: Array<Omit<AnalyticsEvent, 'id' | 'createdAt'>>;
+  quotaAccuracy: unknown[][];
   commandWrites: Array<{ route: string; body: Array<{ name: string; type: number }> }>;
+  editedHandoff: boolean;
   searchEnabled: boolean;
   disableModeration: () => void;
 }) {
@@ -61,8 +75,21 @@ export async function runDiscordRegression({
   assert(write);
   assert.equal(write.route, discord.Routes.applicationGuildCommands(appId, guildId));
   const expected = Object.keys(suites).filter(name => searchEnabled || name !== 'search');
-  assert.deepEqual(write.body.map(command => command.name).sort(), expected.sort());
-  assert(write.body.every(command => command.type === discord.ApplicationCommandType.ChatInput));
+  expected.push('community-memory');
+  const contextCommands = write.body.filter(
+    command => command.type !== discord.ApplicationCommandType.ChatInput
+  );
+  assert.deepEqual(
+    contextCommands.map(({ name, type }) => ({ name, type })),
+    [{ name: 'Save to community memory', type: discord.ApplicationCommandType.Message }]
+  );
+  assert.deepEqual(
+    write.body
+      .filter(command => command.type === discord.ApplicationCommandType.ChatInput)
+      .map(command => command.name)
+      .sort(),
+    expected.sort()
+  );
   for (const file of new Set(Object.values(suites).flat())) {
     await access(new URL(`../commands/${file}.test.ts`, import.meta.url));
   }
@@ -74,8 +101,11 @@ export async function runDiscordRegression({
       discord.Events.GuildCreate,
       discord.Events.GuildDelete,
       discord.Events.InteractionCreate,
+      discord.Events.MessageBulkDelete,
       discord.Events.MessageCreate,
+      discord.Events.MessageDelete,
       discord.Events.MessageReactionAdd,
+      discord.Events.MessageUpdate,
       discord.Events.VoiceStateUpdate
     ].sort(),
     'update the regression scenarios when the running app changes its Discord listeners'
@@ -88,6 +118,91 @@ export async function runDiscordRegression({
   const memberId = syntheticDiscordId(4);
   const adminId = syntheticDiscordId(5);
   const aliceId = syntheticDiscordId(6);
+
+  const { spyOn } = await import('bun:test');
+  const { guildManager } = await import('../../security');
+  const admission = spyOn(guildManager, 'admitsGuild').mockResolvedValue(false);
+  const promotion = spyOn(guildManager, 'acceptWaitlistPromotion').mockResolvedValue(true);
+  try {
+    await onMessage({
+      guildId,
+      author: { bot: false },
+      get content() {
+        throw new Error('waitlisted message reached content processing');
+      }
+    });
+    await onInteraction({
+      guildId,
+      isButton: () => false,
+      type: discord.InteractionType.ApplicationCommand,
+      commandType: discord.ApplicationCommandType.ChatInput,
+      commandName: 'draw',
+      isChatInputCommand: () => true,
+      get options() {
+        throw new Error('waitlisted generation command reached dispatch');
+      }
+    });
+    assert.deepEqual(admission.mock.calls, [[guildId], [guildId, { reactivateInactive: true }]]);
+    const { CommunityMemoryStore } = await import('../../database/community-memory');
+    const consent = spyOn(CommunityMemoryStore.prototype, 'setConsent').mockResolvedValue(
+      undefined
+    );
+    try {
+      for (const enabled of [true, false]) {
+        const replies: Replies = [];
+        await onInteraction({
+          guildId,
+          guild: { id: guildId },
+          inCachedGuild: () => true,
+          user: { id: memberId },
+          isButton: () => false,
+          isChatInputCommand: () => true,
+          isMessageContextMenuCommand: () => false,
+          commandName: 'community-memory',
+          options: { getSubcommand: () => 'consent', getBoolean: () => enabled },
+          deferReply: async (payload: Replies[number]) => replies.push(payload),
+          editReply: async (payload: Replies[number]) => replies.push(payload)
+        });
+        assert.equal(replies.length, enabled ? 0 : 2);
+      }
+      assert.deepEqual(consent.mock.calls, [[guildId, memberId, false]]);
+    } finally {
+      consent.mockRestore();
+    }
+    for (const [userId, admin, accepted] of [
+      [memberId, false, false],
+      [adminId, true, true],
+      [aliceId, false, true]
+    ] as const) {
+      const replies: Replies = [];
+      await onInteraction({
+        id: userId,
+        guildId,
+        channelId,
+        guild: { ownerId: aliceId },
+        user: { id: userId },
+        memberPermissions: new discord.PermissionsBitField(
+          admin ? discord.PermissionFlagsBits.Administrator : 0n
+        ),
+        customId: 'waitlist_activate',
+        isButton: () => true,
+        isModalSubmit: () => false,
+        isChatInputCommand: () => false,
+        isMessageContextMenuCommand: () => false,
+        reply: async (reply: Replies[number]) => replies.push(reply)
+      });
+      assert.equal(replies.length, 1);
+      if (accepted) assert.match(replies[0]?.content ?? '', /Activated/);
+      else {
+        assert.equal(promotion.mock.calls.length, 0);
+        assert.equal(replies[0]?.flags, discord.MessageFlags.Ephemeral);
+      }
+    }
+    assert.deepEqual(promotion.mock.calls, [[guildId], [guildId]]);
+  } finally {
+    promotion.mockRestore();
+    admission.mockRestore();
+  }
 
   for (const [userId, isAdmin] of [
     [memberId, false],
@@ -240,15 +355,236 @@ export async function runDiscordRegression({
     assert.equal(responses.length, 2);
     assert.equal(persisted.length, 2);
 
+    const [onBulkDelete] = appClient.listeners(discord.Events.MessageBulkDelete);
+    assert(onBulkDelete);
+    const channel = sdk.channels.cache.get(channelId);
+    assert(channel?.isTextBased() && !channel.isDMBased());
+    const originalId = syntheticDiscordId(19);
+    const survivingId = syntheticDiscordId(20);
+    const originalText = 'My imaginary garden grows cobalt lilies.';
+    const original = Reflect.get(channel.messages, '_add').call(channel.messages, {
+      ...packet,
+      id: originalId,
+      content: originalText
+    });
+    const surviving = Reflect.get(channel.messages, '_add').call(channel.messages, {
+      ...packet,
+      id: survivingId,
+      content: 'Thanks for sharing.',
+      author: bot,
+      message_reference: { message_id: originalId, channel_id: channelId, guild_id: guildId }
+    });
+    previousRows.push(
+      ...[original, surviving].map((msg, index) => ({
+        guildId,
+        channelId,
+        userId: msg.author.id,
+        requesterUserId: memberId,
+        content: msg.content,
+        role: index === 0 ? 'user' : 'assistant',
+        createdAt: new Date(),
+        discordMessageId: msg.id,
+        sourceMessageId: originalId,
+        turnId: 'handoff',
+        turnSequence: index,
+        promptEligible: true
+      }))
+    );
+    let sourceExists = true;
+    const checked: string[] = [];
+    Object.defineProperty(channel, 'permissionsFor', {
+      configurable: true,
+      value: () => ({ has: () => true })
+    });
+    Object.defineProperty(channel.messages, 'fetch', {
+      configurable: true,
+      value: async (param: string | { message: string; force?: boolean }) => {
+        const id = typeof param === 'string' ? param : param.message;
+        const forced = typeof param !== 'string' && param.force;
+        if (forced) checked.push(id);
+        if (id === originalId && forced && !sourceExists) throw new Error('Unknown message');
+        return id === originalId ? original : surviving;
+      }
+    });
+    const handoff = {
+      ...packet,
+      content: `<@${appId}> Explain that in more detail please.`,
+      author: alice,
+      mentions: [bot],
+      message_reference: { message_id: survivingId, channel_id: channelId, guild_id: guildId }
+    };
+    if (editedHandoff) {
+      original._patch({
+        id: originalId,
+        content: 'Updated garden description.',
+        edited_timestamp: new Date().toISOString()
+      });
+    }
+    sdkIngress.handle({ ...handoff, id: syntheticDiscordId(21) });
+    await Promise.all(pending);
+    assert(
+      checked.includes(originalId),
+      'a cross-member handoff must check the original at Discord'
+    );
+    assert.equal(
+      JSON.stringify(modelInputs.at(-1)).includes(originalText),
+      !editedHandoff,
+      'cross-member history must use the current source revision'
+    );
+    if (editedHandoff) assert(!JSON.stringify(persisted.at(-1)).includes(originalText));
+
+    const deleted = new discord.Collection([
+      [originalId, original],
+      [syntheticDiscordId(25), { ...original, id: syntheticDiscordId(25), inGuild: () => true }]
+    ]);
+    await onBulkDelete(deleted, channel);
+    assert.deepEqual(deletedTurns.at(-1), [
+      guildId,
+      channelId,
+      [originalId, syntheticDiscordId(25)]
+    ]);
+    // Keep the persisted and SDK snapshots stale to exercise the read-time privacy boundary independently.
+    sourceExists = false;
+    checked.length = 0;
+    sdkIngress.handle({ ...handoff, id: syntheticDiscordId(22) });
+    await Promise.all(pending);
+    assert(checked.includes(originalId));
+    assert.equal(modelInputs.length, 4);
+    assert(
+      !JSON.stringify(modelInputs.at(-1)).includes(originalText),
+      'a surviving bot reply must not restore the deleted prompt'
+    );
+    assert(
+      !JSON.stringify(persisted.at(-1)).includes(originalText),
+      'the handoff must not persist a stale copy of the deleted source'
+    );
+    const recoveryStart = analyticsEvents.length;
+    const accuracyStart = quotaAccuracy.length;
+    const anomalousUsage = {
+      reason: 'invalid_counters',
+      reportedUsage: { promptTokens: 10, completionTokens: 5, totalTokens: 16 }
+    } as const;
+    nextTextResponses.push(
+      {
+        content: 'Fixture rejected candidate.',
+        provider: 'openai',
+        model: 'fixture-openai-reported',
+        requestedModel: 'fixture-openai-requested',
+        usageAnomaly: anomalousUsage
+      },
+      {
+        content: 'A gear transmits rotational force.',
+        provider: 'xai',
+        model: 'fixture-xai-reported',
+        requestedModel: 'fixture-xai-requested',
+        usage: { promptTokens: 13, completionTokens: 7, totalTokens: 20 }
+      }
+    );
+    sdkIngress.handle({
+      ...packet,
+      id: syntheticDiscordId(26),
+      content: `<@${appId}> Explain how a gear works.`,
+      mentions: [bot]
+    });
+    await Promise.all(pending);
+    assert.equal(responses.at(-1)?.content, 'A gear transmits rotational force.');
+    const [primaryUsage, recoveredUsage] = analyticsEvents.slice(recoveryStart);
+    assert.equal(analyticsEvents.length - recoveryStart, 2);
+    assert.equal(primaryUsage?.eventType, 'provider_usage');
+    assert.equal(primaryUsage?.provider, 'openai');
+    assert.equal(primaryUsage?.model, 'fixture-openai-reported');
+    assert.equal(primaryUsage?.metadata?.requestedModel, 'fixture-openai-requested');
+    assert.deepEqual(primaryUsage?.metadata?.usageAnomaly, anomalousUsage);
+    assert.equal(primaryUsage?.tokensUsed, undefined);
+    assert.equal(recoveredUsage?.eventType, 'message_response');
+    assert.equal(recoveredUsage?.provider, 'xai');
+    assert.equal(recoveredUsage?.model, 'fixture-xai-reported');
+    assert.equal(recoveredUsage?.metadata?.requestedModel, 'fixture-xai-requested');
+    assert.equal(recoveredUsage?.metadata?.usageAnomaly, undefined);
+    assert.equal(recoveredUsage?.tokensUsed, 20);
+    assert.deepEqual(
+      quotaAccuracy.slice(accuracyStart).map(args => args.at(-1)),
+      [7]
+    );
+
+    const beforeFailure = analyticsEvents.length;
+    nextTextResponses.push(
+      {
+        content: 'Fixture rejected candidate.',
+        provider: 'openai',
+        model: 'measured-primary',
+        usage: { promptTokens: 10, completionTokens: 4, totalTokens: 14 }
+      },
+      new Error('Fixture recovery unavailable')
+    );
+    sdkIngress.handle({
+      ...packet,
+      id: syntheticDiscordId(28),
+      content: `<@${appId}> Explain a clock gear.`,
+      mentions: [bot]
+    });
+    await Promise.all(pending);
+    const measured = analyticsEvents
+      .slice(beforeFailure)
+      .filter(event => event.model === 'measured-primary');
+    assert.equal(measured.length, 1);
+    assert.equal(measured[0]?.eventType, 'provider_usage');
+    assert.equal(measured[0]?.tokensUsed, 14);
+    assert.deepEqual(
+      quotaAccuracy.slice(accuracyStart).map(args => args.at(-1)),
+      [7, 4]
+    );
+    const requestsBeforeOutage = modelInputs.length;
+    const repliesBeforeOutage = responses.length;
     disableModeration();
     sdkIngress.handle({ ...packet, id: syntheticDiscordId(10) });
     await Promise.all(pending);
-    assert.equal(modelInputs.length, 2, 'safety outage must prevent generation');
-    assert.equal(responses.length, 3, 'safety outage must return one controlled reply');
-    const outageResponse = responses[2];
+    assert.equal(modelInputs.length, requestsBeforeOutage, 'safety outage must prevent generation');
+    assert.equal(
+      responses.length,
+      repliesBeforeOutage + 1,
+      'safety outage must return one controlled reply'
+    );
+    const outageResponse = responses.at(-1);
     assert(outageResponse);
     assert.notEqual(outageResponse.content, 'The chain transfers power.');
     assert.deepEqual(outageResponse.allowedMentions, { repliedUser: false, parse: [] });
+    // The normal fixture admits its per-user burst. The development exemption admits every recall.
+    const recallClaims = claims.size;
+    for (let i = 0; i < 12; i++) {
+      sdkIngress.handle({
+        ...packet,
+        id: syntheticDiscordId(300 + i),
+        author: { ...alice, id: syntheticDiscordId(500) },
+        content: `<@${appId}> recall: test`
+      });
+      await Promise.all(pending);
+    }
+    assert.equal(claims.size - recallClaims, searchEnabled ? 12 : 10);
+    const { CommunityMemoryStore } = await import('../../database/community-memory');
+    const eligibility = spyOn(CommunityMemoryStore.prototype, 'captureMode').mockResolvedValue(
+      'automatic'
+    );
+    try {
+      for (let i = 0; i < 12; i++) {
+        sdkIngress.handle({
+          ...packet,
+          id: syntheticDiscordId(600 + i),
+          author: { ...alice, id: syntheticDiscordId(650) },
+          content: 'Meeting notes',
+          mentions: []
+        });
+        await Promise.all(pending);
+        await yieldToEvents();
+      }
+      assert.equal(
+        eligibility.mock.calls.length,
+        10,
+        'exhausted author must not occupy a capture slot for eligibility lookup'
+      );
+    } finally {
+      eligibility.mockRestore();
+    }
   } finally {
     await sdk.destroy();
   }

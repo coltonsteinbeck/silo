@@ -1,9 +1,20 @@
-import OpenAI, { toFile } from 'openai';
-import { classifyOpenAIImageModelRejection } from './image-rejection';
+import OpenAI, { APIError, toFile } from 'openai';
+import {
+  classifyOpenAIImageModelRejection,
+  ImageModerationDeniedError,
+  imageModerationUnavailable
+} from './image-rejection';
+import {
+  localMediaSafety,
+  supportedMedia,
+  downloadInputImage
+} from '../services/local-media-safety';
 import { downloadMedia } from '../services/media-download';
 import type { ResponseCreateParamsNonStreaming } from 'openai/resources/responses/responses';
 import {
+  defaultModels,
   logger,
+  resolveActiveOpenAIImageModel,
   type TextProvider,
   type ImageProvider,
   type Message,
@@ -18,6 +29,7 @@ import {
   type WebSearchResponse
 } from '@silo/core';
 import { normalizeTextGenerationFinishReason } from './finish-reason';
+import { assessProviderUsage, SEARCH_OUTPUT_TOKEN_LIMIT } from './usage';
 
 interface OpenAIWebSearchAnnotation {
   type?: string;
@@ -47,6 +59,8 @@ interface OpenAIWebSearchResult {
     input_tokens?: number;
     output_tokens?: number;
     total_tokens?: number;
+    input_tokens_details?: { cached_tokens?: number };
+    output_tokens_details?: { reasoning_tokens?: number };
   };
 }
 
@@ -81,17 +95,6 @@ export function toOpenAIImageSize(size: string | undefined): OpenAIImageSize {
     default:
       return '1024x1024';
   }
-}
-
-function resolveOpenAIImageModel(model: string): string {
-  return ['gpt-image-1', 'gpt-image-1.5'].includes(model) ? 'gpt-image-2.5-flare' : model;
-}
-
-function redactSecrets(value: string): string {
-  return value
-    .replace(/\bsk-[A-Za-z0-9_-]+\b/g, '[redacted-key]')
-    .replace(/\bxai-[A-Za-z0-9_-]+\b/g, '[redacted-key]')
-    .replace(/\bBearer\s+[A-Za-z0-9_.-]+\b/gi, 'Bearer [redacted-token]');
 }
 
 type OpenAIReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh';
@@ -133,9 +136,13 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
   private defaultModel: string;
   private defaultImageModel: string;
 
-  constructor(apiKey?: string, model: string = 'gpt-6-luna', imageModel: string = 'gpt-image-1') {
+  constructor(
+    apiKey?: string,
+    model: string = defaultModels.openai.text,
+    imageModel: string = defaultModels.openai.image
+  ) {
     this.defaultModel = model;
-    this.defaultImageModel = resolveOpenAIImageModel(imageModel);
+    this.defaultImageModel = resolveActiveOpenAIImageModel(imageModel);
     if (apiKey) {
       this.client = new OpenAI({ apiKey });
     }
@@ -194,19 +201,57 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
         (response.status === 'completed' ? 'stop' : 'incomplete');
     return {
       content,
-      usage: response.usage
-        ? {
-            promptTokens: response.usage.input_tokens,
-            completionTokens: response.usage.output_tokens,
-            totalTokens: response.usage.total_tokens,
-            reasoningTokens: response.usage.output_tokens_details?.reasoning_tokens,
-            cacheReadTokens: response.usage.input_tokens_details?.cached_tokens
-          }
-        : undefined,
+      ...assessProviderUsage(
+        response.usage
+          ? {
+              promptTokens: response.usage.input_tokens,
+              completionTokens: response.usage.output_tokens,
+              totalTokens: response.usage.total_tokens,
+              reasoningTokens: response.usage.output_tokens_details?.reasoning_tokens,
+              cacheReadTokens: response.usage.input_tokens_details?.cached_tokens
+            }
+          : undefined,
+        { provider: this.name, model: response.model, maxOutputTokens }
+      ),
       model: response.model,
+      ...(maxOutputTokens !== options?.maxTokens && { effectiveOutputTokenLimit: maxOutputTokens }),
       finishReason: normalizeTextGenerationFinishReason(providerFinishReason),
       providerFinishReason
     };
+  }
+
+  private async approveImage(
+    url: string,
+    signal: AbortSignal,
+    input = false,
+    vision = false,
+    maxBytes = 20 << 20
+  ) {
+    if (input) await localMediaSafety.ready('input-image', signal);
+    const media = input
+      ? await downloadInputImage(url, maxBytes, signal)
+      : await downloadMedia(url, { maxBytes, signal });
+    if (
+      !['image/png', 'image/jpeg', 'image/webp'].includes(media.contentType) &&
+      !(vision && media.contentType === 'image/gif' && supportedMedia(media, 'input-image'))
+    )
+      throw new Error('Unsupported image type');
+    if (input) await localMediaSafety.approve(media, 'input-image', signal);
+    const dataUrl = `data:${media.contentType};base64,${media.bytes.toString('base64')}`;
+    const verdict = await this.client!.moderations.create(
+      {
+        model: 'omni-moderation-latest',
+        input: [{ type: 'image_url', image_url: { url: dataUrl } }]
+      },
+      { signal, maxRetries: 0 }
+    ).catch(() => {
+      signal.throwIfAborted();
+      throw new Error(imageModerationUnavailable);
+    });
+    if (verdict?.results?.length !== 1 || typeof verdict.results[0]?.flagged !== 'boolean')
+      throw new Error(imageModerationUnavailable);
+    if (verdict.results[0].flagged) throw new ImageModerationDeniedError();
+    return { ...media, dataUrl };
   }
 
   async generateImage(
@@ -228,7 +273,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
     if (references.length > this.capabilities.maxImageReferences)
       throw new Error('Too many reference images');
     const params = {
-      model: resolveOpenAIImageModel(options?.model || this.defaultImageModel),
+      model: resolveActiveOpenAIImageModel(options?.model || this.defaultImageModel),
       prompt,
       n: 1,
       size: toOpenAIImageSize(options?.size),
@@ -244,20 +289,19 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       );
     }
     const prepareSignal = options?.signal ?? AbortSignal.timeout(180_000);
+    await localMediaSafety.ready('output-image', prepareSignal);
+    let remaining = 20 << 20;
     const images: Awaited<ReturnType<typeof toFile>>[] = [];
     for (const reference of references) {
-      const media = await downloadMedia(reference, {
-        maxBytes: 20 * 1024 * 1024,
-        signal: prepareSignal
-      });
-      if (!['image/png', 'image/jpeg', 'image/webp'].includes(media.contentType))
-        throw new Error('Unsupported reference image');
+      const media = await this.approveImage(reference, prepareSignal, true, false, remaining);
+      remaining -= media.bytes.length;
       images.push(
         await toFile(media.bytes, 'reference.' + media.contentType.split('/')[1], {
           type: media.contentType
         })
       );
     }
+    if (images.length) await localMediaSafety.ready('output-image', prepareSignal);
     return async () => {
       const signal = AbortSignal.any([
         AbortSignal.timeout(180_000),
@@ -287,6 +331,11 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
         if (!image) {
           throw new Error('No image in response');
         }
+        const reportedModel =
+          'model' in response && typeof response.model === 'string'
+            ? response.model.trim()
+            : undefined;
+        const model = reportedModel || params.model;
         const usage = response.usage;
         const imageUsage = usage?.input_tokens_details && {
           inputTokens: usage.input_tokens,
@@ -294,33 +343,54 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
           outputTokens: usage.output_tokens
         };
 
-        // GPT image models return base64-encoded images, not URLs
-        if (image.b64_json) {
-          return {
-            url: `data:image/png;base64,${image.b64_json}`,
-            revisedPrompt: image.revised_prompt,
-            model: params.model,
-            ...(imageUsage && { imageUsage })
-          };
+        if (!image.b64_json && !image.url) throw new Error('No image URL from OpenAI');
+        let approvedImage = '';
+        let moderationFailure: ImageGenerationResponse['moderationFailure'];
+        try {
+          // Moderate and deliver the same bytes, including for legacy URL responses.
+          const checked = await this.approveImage(
+            image.b64_json ? `data:image/png;base64,${image.b64_json}` : image.url!,
+            signal
+          );
+          approvedImage = checked.dataUrl;
+        } catch (error) {
+          // Generation completed. Withhold the artifact and retain its billable usage.
+          moderationFailure =
+            error instanceof ImageModerationDeniedError ? 'denied' : 'unavailable';
+          logger.warn('Generated image withheld', { reason: moderationFailure });
         }
-
-        // dall-e models return URLs
-        if (!image.url) {
-          throw new Error('No image URL from OpenAI');
-        }
-
         return {
-          url: image.url,
-          revisedPrompt: image.revised_prompt,
-          model: params.model,
+          url: approvedImage,
+          moderationPassed: Boolean(approvedImage),
+          ...(moderationFailure && { moderationFailure }),
+          model,
+          ...(approvedImage && image.revised_prompt && { revisedPrompt: image.revised_prompt }),
           ...(imageUsage && { imageUsage })
         };
       } catch (error) {
         const rejectedModel = classifyOpenAIImageModelRejection(error);
         if (rejectedModel) throw rejectedModel;
-        const message = redactSecrets(error instanceof Error ? error.message : String(error));
-        logger.error('[OpenAI] Image generation failed:', message);
-        throw new Error(`OpenAI image generation failed: ${message}`, { cause: error });
+        const failureReason =
+          error instanceof Error &&
+          [
+            'No image data from OpenAI',
+            'No image in response',
+            'No image URL from OpenAI'
+          ].includes(error.message)
+            ? error.message
+            : 'provider request failed';
+        const failure = new Error('OpenAI image generation failed: ' + failureReason);
+        if (
+          error instanceof APIError &&
+          typeof error.status === 'number' &&
+          Number.isInteger(error.status) &&
+          error.status >= 400 &&
+          error.status < 600
+        ) {
+          Object.assign(failure, { status: error.status });
+        }
+        logger.error('OpenAI image generation failed', { reason: failureReason });
+        throw failure;
       }
     };
   }
@@ -353,7 +423,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
         tools: [{ type: 'web_search' }],
         tool_choice: 'required',
         max_tool_calls: 2,
-        max_output_tokens: 1200,
+        max_output_tokens: SEARCH_OUTPUT_TOKEN_LIMIT,
         store: false
       } satisfies ResponseCreateParamsNonStreaming & { max_tool_calls: number };
       response = (await this.client.responses.create(request, {
@@ -382,7 +452,8 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
         startIndex: annotation.start_index,
         endIndex: annotation.end_index
       }));
-
+    const reportedModel =
+      typeof response.model === 'string' ? response.model.trim() || undefined : undefined;
     return {
       content: outputText,
       refused: (response.output || []).some(item =>
@@ -390,14 +461,26 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       ),
       searchCalls: response.output?.filter(item => item.type === 'web_search_call').length,
       citations,
-      model: response.model || options?.model || this.defaultModel,
-      usage: response.usage
-        ? {
-            promptTokens: response.usage.input_tokens || 0,
-            completionTokens: response.usage.output_tokens || 0,
-            totalTokens: response.usage.total_tokens || 0
-          }
-        : undefined
+      model: reportedModel,
+      requestedModel: model,
+      ...assessProviderUsage(
+        response.usage && {
+          promptTokens: response.usage.input_tokens,
+          completionTokens: response.usage.output_tokens,
+          totalTokens: response.usage.total_tokens,
+          ...(response.usage.input_tokens_details?.cached_tokens !== undefined && {
+            cacheReadTokens: response.usage.input_tokens_details.cached_tokens
+          }),
+          ...(response.usage.output_tokens_details?.reasoning_tokens !== undefined && {
+            reasoningTokens: response.usage.output_tokens_details.reasoning_tokens
+          })
+        },
+        {
+          provider: this.name,
+          model: reportedModel,
+          maxOutputTokens: SEARCH_OUTPUT_TOKEN_LIMIT
+        }
+      )
     };
   }
 
@@ -406,39 +489,62 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
     prompt: string,
     options?: ImageAnalysisOptions
   ): Promise<ImageAnalysisResponse> {
+    return (await this.prepareImageAnalysis(imageUrl, prompt, options))();
+  }
+
+  async prepareImageAnalysis(
+    imageUrl: string,
+    prompt: string,
+    options?: ImageAnalysisOptions
+  ): Promise<() => Promise<ImageAnalysisResponse>> {
     if (!this.client) {
       throw new Error('OpenAI provider not configured');
     }
 
-    // Use gpt-5-mini for vision tasks as well
-    const response = await this.client.chat.completions.create({
-      model: options?.model || this.defaultModel,
-      messages: [
+    const maxOutputTokens = options?.maxTokens || 500;
+    const client = this.client;
+    const signal = AbortSignal.any([
+      AbortSignal.timeout(120_000),
+      ...(options?.signal ? [options.signal] : [])
+    ]);
+    const checked = await this.approveImage(imageUrl, signal, true, true);
+    return async () => {
+      signal.throwIfAborted();
+      const response = await client.chat.completions.create(
         {
-          role: 'user',
-          content: [
-            { type: 'text', text: prompt },
-            { type: 'image_url', image_url: { url: imageUrl } }
-          ]
-        }
-      ],
-      max_completion_tokens: options?.maxTokens || 500
-    });
+          model: options?.model || this.defaultModel,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: prompt },
+                { type: 'image_url', image_url: { url: checked.dataUrl } }
+              ]
+            }
+          ],
+          max_completion_tokens: maxOutputTokens
+        },
+        { signal, maxRetries: 0 }
+      );
 
-    const choice = response.choices[0];
-    if (!choice?.message?.content) {
-      throw new Error('No response from OpenAI vision');
-    }
+      const choice = response.choices[0];
+      if (!choice?.message?.content) {
+        throw new Error('No response from OpenAI vision');
+      }
 
-    return {
-      content: choice.message.content,
-      usage: response.usage
-        ? {
-            promptTokens: response.usage.prompt_tokens,
-            completionTokens: response.usage.completion_tokens,
-            totalTokens: response.usage.total_tokens
-          }
-        : undefined
+      return {
+        content: choice.message.content,
+        ...assessProviderUsage(
+          response.usage
+            ? {
+                promptTokens: response.usage.prompt_tokens,
+                completionTokens: response.usage.completion_tokens,
+                totalTokens: response.usage.total_tokens
+              }
+            : undefined,
+          { provider: this.name, model: response.model, maxOutputTokens }
+        )
+      };
     };
   }
 }

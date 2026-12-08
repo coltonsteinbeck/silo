@@ -53,6 +53,8 @@ export interface ConversationMessage {
 }
 
 export interface ConversationTurn {
+  /** Discord creation time bounds delayed writes after a deletion marker expires. */
+  sourceCreatedAt?: Date;
   turnId: string;
   requesterUserId: string;
   promptEligible: boolean;

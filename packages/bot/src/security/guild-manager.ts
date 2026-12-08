@@ -15,7 +15,7 @@ import {
   ButtonStyle,
   EmbedBuilder
 } from 'discord.js';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { logger } from '@silo/core';
 import { deploymentDetector } from './deployment';
 
@@ -159,19 +159,6 @@ class GuildManager {
   }
 
   /**
-   * Check if a new guild can join (hosted mode capacity check)
-   */
-  async canJoinGuild(): Promise<boolean> {
-    const config = deploymentDetector.getConfig();
-    if (config.isSelfHosted) {
-      return true;
-    }
-
-    const activeCount = await this.getActiveGuildCount();
-    return activeCount < config.maxGuilds;
-  }
-
-  /**
    * Main entry point for guild join handling
    */
   async handleGuildJoin(guild: Guild): Promise<JoinResult> {
@@ -196,11 +183,7 @@ class GuildManager {
     }
 
     // Hosted mode: Check capacity
-    const canJoin = await this.canJoinGuild();
-
-    if (canJoin) {
-      await this.registerGuild(guildInfo, 'hosted');
-
+    if (await this.registerGuild(guildInfo, 'hosted')) {
       // Send welcome message (don't await to not block the response)
       this.sendWelcomeMessage(guild).catch(err => {
         logger.error(`[Welcome] Error sending welcome message:`, err);
@@ -215,6 +198,9 @@ class GuildManager {
 
     // At capacity: Add to waitlist
     const position = await this.addToWaitlist(guildInfo);
+    if (position === null) {
+      return { success: true, action: 'joined', message: 'Guild already registered.' };
+    }
 
     // Send waitlist notification to the guild
     await this.sendWaitlistNotification(guild, position);
@@ -244,12 +230,39 @@ class GuildManager {
   /**
    * Register a guild in the database
    */
-  async registerGuild(info: GuildInfo, mode: 'hosted' | 'self-hosted'): Promise<void> {
-    await this.query(
-      `INSERT INTO guild_registry (guild_id, guild_name, owner_id, member_count, warning_channel_id, deployment_mode)
+  async registerGuild(
+    info: GuildInfo,
+    mode: 'hosted' | 'self-hosted',
+    promotion = false
+  ): Promise<boolean> {
+    return this.withAdmissionTransaction(mode, async client => {
+      if (mode === 'hosted') {
+        const capacity = await client.query(
+          `SELECT (EXISTS (SELECT 1 FROM guild_registry WHERE guild_id = $1 AND is_active AND deployment_mode = 'hosted')
+            OR get_active_hosted_guild_count() < $2) AS available`,
+          [info.guildId, deploymentDetector.getConfig().maxGuilds]
+        );
+        if (!capacity.rows[0]?.available) return false;
+        if (promotion) {
+          const claim = await client.query(
+            "UPDATE guild_waitlist SET status = 'joined' WHERE guild_id = $1 AND status = 'notified' AND expires_at > NOW() RETURNING guild_id",
+            [info.guildId]
+          );
+          if (!claim.rowCount) return false;
+        } else {
+          const waiting = await client.query(
+            "SELECT 1 FROM guild_waitlist WHERE guild_id = $1 AND status IN ('waiting', 'notified')",
+            [info.guildId]
+          );
+          if (waiting.rowCount) return false;
+        }
+      }
+      await client.query(
+        `INSERT INTO guild_registry (guild_id, guild_name, owner_id, member_count, warning_channel_id, deployment_mode)
              VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (guild_id) DO UPDATE SET
                 guild_name = EXCLUDED.guild_name,
+                deployment_mode = EXCLUDED.deployment_mode,
                 owner_id = EXCLUDED.owner_id,
                 member_count = EXCLUDED.member_count,
                 warning_channel_id = EXCLUDED.warning_channel_id,
@@ -258,32 +271,105 @@ class GuildManager {
                 deactivated_at = NULL,
                 scheduled_deletion_at = NULL,
                 deactivation_reason = NULL`,
-      [info.guildId, info.guildName, info.ownerId, info.memberCount, info.warningChannelId, mode]
-    );
+        [info.guildId, info.guildName, info.ownerId, info.memberCount, info.warningChannelId, mode]
+      );
+      return true;
+    });
+  }
+
+  private async withAdmissionTransaction<T>(
+    mode: 'hosted' | 'self-hosted',
+    run: (client: PoolClient) => Promise<T>
+  ): Promise<T> {
+    if (!this.pool) throw new Error('Guild manager is unavailable');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      if (mode === 'hosted') {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('silo-hosted-guild-admission'))");
+      }
+      const result = await run(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async admitsGuild(guildId: string, { reactivateInactive = false } = {}): Promise<boolean> {
+    const config = deploymentDetector.getConfig();
+    if (config.isSelfHosted) return true;
+    const notWaitlisted =
+      "NOT EXISTS (SELECT 1 FROM guild_waitlist w WHERE w.guild_id = g.guild_id AND w.status IN ('waiting', 'notified'))";
+    const eligibleInactive = `g.guild_id = $1 AND NOT g.is_active AND g.deployment_mode = 'hosted'
+      AND g.deactivation_reason = 'inactivity' AND ${notWaitlisted}`;
+    const statusQuery = `SELECT EXISTS (
+      SELECT 1 FROM (
+        SELECT g.guild_id FROM guild_registry g
+         WHERE g.is_active AND g.deployment_mode = 'hosted' AND ${notWaitlisted}
+         ORDER BY g.joined_at, g.guild_id LIMIT $2
+      ) admitted WHERE guild_id = $1
+    ) AS active,
+      $3::boolean AND EXISTS (SELECT 1 FROM guild_registry g WHERE ${eligibleInactive}) AS inactive`;
+    const params = [guildId, config.maxGuilds, reactivateInactive];
+    try {
+      const [status] = await this.query<{ active: boolean; inactive: boolean }>(
+        statusQuery,
+        params
+      );
+      if (status?.active) return true;
+      if (!reactivateInactive || !status?.inactive) return false;
+
+      return await this.withAdmissionTransaction('hosted', async client => {
+        const updated = await client.query(
+          `UPDATE guild_registry g
+              SET is_active = true, last_activity_at = NOW(), deactivated_at = NULL,
+                  scheduled_deletion_at = NULL, deactivation_reason = NULL
+            WHERE ${eligibleInactive} AND get_active_hosted_guild_count() < $2`,
+          [guildId, config.maxGuilds]
+        );
+        if (updated.rowCount) return true;
+        // Another command for this guild can win reactivation while we wait for the lock.
+        const current = await client.query<{ active: boolean }>(statusQuery, params);
+        return current.rows[0]?.active === true;
+      });
+    } catch {
+      return false;
+    }
   }
 
   /**
    * Add guild to FIFO waitlist
    */
-  async addToWaitlist(info: GuildInfo): Promise<number> {
-    await this.query(
-      `INSERT INTO guild_waitlist (guild_id, guild_name, owner_id, member_count)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (guild_id) DO UPDATE SET
-                guild_name = EXCLUDED.guild_name,
-                owner_id = EXCLUDED.owner_id,
-                member_count = EXCLUDED.member_count,
-                status = 'waiting'`,
-      [info.guildId, info.guildName, info.ownerId, info.memberCount]
-    );
+  async addToWaitlist(info: GuildInfo): Promise<number | null> {
+    return this.withAdmissionTransaction('hosted', async client => {
+      const active = await client.query(
+        `SELECT 1 FROM guild_registry g
+          WHERE g.guild_id = $1 AND g.is_active AND g.deployment_mode = 'hosted'
+            AND NOT EXISTS (SELECT 1 FROM guild_waitlist w WHERE w.guild_id = g.guild_id AND w.status IN ('waiting', 'notified'))`,
+        [info.guildId]
+      );
+      if (active.rowCount) return null;
 
-    // Get position
-    const result = await this.query<{ position: number }>(
-      `SELECT get_waitlist_position($1) as position`,
-      [info.guildId]
-    );
-
-    return result[0]?.position ?? 1;
+      await client.query(
+        `INSERT INTO guild_waitlist (guild_id, guild_name, owner_id, member_count)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (guild_id) DO UPDATE SET
+                  guild_name = EXCLUDED.guild_name,
+                  owner_id = EXCLUDED.owner_id,
+                  member_count = EXCLUDED.member_count,
+                  status = CASE WHEN guild_waitlist.status = 'notified' AND guild_waitlist.expires_at > NOW() THEN 'notified' ELSE 'waiting' END`,
+        [info.guildId, info.guildName, info.ownerId, info.memberCount]
+      );
+      const result = await client.query<{ position: number }>(
+        `SELECT get_waitlist_position($1) as position`,
+        [info.guildId]
+      );
+      return result.rows[0]?.position ?? 1;
+    });
   }
 
   /**
@@ -395,13 +481,35 @@ class GuildManager {
    * Handle guild leave/kick
    */
   async handleGuildLeave(guildId: string): Promise<void> {
-    await this.query(`SELECT deactivate_guild($1, 'left')`, [guildId]);
-
-    // Remove from waitlist if present
-    await this.query(`DELETE FROM guild_waitlist WHERE guild_id = $1`, [guildId]);
+    await this.withAdmissionTransaction('hosted', async client => {
+      await client.query("SELECT deactivate_guild($1, 'left')", [guildId]);
+      const removed = await client.query('DELETE FROM guild_waitlist WHERE guild_id=$1', [guildId]);
+      if (removed.rowCount) {
+        await client.query(
+          `DELETE FROM app_private.community_memory_consent WHERE guild_id=$1
+           AND NOT EXISTS (SELECT FROM guild_registry WHERE guild_id=$1)
+           AND NOT EXISTS (SELECT FROM app_private.community_memory_channels WHERE guild_id=$1)`,
+          [guildId]
+        );
+      }
+    });
 
     // Try to promote next from waitlist
     await this.promoteFromWaitlist();
+  }
+
+  async deleteGuildDataIfDue(guildId: string): Promise<boolean> {
+    return this.withAdmissionTransaction('hosted', async client => {
+      const due = await client.query(
+        `SELECT 1 FROM guild_registry
+          WHERE guild_id = $1 AND NOT is_active AND scheduled_deletion_at <= statement_timestamp()
+          FOR UPDATE`,
+        [guildId]
+      );
+      if (!due.rowCount) return false;
+      await client.query('SELECT delete_guild_data($1)', [guildId]);
+      return true;
+    });
   }
 
   /**
@@ -424,8 +532,7 @@ class GuildManager {
             .addFields(
               {
                 name: 'Want to return?',
-                value:
-                  "Simply use any Silo command to rejoin. If we're at capacity, you'll be added to the waitlist."
+                value: 'Use a Silo command to return when a hosted slot is available.'
               },
               {
                 name: 'Data retention',
@@ -535,7 +642,11 @@ class GuildManager {
     );
 
     // If no rows were updated, the guild is missing from the registry — re-register it
-    if ((result[0]?.rows_affected ?? 0) === 0 && this.client) {
+    if (
+      (result[0]?.rows_affected ?? 0) === 0 &&
+      this.client &&
+      deploymentDetector.getConfig().isSelfHosted
+    ) {
       try {
         const guild = await this.client.guilds.fetch(guildId);
         const info = await this.extractGuildInfo(guild);
@@ -589,7 +700,11 @@ class GuildManager {
         const info = await this.extractGuildInfo(guild);
         if (signal?.aborted) break;
         const mode = deploymentDetector.getConfig().isSelfHosted ? 'self-hosted' : 'hosted';
-        await this.registerGuild(info, mode);
+        if (!(await this.registerGuild(info, mode))) {
+          if (!(await this.isOnWaitlist(guild.id))) await this.addToWaitlist(info);
+          skipped++;
+          continue;
+        }
         synced++;
         logger.info(`[GuildSync] Registered missing guild: ${guild.name} (${guild.id})`);
       } catch (error) {
@@ -690,31 +805,9 @@ class GuildManager {
    * Accept waitlist promotion (guild confirms they want the spot)
    */
   async acceptWaitlistPromotion(guildId: string): Promise<boolean> {
-    const result = await this.query<{ status: string }>(
-      `SELECT status FROM guild_waitlist WHERE guild_id = $1`,
-      [guildId]
-    );
-
-    if (result[0]?.status !== 'notified') {
-      return false;
-    }
-
-    // Update waitlist status
-    await this.query(`UPDATE guild_waitlist SET status = 'joined' WHERE guild_id = $1`, [guildId]);
-
-    // Register as active guild
-    if (this.client) {
-      try {
-        const guild = await this.client.guilds.fetch(guildId);
-        const info = await this.extractGuildInfo(guild);
-        await this.registerGuild(info, 'hosted');
-      } catch (error) {
-        logger.error(`Failed to register promoted guild ${guildId}:`, error);
-        return false;
-      }
-    }
-
-    return true;
+    if (!this.client) return false;
+    const guild = await this.client.guilds.fetch(guildId);
+    return this.registerGuild(await this.extractGuildInfo(guild), 'hosted', true);
   }
 }
 

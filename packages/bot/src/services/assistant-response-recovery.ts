@@ -3,30 +3,12 @@ import type { AgentGraphResult } from '../agent/types';
 import type { SafetyAction, SafetyDecision } from '../security/safety-decision';
 import type { ResponseQualityResult } from './response-quality';
 
-type Usage = NonNullable<AgentGraphResult['response']['usage']>;
 export type AssistantRecoveryStrategy =
   | 'deterministic_slur_mask'
   | 'latest_turn_safety_retry'
   | 'task_retaining_safety_retry'
   | 'latest_turn_quality_retry'
   | 'task_retaining_quality_retry';
-
-export function mergeTextGenerationUsage(
-  primary: Usage | undefined,
-  retry: Usage | undefined
-): Usage | undefined {
-  if (!primary) return retry;
-  if (!retry) return primary;
-
-  return {
-    promptTokens: primary.promptTokens + retry.promptTokens,
-    completionTokens: primary.completionTokens + retry.completionTokens,
-    totalTokens: primary.totalTokens + retry.totalTokens,
-    reasoningTokens: (primary.reasoningTokens || 0) + (retry.reasoningTokens || 0),
-    cacheCreationTokens: (primary.cacheCreationTokens || 0) + (retry.cacheCreationTokens || 0),
-    cacheReadTokens: (primary.cacheReadTokens || 0) + (retry.cacheReadTokens || 0)
-  };
-}
 
 export interface AssistantResponseRecoveryResult {
   result: AgentGraphResult;
@@ -81,18 +63,11 @@ export async function recoverUnsafeAgentResponse(params: {
       : recoveryContextRetained
         ? 'task_retaining_safety_retry'
         : 'latest_turn_safety_retry';
-  const result = {
-    ...recovered,
-    response: {
-      ...recovered.response,
-      usage: mergeTextGenerationUsage(params.primaryResult.response.usage, recovered.response.usage)
-    }
-  };
   const retrySucceeded =
     (recovered.outcome === 'success' || recovered.outcome === 'repaired') &&
     !recovered.outputSafety?.blocked;
   return {
-    result,
+    result: recovered,
     retryCount: 1,
     retrySucceeded,
     originalCandidateHash: originalSafety.candidateHash,
@@ -205,8 +180,7 @@ export async function recoverUnsafeDirectResponse(params: {
   return {
     response: {
       ...retryResponse,
-      content: retrySucceeded ? retryResponse.content : params.buildFallback(retryAssessment),
-      usage: mergeTextGenerationUsage(params.primaryResponse.usage, retryResponse.usage)
+      content: retrySucceeded ? retryResponse.content : params.buildFallback(retryAssessment)
     },
     assessment: retryAssessment,
     originalAssessment: primaryAssessment,

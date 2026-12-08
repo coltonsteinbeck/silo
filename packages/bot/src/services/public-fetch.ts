@@ -78,6 +78,12 @@ export async function fetchPublicUrl(
   return fetch(pinned, requestOptions);
 }
 
+export class ResponseSizeLimitError extends Error {
+  constructor() {
+    super('Response exceeds size limit');
+  }
+}
+
 /** Enforce the limit on bytes actually received, independent of response headers. */
 export async function readBoundedResponseBody(
   response: Response,
@@ -85,7 +91,7 @@ export async function readBoundedResponseBody(
 ): Promise<Buffer> {
   if (Number(response.headers.get('content-length')) > maxBytes) {
     await response.body?.cancel();
-    throw new Error('Response exceeds size limit');
+    throw new ResponseSizeLimitError();
   }
   if (!response.body) return Buffer.alloc(0);
   const reader = response.body.getReader();
@@ -96,7 +102,7 @@ export async function readBoundedResponseBody(
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > maxBytes) throw new Error('Response exceeds size limit');
+      if (size > maxBytes) throw new ResponseSizeLimitError();
       chunks.push(Buffer.from(value));
     }
     return Buffer.concat(chunks);

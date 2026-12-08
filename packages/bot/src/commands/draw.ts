@@ -1,3 +1,7 @@
+import {
+  unavailable as classifierUnavailable,
+  denied as classifierDenied
+} from '../services/local-media-safety';
 import { createTimedAbortSignal } from '../runtime/abort-signals';
 import {
   ActionRowBuilder,
@@ -14,10 +18,20 @@ import {
   TextInputBuilder,
   TextInputStyle
 } from 'discord.js';
-import { logger } from '@silo/core';
+import {
+  defaultModels,
+  legacyOpenAIImageModels,
+  logger,
+  reportedModelIds,
+  resolveActiveOpenAIImageModel
+} from '@silo/core';
 import { Command } from './types';
 import { executeCommandMedia, MediaQuotaDeniedError } from './media-execution';
-import { ImageModelRejectedBeforeGenerationError } from '../providers/image-rejection';
+import {
+  ImageModelRejectedBeforeGenerationError,
+  ImageModerationDeniedError,
+  imageModerationUnavailable
+} from '../providers/image-rejection';
 import { ProviderRegistry } from '../providers/registry';
 import { ImageQuotaSettlementPendingError, QuotaMiddleware } from '../middleware/quota';
 import { AdminAdapter } from '../database/admin-adapter';
@@ -31,7 +45,7 @@ import { summarizeTextForTrace, withLangfuseGeneration } from '../telemetry/lang
 import { buildLangfuseTags, buildLangfuseTraceMetadata } from '../telemetry/langfuse-metadata';
 
 const DRAW_MODEL_CONFIG = {
-  'gpt-image-2.5-flare': {
+  [defaultModels.openai.image]: {
     provider: 'openai',
     maxReferences: 2,
     supportsQuality: true,
@@ -39,7 +53,7 @@ const DRAW_MODEL_CONFIG = {
     supportsAspectRatio: false,
     supportsResolution: false
   },
-  'grok-imagine-image': {
+  [defaultModels.xai.image]: {
     provider: 'xai',
     maxReferences: 2,
     supportsQuality: false,
@@ -47,7 +61,17 @@ const DRAW_MODEL_CONFIG = {
     supportsAspectRatio: true,
     supportsResolution: true
   }
-} as const;
+} as const satisfies Record<
+  typeof defaultModels.openai.image | typeof defaultModels.xai.image,
+  {
+    provider: 'openai' | 'xai';
+    maxReferences: number;
+    supportsQuality: boolean;
+    supportsSize: boolean;
+    supportsAspectRatio: boolean;
+    supportsResolution: boolean;
+  }
+>;
 
 type DrawModelName = keyof typeof DRAW_MODEL_CONFIG;
 
@@ -71,7 +95,6 @@ interface DrawGeneration {
   files: AttachmentBuilder[];
   uploaded: boolean;
   failureReason?: string;
-  mediaUrl?: string;
 }
 
 interface DrawUrlSecurityOptions {
@@ -104,8 +127,8 @@ export class DrawCommand implements Command {
         .setDescription('Image model')
         .setRequired(false)
         .addChoices(
-          { name: 'OpenAI GPT Image 2.5 Flare', value: 'gpt-image-2.5-flare' },
-          { name: 'xAI Grok Imagine Image', value: 'grok-imagine-image' }
+          { name: 'OpenAI GPT Image 2.5 Flare', value: defaultModels.openai.image },
+          { name: 'xAI Grok Imagine Image', value: defaultModels.xai.image }
         )
     )
     .addStringOption(option =>
@@ -223,6 +246,13 @@ export class DrawCommand implements Command {
     error: unknown,
     context: 'generation' | 'regeneration' | 'edit'
   ): string {
+    if (error instanceof Error && [classifierUnavailable, classifierDenied].includes(error.message))
+      return error.message;
+    if (
+      error instanceof ImageModerationDeniedError ||
+      (error instanceof Error && error.message === imageModerationUnavailable)
+    )
+      return error.message;
     if (error instanceof MediaQuotaDeniedError) return error.message;
     if (error instanceof ImageQuotaSettlementPendingError) {
       return 'The provider rejected this image. Credit settlement needs review. Contact a server administrator before retrying.';
@@ -271,17 +301,9 @@ export class DrawCommand implements Command {
   }
 
   private resolveModel(raw: string | null): DrawModelName | null {
-    if (!raw) {
-      return 'gpt-image-2.5-flare';
-    }
-
-    // Backward compatibility for older command payloads/sessions.
-    if (raw === 'gpt-image-1' || raw === 'gpt-image-1.5') {
-      return 'gpt-image-2.5-flare';
-    }
-
-    if (Object.hasOwn(DRAW_MODEL_CONFIG, raw)) {
-      return raw as DrawModelName;
+    const candidate = raw ? resolveActiveOpenAIImageModel(raw) : defaultModels.openai.image;
+    if (Object.hasOwn(DRAW_MODEL_CONFIG, candidate)) {
+      return candidate as DrawModelName;
     }
 
     return null;
@@ -306,15 +328,15 @@ export class DrawCommand implements Command {
     const config = DRAW_MODEL_CONFIG[model];
     const configured = this.registry.getConfiguredImageModel(config.provider);
     if (config.provider === 'openai') {
-      if (configured === 'gpt-image-2.5-flare-2026-09-08') return configured;
-      if (!configured || this.resolveModel(configured) === 'gpt-image-2.5-flare') {
-        return 'gpt-image-2.5-flare';
+      if (configured === reportedModelIds.openaiImage) return configured;
+      if (!configured || this.resolveModel(configured) === defaultModels.openai.image) {
+        return defaultModels.openai.image;
       }
       logger.error('Unsupported OpenAI image model configuration', {
-        expectedModel: 'gpt-image-2.5-flare'
+        expectedModel: defaultModels.openai.image
       });
       throw new Error(
-        'Unsupported OpenAI image model configuration. Set OPENAI_IMAGE_MODEL to gpt-image-2.5-flare.'
+        `Unsupported OpenAI image model configuration. Set OPENAI_IMAGE_MODEL to ${defaultModels.openai.image}.`
       );
     }
     return configured || model;
@@ -396,7 +418,7 @@ export class DrawCommand implements Command {
   private async generateImage(
     session: {
       prompt: string;
-      model: DrawModelName | 'gpt-image-1' | 'gpt-image-1.5';
+      model: DrawModelName | (typeof legacyOpenAIImageModels)[number];
       size: string;
       quality: string;
       aspectRatio: string;
@@ -486,6 +508,7 @@ export class DrawCommand implements Command {
                 provider: provider.name,
                 model: image.model || requestedModel,
                 success: true,
+                metadata: { requestedModel },
                 ...image.imageUsage
               });
             }
@@ -497,7 +520,7 @@ export class DrawCommand implements Command {
           output: {
             hasContent: Boolean(providerResult.url),
             revisedPromptApplied: Boolean(providerResult.revisedPrompt),
-            moderationPassed: providerResult.moderationPassed ?? true,
+            moderationPassed: providerResult.moderationPassed === true,
             referenceCount: session.references.length
           },
           metadata: buildLangfuseTraceMetadata({
@@ -517,7 +540,8 @@ export class DrawCommand implements Command {
         model: result.model || requestedModel,
         prompt: session.prompt,
         revisedPrompt: result.revisedPrompt,
-        moderationPassed: result.moderationPassed
+        moderationPassed: result.moderationPassed,
+        moderationFailure: result.moderationFailure
       },
       { signal }
     );
@@ -527,8 +551,7 @@ export class DrawCommand implements Command {
       content: mediaReply.content,
       files: mediaReply.files,
       uploaded: mediaReply.uploaded,
-      failureReason: mediaReply.failureReason,
-      mediaUrl: result.url
+      failureReason: mediaReply.failureReason
     };
   }
 
@@ -541,8 +564,8 @@ export class DrawCommand implements Command {
     const availableProviders = this.registry.getAvailableProviders().image;
     const defaultModel =
       availableProviders.includes('xai') && !availableProviders.includes('openai')
-        ? 'grok-imagine-image'
-        : 'gpt-image-2.5-flare';
+        ? defaultModels.xai.image
+        : defaultModels.openai.image;
     const model = this.resolveModel(interaction.options.getString('model') ?? defaultModel);
     if (!model) {
       await interaction.reply({
@@ -672,8 +695,7 @@ export class DrawCommand implements Command {
           guildId: interaction.guildId,
           userId: interaction.user.id,
           model,
-          reason: generation.failureReason,
-          mediaUrl: generation.mediaUrl
+          reason: generation.failureReason
         });
         await interaction.editReply({
           content:
@@ -826,8 +848,7 @@ export class DrawCommand implements Command {
           guildId: interaction.guildId,
           userId: interaction.user.id,
           sessionId: session.id,
-          reason: generation.failureReason,
-          mediaUrl: generation.mediaUrl
+          reason: generation.failureReason
         });
         await interaction.followUp({
           content:
@@ -957,8 +978,7 @@ export class DrawCommand implements Command {
           guildId: interaction.guildId,
           userId: interaction.user.id,
           sessionId: session.id,
-          reason: generation.failureReason,
-          mediaUrl: generation.mediaUrl
+          reason: generation.failureReason
         });
         await interaction.editReply({
           content:

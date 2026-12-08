@@ -1,4 +1,7 @@
-import { downloadMedia } from './media-download';
+import { ResponseSizeLimitError } from './public-fetch';
+import { imageModerationUnavailable } from '../providers/image-rejection';
+import { localMediaSafety, unavailable, denied } from './local-media-safety';
+import { downloadMedia, readBoundedMediaResponse } from './media-download';
 import { AttachmentBuilder } from 'discord.js';
 import type { AgentMediaResult } from '../agent/tool-executor';
 
@@ -29,7 +32,7 @@ export function resolveDeliverableMediaResult(
   media: AgentMediaResult | null | undefined,
   outputBlockedBySafety: boolean
 ): AgentMediaResult | null {
-  if (outputBlockedBySafety || media?.moderationPassed === false) {
+  if (outputBlockedBySafety || media?.moderationPassed !== true) {
     return null;
   }
 
@@ -72,168 +75,68 @@ function buildAttachment(
   return new AttachmentBuilder(buffer, { name: `${prefix}-${now()}.${extension}` });
 }
 
-function dataImageToAttachment(
-  media: AgentMediaResult,
-  now: () => number,
-  maxBytes: number
-): MediaReplyPayload | null {
-  const match = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/is.exec(media.url);
-  if (!match) {
-    return null;
-  }
-
-  const contentType = match[1];
-  const base64Data = match[2];
-  if (!base64Data) {
-    return {
-      content: failureMessage(media.kind),
-      files: [],
-      uploaded: false,
-      failureReason: 'media data URL did not include base64 content'
-    };
-  }
-
-  if (base64Data.length > Math.ceil(maxBytes / 3) * 4) {
-    return {
-      content: failureMessage(media.kind),
-      files: [],
-      uploaded: false,
-      failureReason: 'media exceeds size limit'
-    };
-  }
-  const buffer = Buffer.from(base64Data, 'base64');
-  if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) {
-    return {
-      content: failureMessage(media.kind),
-      files: [],
-      uploaded: false,
-      failureReason:
-        buffer.byteLength > maxBytes
-          ? 'media exceeds size limit'
-          : 'media data URL decoded to empty content'
-    };
-  }
-
-  return {
-    files: [
-      buildAttachment(media, buffer, inferMediaExtension(media.kind, media.url, contentType), now)
-    ],
-    uploaded: true
-  };
-}
-
 export async function buildMediaReplyPayload(
   media: AgentMediaResult,
   options: MediaDeliveryOptions = {}
 ): Promise<MediaReplyPayload> {
   options.signal?.throwIfAborted();
-  if (media.moderationPassed === false) {
+  if (media.moderationPassed !== true) {
     return {
-      content: 'Media generation was blocked by safety checks.',
+      content:
+        media.moderationFailure === 'unavailable'
+          ? imageModerationUnavailable
+          : 'Media generation was blocked by safety checks.',
       files: [],
       uploaded: false,
-      failureReason: 'provider moderation rejected media'
+      failureReason:
+        media.moderationFailure === 'unavailable'
+          ? 'provider moderation unavailable'
+          : 'provider moderation rejected media'
     };
   }
-  const now = options.now || Date.now;
-  const maxBytes = options.maxBytes || DEFAULT_INLINE_MEDIA_LIMIT_BYTES;
-
-  const dataImagePayload = dataImageToAttachment(media, now, maxBytes);
-  if (dataImagePayload) {
-    return dataImagePayload;
-  }
-
-  if (!options.fetchImpl) {
-    try {
-      const downloaded = await downloadMedia(media.url, { maxBytes, signal: options.signal });
-      if (!downloaded.contentType.startsWith(media.kind + '/'))
-        throw new Error('Unexpected media type');
-      return {
-        files: [
-          buildAttachment(
-            media,
-            downloaded.bytes,
-            inferMediaExtension(media.kind, media.url, downloaded.contentType),
-            now
-          )
-        ],
-        uploaded: true
-      };
-    } catch (error) {
-      if (options.signal?.aborted) throw error;
-      return {
-        content: failureMessage(media.kind),
-        files: [],
-        uploaded: false,
-        failureReason: 'media download rejected'
-      };
-    }
-  }
-
-  const fetchImpl = options.fetchImpl || globalThis.fetch;
-  if (!fetchImpl) {
-    return {
-      content: failureMessage(media.kind),
-      files: [],
-      uploaded: false,
-      failureReason: 'fetch is not available'
-    };
-  }
-
+  const maxBytes = Math.min(
+    options.maxBytes ?? DEFAULT_INLINE_MEDIA_LIMIT_BYTES,
+    DEFAULT_INLINE_MEDIA_LIMIT_BYTES
+  );
   try {
-    const response = await fetchImpl(media.url, { signal: options.signal });
-    if (!response.ok) {
-      return {
-        content: failureMessage(media.kind),
-        files: [],
-        uploaded: false,
-        failureReason: `${media.kind} fetch failed (${response.status})`
-      };
-    }
-
-    const contentLengthHeader = response.headers.get('content-length');
-    const contentLength = contentLengthHeader ? Number(contentLengthHeader) : NaN;
-    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-      return {
-        content: failureMessage(media.kind),
-        files: [],
-        uploaded: false,
-        failureReason: `${media.kind} file is too large for inline upload`
-      };
-    }
-
-    const contentType = response.headers.get('content-type') || undefined;
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.byteLength === 0) {
-      return {
-        content: failureMessage(media.kind),
-        files: [],
-        uploaded: false,
-        failureReason: `${media.kind} download returned empty content`
-      };
-    }
-
-    if (buffer.byteLength > maxBytes) {
-      return {
-        content: failureMessage(media.kind),
-        files: [],
-        uploaded: false,
-        failureReason: `${media.kind} file is too large for inline upload`
-      };
-    }
-
+    const artifact =
+      options.fetchImpl && !media.url.startsWith('data:')
+        ? await readBoundedMediaResponse(
+            await options.fetchImpl(media.url, { signal: options.signal }),
+            maxBytes
+          )
+        : await downloadMedia(media.url, { maxBytes, signal: options.signal });
+    await localMediaSafety.approve(
+      artifact,
+      media.kind === 'image' ? 'output-image' : 'output-video',
+      options.signal
+    );
+    options.signal?.throwIfAborted();
     return {
       files: [
-        buildAttachment(media, buffer, inferMediaExtension(media.kind, media.url, contentType), now)
+        buildAttachment(
+          media,
+          artifact.bytes,
+          inferMediaExtension(media.kind, media.url, artifact.contentType),
+          options.now ?? Date.now
+        )
       ],
       uploaded: true
     };
   } catch (error) {
+    options.signal?.throwIfAborted();
+    const reason = error instanceof Error ? error.message : '';
+    const content = [denied, unavailable].includes(reason) ? reason : failureMessage(media.kind);
     return {
-      content: failureMessage(media.kind),
+      content,
       files: [],
       uploaded: false,
-      failureReason: error instanceof Error ? error.message : 'unknown media download error'
+      failureReason:
+        error instanceof ResponseSizeLimitError
+          ? 'media exceeds size limit'
+          : [denied, unavailable].includes(reason)
+            ? reason
+            : 'media download failed'
     };
   }
 }

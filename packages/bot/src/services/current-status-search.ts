@@ -8,6 +8,12 @@ import { moderateCommandPrompt } from '../security/command-prompt-moderation';
 import { evaluateSafetyDecision } from '../security/safety-decision';
 import { withLangfuseGeneration } from '../telemetry/langfuse-client';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
+import {
+  assessProviderUsage,
+  quotaOutputTokens,
+  SEARCH_OUTPUT_TOKEN_LIMIT
+} from '../providers/usage';
+import type { UrlPolicyOptions } from './url-context';
 import { formatSearchAnswer } from '../commands/search';
 import { hasHistoricalStatusReference, isCurrentStatusQuestion } from './conversation-context';
 import { selectLatestTaskDefiningUserText } from './response-quality';
@@ -119,6 +125,7 @@ export function createCurrentStatusSearch(options: {
   permissions: Pick<PermissionManager, 'getRateLimits'>;
   enabled: boolean;
   limiter?: RateLimiter;
+  urlPolicy?: UrlPolicyOptions;
   shutdownSignal?: AbortSignal;
   logUsage?: (event: Omit<AnalyticsEvent, 'id' | 'createdAt'>) => Promise<void>;
   moderate?: typeof moderateCommandPrompt;
@@ -133,7 +140,13 @@ export function createCurrentStatusSearch(options: {
     const provider =
       options.registry.getWebSearchProvider('openai') ||
       options.registry.getWebSearchProvider('xai');
-    if (!query || !options.enabled || !provider || !input.member) {
+    if (
+      !query ||
+      !options.enabled ||
+      !provider ||
+      !input.member ||
+      !options.urlPolicy?.safeBrowsingApiKey?.trim()
+    ) {
       return { content: UNVERIFIED, searched: false };
     }
     if (input.member.id !== input.userId || input.member.guild.id !== input.guildId) {
@@ -161,7 +174,7 @@ export function createCurrentStatusSearch(options: {
         userId: input.userId,
         member: input.member,
         usageType: 'text_tokens',
-        requestedAmount: 1200,
+        requestedAmount: SEARCH_OUTPUT_TOKEN_LIMIT,
         signal,
         beforeAttempt: async () => {
           signal.throwIfAborted();
@@ -192,16 +205,29 @@ export function createCurrentStatusSearch(options: {
                 `${moderatedQuery}\nFind the current status from a dated primary source; if sources conflict or are stale, say so.`,
                 { maxResults: 3, signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) }
               );
+              const { usage, usageAnomaly = result.usageAnomaly } = assessProviderUsage(
+                result.usage,
+                {
+                  provider: provider.name,
+                  model: result.model,
+                  maxOutputTokens: SEARCH_OUTPUT_TOKEN_LIMIT
+                }
+              );
               generation?.update({
                 model: result.model,
-                usageDetails: toLangfuseUsage(result.usage),
+                usageDetails: toLangfuseUsage(usage),
                 output: {
                   contentCharacters: result.content.length,
                   citations: result.citations.length
                 },
-                metadata: { provider: provider.name, searchCalls: result.searchCalls ?? null }
+                metadata: {
+                  provider: provider.name,
+                  requestedModel: result.requestedModel,
+                  searchCalls: result.searchCalls ?? null,
+                  usageAnomaly
+                }
               });
-              return result;
+              return { ...result, usage, usageAnomaly };
             }
           );
           void options
@@ -215,6 +241,12 @@ export function createCurrentStatusSearch(options: {
               inputTokens: response.usage?.promptTokens,
               outputTokens: response.usage?.completionTokens,
               tokensUsed: response.usage?.totalTokens,
+              ...((response.requestedModel || response.usageAnomaly) && {
+                metadata: {
+                  requestedModel: response.requestedModel,
+                  ...(response.usageAnomaly && { usageAnomaly: response.usageAnomaly })
+                }
+              }),
               success: !response.refused && (response.searchCalls ?? 0) > 0
             })
             ?.catch(error => {
@@ -222,17 +254,12 @@ export function createCurrentStatusSearch(options: {
                 errorType: error instanceof Error ? error.name : 'unknown'
               });
             });
-          const tokens = response.usage?.completionTokens;
-          completionTokens =
-            typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens >= 0
-              ? tokens
-              : null;
+          completionTokens = quotaOutputTokens(response.usage) ?? null;
           if (response.refused || !response.searchCalls || response.searchCalls < 1) return null;
           const room = Math.min(1900, (input.maxResponseLength ?? 2000) - RESPONSE_INTRO.length);
-          return formatSearchAnswer(response, moderatedQuery, room);
+          return formatSearchAnswer(response, moderatedQuery, room, options.urlPolicy, signal);
         },
-        getActualAmount: () =>
-          completionTokens !== null && completionTokens > 0 ? completionTokens : Number.NaN
+        getActualAmount: () => Math.max(1, completionTokens ?? SEARCH_OUTPUT_TOKEN_LIMIT)
       });
       // Quota settlement can finish after the deadline. The callbacks check the
       // signal before starting any late provider work.

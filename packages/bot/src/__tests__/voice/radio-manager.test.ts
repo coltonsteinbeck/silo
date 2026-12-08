@@ -412,6 +412,7 @@ describe('RadioManager', () => {
 
     expect(harness.manager.hasActiveQueue('guild')).toBe(false);
     expect(harness.coordinator.getActiveActivity('guild')).toBeNull();
+    expect(harness.source.resolve).not.toHaveBeenCalled();
     expect(harness.source.preparePlayback).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenLastCalledWith(
       expect.objectContaining({ content: expect.stringContaining('non-bot user') })
@@ -644,6 +645,28 @@ describe('RadioManager', () => {
     expect(harness.manager.getQueue('guild')).toBeNull();
     expect(harness.coordinator.getActiveActivity('guild')).toBeNull();
     expect(harness.connection.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  test('limits concurrent metadata lookups in one guild before invoking the resolver', async () => {
+    const h = createHarness();
+    const started = Promise.withResolvers<void>();
+    let running = 0;
+    h.source.resolve.mockImplementation(async (_link: string, signal?: AbortSignal) => {
+      if (++running === 2) started.resolve();
+      return new Promise<RadioSourceResolution>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+      });
+    });
+    const play = () => h.manager.play(h.makeInteraction() as never, 'first', h.channel as never);
+    const pending = [play(), play()];
+    try {
+      await started.promise;
+      await play();
+      expect(h.source.resolve).toHaveBeenCalledTimes(2);
+    } finally {
+      await h.manager.stopAll('test');
+      await Promise.all(pending);
+    }
   });
 
   test('shutdown aborts source resolution and prevents a late voice join', async () => {

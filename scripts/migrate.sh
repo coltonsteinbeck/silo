@@ -6,7 +6,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)
 ENV_FILE=${MIGRATE_ENV_FILE:-"$SCRIPT_DIR/../.env"}
 
 TARGET="local"
-DB_URL_OVERRIDE=""
+DB_URL_OVERRIDE="${MIGRATE_DB_URL:-}"
 DRY_RUN="false"
 STATUS_ONLY="false"
 CONFIRM_PROD="false"
@@ -18,7 +18,7 @@ Usage:
 
 Options:
     --target <local|dev|prod|remote>   Migration target (default: local)
-    --db-url <postgres-url>            Explicit database URL override
+    --db-url <postgres-url>            Explicit credential-free database URL override
     --dry-run                          Show pending migrations without applying
     --status                           Show migration status without applying
     --confirm-prod                     Required guard for --target prod
@@ -35,6 +35,7 @@ Target URL resolution:
         --db-url > DATABASE_URL
 
 Notes:
+    - MIGRATE_DB_URL supplies a credential-bearing override without putting it in process arguments.
     - Only pending migrations are applied.
     - Applied migrations are discovered from schema migration tables if present.
 EOF
@@ -104,10 +105,10 @@ build_db_url() {
     local suffix=""
 
     normalized=$(normalize_identifier "$identifier")
-    encoded_password=$(bun -e 'console.log(encodeURIComponent(process.argv[1]))' "$password")
+    encoded_password=$(DB_PASSWORD_INPUT="$password" bun --no-env-file -e 'console.log(encodeURIComponent(process.env.DB_PASSWORD_INPUT))')
 
     if bool_true "$ssl_enabled"; then
-        suffix='?sslmode=require'
+        suffix='?sslmode=verify-full'
     fi
 
     echo "postgresql://postgres:${encoded_password}@db.${normalized}:5432/postgres${suffix}"
@@ -141,7 +142,7 @@ resolve_db_url() {
             elif [ -n "${DEV_DB_IDENTIFIER:-}" ] && [ -n "${SUPABASE_DEV_PW:-}" ]; then
                 build_db_url "$DEV_DB_IDENTIFIER" "$SUPABASE_DEV_PW" "${DEV_DB_SSL:-$shared_ssl}"
             else
-                echo "Error: unable to resolve dev DB URL. Set --db-url, DEV_DB_URL, DATABASE_DEV_URL, or DEV_DB_IDENTIFIER + SUPABASE_DEV_PW" >&2
+                echo "Error: unable to resolve dev DB URL. Set MIGRATE_DB_URL, DEV_DB_URL, DATABASE_DEV_URL, or DEV_DB_IDENTIFIER + SUPABASE_DEV_PW" >&2
                 exit 1
             fi
             ;;
@@ -155,7 +156,7 @@ resolve_db_url() {
             elif [ -n "${HOSTED_DB_IDENTIFIER:-}" ] && [ -n "${SUPABASE_PW:-}" ]; then
                 build_db_url "$HOSTED_DB_IDENTIFIER" "$SUPABASE_PW" "${PROD_DB_SSL:-$shared_ssl}"
             else
-                echo "Error: unable to resolve prod DB URL. Set --db-url, PROD_DB_URL, DATABASE_PROD_URL, or HOSTED_DB_IDENTIFIER + SUPABASE_PW" >&2
+                echo "Error: unable to resolve prod DB URL. Set MIGRATE_DB_URL, PROD_DB_URL, DATABASE_PROD_URL, or HOSTED_DB_IDENTIFIER + SUPABASE_PW" >&2
                 exit 1
             fi
             ;;
@@ -165,7 +166,7 @@ resolve_db_url() {
             elif [ -n "${DATABASE_URL:-}" ]; then
                 echo "$DATABASE_URL"
             else
-                echo "Error: --target remote requires --db-url or DATABASE_URL" >&2
+                echo "Error: --target remote requires MIGRATE_DB_URL or DATABASE_URL" >&2
                 exit 1
             fi
             ;;
@@ -177,7 +178,7 @@ resolve_db_url() {
 }
 
 tracking_table_count() {
-    psql "$1" -tA -v ON_ERROR_STOP=1 <<'SQL'
+    SILO_CLIENT_URL="$1" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" "$TARGET" psql -tA -v ON_ERROR_STOP=1 <<'SQL'
 SELECT COUNT(*)
 FROM information_schema.tables
 WHERE (table_schema = 'public' AND table_name = 'schema_migrations')
@@ -186,7 +187,7 @@ SQL
 }
 
 fetch_applied_migration_keys() {
-    psql "$1" -tA -v ON_ERROR_STOP=1 <<'SQL'
+    SILO_CLIENT_URL="$1" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" "$TARGET" psql -tA -v ON_ERROR_STOP=1 <<'SQL'
 CREATE OR REPLACE FUNCTION pg_temp.collect_migration_keys()
 RETURNS TABLE(migration_key text)
 LANGUAGE plpgsql
@@ -315,7 +316,7 @@ apply_migration_with_tracking() {
         fi
     done
 
-    psql "$db_url" -v ON_ERROR_STOP=1 --single-transaction \
+    SILO_CLIENT_URL="$db_url" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" "$TARGET" psql -v ON_ERROR_STOP=1 --single-transaction \
         -v mig_filenames="$(printf '%s\n' "${filenames[@]}")" \
         "${sources[@]}" \
         -f - <<'SQL'
@@ -375,10 +376,14 @@ while [ $# -gt 0 ]; do
             ;;
         --db-url)
             if [ $# -lt 2 ]; then
-                echo "Error: --db-url requires a value" >&2
+                echo "Error: --db-url requires a credential-free database URL" >&2
                 exit 1
             fi
-            DB_URL_OVERRIDE="$2"
+            case "$2" in
+                *'@'*|*'?'*|*'#'*) echo "Use MIGRATE_DB_URL for credentials or connection options" >&2; exit 1 ;;
+                postgres://*|postgresql://*) DB_URL_OVERRIDE="$2" ;;
+                *) echo "Invalid database URL" >&2; exit 1 ;;
+            esac
             shift 2
             ;;
         --dry-run)
@@ -448,13 +453,13 @@ if [ "$STATUS_ONLY" = "true" ] || [ "$DRY_RUN" = "true" ]; then
 else
     if [ "$TARGET" = "local" ] && [ -f "$LOCAL_POSTGRES_COMPAT_INIT" ]; then
         echo "Ensuring local PostgreSQL compatibility roles and auth helpers"
-        psql "$DB_URL" -v ON_ERROR_STOP=1 -f "$LOCAL_POSTGRES_COMPAT_INIT"
+        SILO_CLIENT_URL="$DB_URL" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" "$TARGET" psql -v ON_ERROR_STOP=1 -f "$LOCAL_POSTGRES_COMPAT_INIT"
     fi
 
     if [ "$TABLE_COUNT" = "0" ]; then
         echo "Initializing public.schema_migrations for a fresh database"
     fi
-    psql "$DB_URL" -v ON_ERROR_STOP=1 <<'SQL'
+    SILO_CLIENT_URL="$DB_URL" bun --no-env-file "$SCRIPT_DIR/postgres-client.mjs" "$TARGET" psql -v ON_ERROR_STOP=1 <<'SQL'
 CREATE TABLE IF NOT EXISTS public.schema_migrations (
     filename TEXT PRIMARY KEY,
     applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -531,6 +536,9 @@ assert_quota_replay_safe() {
     local successor
     local -a successors
     case "$filename" in
+        20261002232142_managed_guild_policies.sql)
+            successors=(20261129235900_confirm_quota_recovery.sql)
+            ;;
         027_atomic_quota_reservations.sql)
             successors=(
                 20261129235900_confirm_quota_recovery.sql

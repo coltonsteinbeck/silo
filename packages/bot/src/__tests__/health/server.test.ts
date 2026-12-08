@@ -1,4 +1,7 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { TextChannel } from 'discord.js';
+import { PostgresAdapter } from '../../database/postgres';
+import { networkInterfaces } from 'node:os';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { HealthServer } from '../../health/server';
 
 function buildHealth(status: 'healthy' | 'unhealthy') {
@@ -242,6 +245,42 @@ describe('HealthServer Discord health notifications', () => {
     else expect(notifyDiscordChannels).not.toHaveBeenCalled();
   });
 
+  test('shutdown alerts share a database probe under the notification deadline', async () => {
+    const send = mock(async () => {});
+    const channel = Object.assign(Object.create(TextChannel.prototype), { send });
+    const guild = { channels: { fetch: async () => channel } };
+    const client = {
+      ws: { ping: 25 },
+      isReady: () => true,
+      guilds: {
+        cache: new Map([
+          ['first', guild],
+          ['second', guild]
+        ])
+      }
+    };
+    const healthCheck = mock(async (signal: AbortSignal) => !signal.aborted);
+    const server = new HealthServer(
+      client as never,
+      { pool: {}, healthCheck } as never,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      AbortSignal.abort()
+    );
+    spyOn(
+      (server as unknown as { adminDb: { getAlertsChannel: (id: string) => Promise<string> } })
+        .adminDb,
+      'getAlertsChannel'
+    ).mockResolvedValue('alerts');
+    const deadline = AbortSignal.timeout(2000);
+    await server.notifyShutdown(deadline);
+    expect(healthCheck.mock.calls).toEqual([[deadline]]);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
   test('starts a second guild notification while the first lookup is slow', async () => {
     const shutdown = new AbortController();
     const first = Promise.withResolvers<string>();
@@ -278,4 +317,128 @@ describe('HealthServer Discord health notifications', () => {
       await notifying;
     }
   });
+});
+
+test('HTTP health binds to loopback and shares in-flight and recently completed probes', async () => {
+  const { server } = createHealthServer(['healthy'], false);
+  const result = Promise.withResolvers<ReturnType<typeof buildHealth>>();
+  const probe = mock(() => result.promise);
+  let leader = true;
+  Object.assign(server, {
+    getHealthStatus: probe,
+    hasLeaderLease: () => leader,
+    recordRuntimeResources: () => {},
+    healthchecksUrl: null
+  });
+  let handler: ((req: globalThis.Request) => Promise<Response>) | undefined;
+  let hostname: string | undefined;
+  const serve = spyOn(Bun, 'serve').mockImplementation(((options: {
+    hostname: string;
+    fetch: (req: globalThis.Request) => Promise<Response>;
+  }) => {
+    hostname = options.hostname;
+    handler = options.fetch;
+    return { port: 3000, stop() {} };
+  }) as unknown as typeof Bun.serve);
+  const start = Date.now();
+  const now = spyOn(Date, 'now').mockReturnValue(start);
+  try {
+    await server.start();
+    expect(
+      Object.values(networkInterfaces())
+        .flat()
+        .some(entry => entry?.internal && entry.address === hostname)
+    ).toBe(true);
+    const request = (method = 'GET') =>
+      handler!(new globalThis.Request('https://health.example/health', { method }));
+    expect((await request('POST')).status).toBe(405);
+    expect(probe).not.toHaveBeenCalled();
+    const first = request();
+    now.mockReturnValue(start + 5_000);
+    const second = request('HEAD');
+    expect(probe).toHaveBeenCalledTimes(1);
+    result.resolve(buildHealth('healthy'));
+    expect((await first).status).toBe(200);
+    expect((await second).status).toBe(200);
+    await request();
+    leader = false;
+    const unhealthy = await request();
+    expect(unhealthy.status).toBe(503);
+    expect(await unhealthy.json()).toMatchObject({
+      status: 'unhealthy',
+      database: { connected: true },
+      leader: { held: false },
+      discord: { ready: true }
+    });
+    leader = true;
+    expect(probe).toHaveBeenCalledTimes(1);
+    probe.mockResolvedValue(buildHealth('unhealthy'));
+    now.mockReturnValue(start + 6_001);
+    expect((await request()).status).toBe(503);
+    expect(probe).toHaveBeenCalledTimes(2);
+  } finally {
+    result.resolve(buildHealth('healthy'));
+    await server.stop();
+    now.mockRestore();
+    serve.mockRestore();
+  }
+});
+
+test.each(['shutdown', 'deadline'])(
+  'a stalled health query discards its client on %s and the next probe recovers',
+  async mode => {
+    const started = Promise.withResolvers<void>();
+    const unresponsive = Promise.withResolvers<{ rows: unknown[] }>();
+    const stalled = {
+      query: () => {
+        started.resolve();
+        return unresponsive.promise;
+      },
+      release: mock(() => {})
+    };
+    const healthy = { query: async () => ({ rows: [{}] }), release: mock(() => {}) };
+    const pool = {
+      connect: mock().mockResolvedValueOnce(stalled).mockResolvedValueOnce(healthy),
+      query: stalled.query
+    };
+    const adapter = Object.assign(Object.create(PostgresAdapter.prototype), {
+      pool
+    }) as PostgresAdapter;
+    const control = new AbortController();
+    try {
+      const pending = adapter.healthCheck(mode === 'shutdown' ? control.signal : undefined);
+      await started.promise;
+      if (mode === 'shutdown') control.abort();
+      const outcome = await Promise.race([
+        pending,
+        Bun.sleep(mode === 'shutdown' ? 100 : 3_500).then(() => 'stalled')
+      ]);
+      expect(outcome).toBe(false);
+      expect(stalled.release).toHaveBeenCalledWith(true);
+      expect(await adapter.healthCheck()).toBe(true);
+      expect(healthy.release).toHaveBeenCalledTimes(1);
+    } finally {
+      unresponsive.resolve({ rows: [] });
+    }
+  }
+);
+
+test('a timed-out health pool checkout is returned without ever issuing a late query', async () => {
+  const waiting = Promise.withResolvers<unknown>();
+  const late = { query: mock(async () => ({ rows: [{}] })), release: mock(() => {}) };
+  const pool = { connect: mock(() => waiting.promise), query: mock(() => waiting.promise) };
+  const adapter = Object.assign(Object.create(PostgresAdapter.prototype), {
+    pool
+  }) as PostgresAdapter;
+  const control = new AbortController();
+  const pending = adapter.healthCheck(control.signal);
+  control.abort();
+  try {
+    expect(await Promise.race([pending, Bun.sleep(100).then(() => 'stalled')])).toBe(false);
+  } finally {
+    waiting.resolve(late);
+  }
+  await Promise.resolve();
+  expect(late.query).not.toHaveBeenCalled();
+  expect(late.release).toHaveBeenCalledTimes(1);
 });

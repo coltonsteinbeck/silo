@@ -283,20 +283,21 @@ function evaluatePolicy(
   return { allowed: true, reason: 'policy_pass' };
 }
 
-async function checkSafeBrowsing(url: string, apiKey: string, timeoutMs: number): Promise<boolean> {
-  if (!apiKey) {
-    return false;
-  }
+async function checkSafeBrowsing(
+  url: string,
+  apiKey: string,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<boolean | null> {
+  if (!apiKey) return null;
 
-  const controller = new globalThis.AbortController();
-  const timeout = setTimeout(() => controller.abort(), Math.min(timeoutMs, 1500));
-
+  const deadline = AbortSignal.timeout(Math.min(timeoutMs, 1500));
   try {
     const response = await fetch(
       `https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${encodeURIComponent(apiKey)}`,
       {
         method: 'POST',
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
         headers: {
           'Content-Type': 'application/json'
         },
@@ -321,21 +322,35 @@ async function checkSafeBrowsing(url: string, apiKey: string, timeoutMs: number)
     );
 
     if (!response.ok) {
-      return false;
+      await response.body?.cancel();
+      return null;
     }
 
-    const data = (await response.json()) as { matches?: unknown[] };
+    const data = JSON.parse((await readBoundedResponseBody(response, 32768)).toString('utf8')) as {
+      matches?: unknown[];
+    };
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      Array.isArray(data) ||
+      (data.matches === undefined && Object.keys(data).length !== 0) ||
+      (data.matches !== undefined && !Array.isArray(data.matches))
+    )
+      return null;
     return Array.isArray(data.matches) && data.matches.length > 0;
   } catch {
-    return false;
-  } finally {
-    clearTimeout(timeout);
+    return null;
   }
 }
 
 export async function screenExternalUrl(
   url: string,
-  options: { policy?: UrlPolicyOptions; timeoutMs?: number } = {}
+  options: {
+    policy?: UrlPolicyOptions;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    requireSafeBrowsingVerdict?: boolean;
+  } = {}
 ): Promise<{ allowed: boolean; reason: string; domain: string }> {
   const policy = buildEffectivePolicy(options.policy);
   const timeoutMs = options.timeoutMs ?? 2500;
@@ -362,12 +377,15 @@ export async function screenExternalUrl(
     return { allowed: false, reason: 'suspicious_url_target', domain };
   }
 
-  if (policy.safeBrowsingApiKey) {
+  if (policy.safeBrowsingApiKey || options.requireSafeBrowsingVerdict) {
     const malicious = await checkSafeBrowsing(
       parsed.toString(),
       policy.safeBrowsingApiKey,
-      timeoutMs
+      timeoutMs,
+      options.signal
     );
+    if (malicious === null && options.requireSafeBrowsingVerdict)
+      return { allowed: false, reason: 'safe_browsing_unavailable', domain };
     if (malicious) {
       return { allowed: false, reason: 'safe_browsing_match', domain };
     }
@@ -496,53 +514,9 @@ async function fetchUrlItem(
     const raw = (await readBoundedResponseBody(response, 1_000_000)).toString('utf8');
     const trimmedRaw = raw.slice(0, Math.max(300, maxCharsPerUrl * 2));
 
-    if (contentType.includes('text/html')) {
-      const parsedHtml = htmlToText(trimmedRaw);
-      const excerpt = sanitizeExcerpt(parsedHtml.text.slice(0, maxCharsPerUrl));
-      if (!excerpt) {
-        await emitSecurityEvent(
-          {
-            url,
-            domain: screening.domain,
-            action: 'skipped',
-            reason: 'empty_excerpt'
-          },
-          onSecurityEvent
-        );
-        return null;
-      }
-
-      if (hasPromptInjectionPattern(excerpt)) {
-        await emitSecurityEvent(
-          {
-            url,
-            domain: screening.domain,
-            action: 'blocked',
-            reason: 'prompt_injection_excerpt'
-          },
-          onSecurityEvent
-        );
-        return null;
-      }
-
-      await emitSecurityEvent(
-        {
-          url,
-          domain: screening.domain,
-          action: 'allowed',
-          reason: 'context_extracted'
-        },
-        onSecurityEvent
-      );
-
-      return {
-        url,
-        title: parsedHtml.title,
-        excerpt
-      };
-    }
-
-    const excerpt = sanitizeExcerpt(collapseWhitespace(trimmedRaw).slice(0, maxCharsPerUrl));
+    const html = contentType.includes('text/html') ? htmlToText(trimmedRaw) : null;
+    const text = html?.text ?? collapseWhitespace(trimmedRaw);
+    const excerpt = sanitizeExcerpt(text.slice(0, maxCharsPerUrl));
     if (!excerpt) {
       await emitSecurityEvent(
         {
@@ -581,7 +555,7 @@ async function fetchUrlItem(
 
     return {
       url,
-      title: null,
+      title: html?.title && excerpt.includes(html.title) ? html.title : null,
       excerpt
     };
   } catch {
@@ -634,9 +608,6 @@ export async function fetchUrlContextBlock(
 
   items.forEach((item, index) => {
     lines.push(`- URL ${index + 1}: ${item.url}`);
-    if (item.title) {
-      lines.push(`  title: ${item.title}`);
-    }
     lines.push(`  excerpt: ${JSON.stringify(item.excerpt)}`);
   });
 

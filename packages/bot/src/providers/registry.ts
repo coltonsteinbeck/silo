@@ -13,6 +13,7 @@ import { XAIProvider } from './xai';
 import { withLangfuseSpan } from '../telemetry/langfuse-client';
 import { OpenAIEmbeddingsProvider } from './openai-embeddings';
 import { createTimedAbortSignal, throwIfDispatchExpired } from '../runtime/abort-signals';
+import { assessProviderUsage, quotaOutputTokens } from './usage';
 
 export class ProviderRegistry {
   private textProviders: TextProvider[] = [];
@@ -134,6 +135,29 @@ export class ProviderRegistry {
               },
               async generation => {
                 const reservedAmount = params.maxTokens || 400;
+                let dispatchedBudget = reservedAmount;
+                const dispatch = async (maxOutputTokens?: number) => {
+                  dispatchedBudget = maxOutputTokens ?? reservedAmount;
+                  const response = await target.generateText(messages, {
+                    ...params,
+                    maxTokens: maxOutputTokens
+                  });
+                  dispatchedBudget = Math.min(
+                    dispatchedBudget,
+                    response.effectiveOutputTokenLimit ?? dispatchedBudget
+                  );
+                  return {
+                    ...response,
+                    ...assessProviderUsage(response.usage, {
+                      provider: target.name,
+                      model: response.model,
+                      maxOutputTokens:
+                        maxOutputTokens === undefined
+                          ? response.effectiveOutputTokenLimit
+                          : dispatchedBudget
+                    })
+                  };
+                };
                 const reserved = quota
                   ? await quota.middleware.executeReserved({
                       ...quota,
@@ -141,15 +165,16 @@ export class ProviderRegistry {
                       requestedAmount: reservedAmount,
                       signal: params.signal,
                       beforeAttempt: () => params.signal?.throwIfAborted(),
-                      execute: () =>
-                        target.generateText(messages, { ...params, maxTokens: reservedAmount }),
-                      getActualAmount: value => value.usage?.completionTokens ?? reservedAmount
+                      execute: dispatch,
+                      // Reserve the dispatched ceiling when an exact debit cannot be established.
+                      getActualAmount: value =>
+                        Math.max(1, quotaOutputTokens(value.usage) ?? dispatchedBudget)
                     })
                   : undefined;
                 if (reserved && !reserved.allowed) throw new Error('Text quota reservation denied');
                 const response = reserved?.allowed
                   ? reserved.value
-                  : await target.generateText(messages, params);
+                  : await dispatch(params.maxTokens);
                 params.signal?.throwIfAborted();
                 generation?.update({
                   metadata: {
@@ -158,10 +183,11 @@ export class ProviderRegistry {
                     returnedModel: response.model,
                     workload,
                     attempt: index,
-                    usageKnown: Boolean(response.usage)
+                    usageKnown: Boolean(response.usage),
+                    usageAnomaly: response.usageAnomaly
                   }
                 });
-                return response;
+                return { ...response, provider: target.name, requestedModel: params.model };
               }
             );
           };

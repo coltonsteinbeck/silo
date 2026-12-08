@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { logger } from '@silo/core';
 import type { TraceMetadata, TraceMetadataValue } from './langfuse-client';
 
+const ephemeralHashSalt = crypto.randomBytes(32).toString('hex');
 const LOCAL_HASH_SALT_FALLBACK = 'silo-local-langfuse-salt';
 
 export type SiloMessageType =
@@ -299,7 +300,7 @@ function resolveHashSalt(): string {
     logger.warn(
       isLocalDevelopmentEnvironment()
         ? 'LANGFUSE_USER_HASH_SALT is not set; using a local development fallback for Discord user hashing.'
-        : 'LANGFUSE_USER_HASH_SALT is not set; using a deterministic fallback for Discord user hashing. Configure the salt to keep hashes stable and private.'
+        : 'LANGFUSE_USER_HASH_SALT is not set; using a temporary random salt. Configure the salt for stable Discord user hashes.'
     );
   }
 
@@ -307,7 +308,7 @@ function resolveHashSalt(): string {
     return LOCAL_HASH_SALT_FALLBACK;
   }
 
-  return `silo:${metadataDefaults.release || normalizeOptionalString(process.env.LANGFUSE_RELEASE) || metadataDefaults.hostName || normalizeOptionalString(process.env.HOST_NAME) || 'missing-langfuse-salt'}`;
+  return ephemeralHashSalt;
 }
 
 function addMetadataField(

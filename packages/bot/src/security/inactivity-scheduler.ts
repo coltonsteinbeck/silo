@@ -392,7 +392,7 @@ class InactivityScheduler {
 
     for (const guild of guilds) {
       try {
-        await this.query(`SELECT delete_guild_data($1)`, [guild.guild_id]);
+        if (!(await guildManager.deleteGuildDataIfDue(guild.guild_id))) continue;
         deleted++;
         logger.info(
           `Deleted data for guild ${guild.guild_name} (deactivated: ${guild.deactivated_at})`
@@ -435,8 +435,8 @@ class InactivityScheduler {
 
       for (const user of users) {
         try {
-          await this.sendQuotaResetNotification(user.guild_id, user.user_id, user.channel_id);
-          sent++;
+          if (await this.sendQuotaResetNotification(user.guild_id, user.user_id)) sent++;
+          else failed++;
 
           // Clear the notification record
           await this.query(
@@ -444,7 +444,7 @@ class InactivityScheduler {
             [user.guild_id, user.user_id]
           );
 
-          logger.debug('Quota reset notification sent', {
+          logger.debug('Quota reset notification processed', {
             guildId: user.guild_id,
             userId: user.user_id
           });
@@ -468,24 +468,13 @@ class InactivityScheduler {
    * Send a quota reset notification to a specific user
    * Message is only visible to the target user (ephemeral-style)
    */
-  private async sendQuotaResetNotification(
-    guildId: string,
-    userId: string,
-    channelId: string
-  ): Promise<boolean> {
+  private async sendQuotaResetNotification(guildId: string, userId: string): Promise<boolean> {
     if (!this.client) {
       throw new Error('Discord client not available');
     }
 
     try {
       const guild = await this.client.guilds.fetch(guildId);
-      const channel = await guild.channels.fetch(channelId);
-
-      if (!channel || !channel.isTextBased()) {
-        logger.warn(`Channel ${channelId} not found or not text-based`);
-        return false;
-      }
-
       // Get user's role tier and quotas for the message
       const member = await guild.members.fetch(userId);
       const tier = this.getUserTierFromMember(member);
@@ -515,16 +504,7 @@ class InactivityScheduler {
         .setFooter({ text: 'Resets daily at midnight ET' })
         .setTimestamp();
 
-      // Send message that only pings the specific user
-      // The allowedMentions ensures only this user sees the notification
-      if ('send' in channel) {
-        await channel.send({
-          content: `<@${userId}>`,
-          embeds: [embed],
-          allowedMentions: { users: [userId] }
-        });
-      }
-
+      await member.send({ embeds: [embed], allowedMentions: { parse: [] } });
       return true;
     } catch (error) {
       logger.error(`Error sending quota reset notification to ${userId}:`, error);
