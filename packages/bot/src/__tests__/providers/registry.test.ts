@@ -474,6 +474,79 @@ describe('bounded text availability fallback', () => {
       { status: 'committed', reservedAmount: 200, actualAmount: 20 }
     ]);
   });
+
+  test('bounds an impossible fallback quota debit and retains raw counters', async () => {
+    const { registry, fallback } = setup(Object.assign(new Error('Unavailable'), { status: 503 }));
+    fallback.mockResolvedValueOnce({
+      content: 'Available answer',
+      usage: { promptTokens: 10, completionTokens: 10_000, totalTokens: 10_010 },
+      model: 'fallback'
+    });
+    const { context, rows } = quotaContext(700);
+    const route = registry.getTextRoute('routine', undefined, context);
+    const result = await route.provider.generateText([], { maxTokens: 400 });
+    expect(result.usage).toBeUndefined();
+    expect(result).toMatchObject({
+      usageAnomaly: {
+        reason: 'output_limit_exceeded',
+        maxOutputTokens: 200,
+        reportedUsage: { promptTokens: 10, completionTokens: 10_000, totalTokens: 10_010 }
+      }
+    });
+    expect([...rows.values()].map(row => row.actualAmount)).toEqual([null, 200]);
+    const second = await route.provider.generateText([], { maxTokens: 50 });
+    expect(second.usage?.completionTokens).toBe(20);
+  });
+
+  test.each([
+    [99, 99, undefined],
+    [100, 100, undefined],
+    [-1, 100, 'invalid_counters'],
+    [1.5, 100, 'invalid_counters'],
+    [2_147_483_648, 100, 'invalid_counters'],
+    [undefined, 100, undefined]
+  ] as const)(
+    'settles bounded response usage %s safely',
+    async (completionTokens, debit, reason) => {
+      const { registry } = setup();
+      registry.getTextProvider('openai').generateText = async () => ({
+        content: 'Answer',
+        model: 'primary',
+        usage:
+          completionTokens === undefined
+            ? undefined
+            : {
+                promptTokens: 10,
+                completionTokens,
+                totalTokens: 10 + completionTokens
+              }
+      });
+      const { context, rows } = quotaContext();
+      const route = registry.getTextRoute('routine', undefined, context);
+      const result = await route.provider.generateText([], { maxTokens: 100 });
+      expect([...rows.values()].map(row => row.actualAmount)).toEqual([debit]);
+      expect(result.usageAnomaly?.reason).toBe(reason);
+      expect(result.usage?.completionTokens).toBe(reason ? undefined : completionTokens);
+    }
+  );
+
+  test.each([false, true])('uses a lower wire budget for uncertain usage (%s)', async reported => {
+    const { registry } = setup();
+    registry.getTextProvider('openai').generateText = async () => ({
+      content: 'Answer',
+      model: 'primary',
+      effectiveOutputTokenLimit: 50,
+      usage: reported ? { promptTokens: 10, completionTokens: 80, totalTokens: 90 } : undefined
+    });
+    const { context, rows } = quotaContext();
+    const result = await registry
+      .getTextRoute('routine', undefined, context)
+      .provider.generateText([], {
+        maxTokens: 100
+      });
+    expect(result.usage).toBeUndefined();
+    expect([...rows.values()].map(row => row.actualAmount)).toEqual([50]);
+  });
   test('retains ambiguous primary quota and denies an unaffordable fallback', async () => {
     const { registry, primary, fallback } = setup(
       Object.assign(new Error('Unavailable'), { status: 503 })

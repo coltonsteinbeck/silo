@@ -886,6 +886,49 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('retains usage anomaly evidence without pricing or aggregating its raw counters', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const store = new AdminAdapter(client as unknown as Pool);
+    const guildId = randomUUID();
+    const reportedUsage = { promptTokens: 1000, completionTokens: 10_000, totalTokens: 11_000 };
+    const usageAnomaly = { reason: 'output_limit_exceeded', maxOutputTokens: 1000, reportedUsage };
+    try {
+      await client.query('BEGIN');
+      await store.logEvent({
+        guildId,
+        userId: randomUUID(),
+        eventType: 'message_response',
+        provider: 'openai',
+        model: defaultModels.openai.text,
+        inputTokens: reportedUsage.promptTokens,
+        outputTokens: reportedUsage.completionTokens,
+        tokensUsed: reportedUsage.totalTokens,
+        success: true,
+        metadata: { usageAnomaly }
+      });
+      const events = await store.getAnalytics(guildId, new Date(Date.now() - 60_000));
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        metadata: { usageAnomaly },
+        inputTokens: 0,
+        outputTokens: 0,
+        tokensUsed: 0
+      });
+      expect(events[0]?.estimatedCostUsd).toBeUndefined();
+      expect(await store.getGuildCostAggregate(guildId)).toMatchObject({
+        totalCost: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        unknownCostEvents: 1
+      });
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
   test('reapplies the voice recovery migration only for a matching function', async () => {
     const pool = await openPool();
     const client = await pool.connect();

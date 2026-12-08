@@ -1,3 +1,4 @@
+import { SnowflakeUtil } from 'discord.js';
 import { escapeIdentifier, Pool, PoolClient, type Client, type ClientConfig } from 'pg';
 import { readFileSync, readdirSync, existsSync, statSync } from 'fs';
 import { dirname, join, resolve } from 'path';
@@ -12,6 +13,11 @@ import {
   PromptContextResult,
   logger
 } from '@silo/core';
+
+function discordSourceCreatedAt(messageId?: string | null): Date | null {
+  if (!messageId) return new Date();
+  return /^\d{1,20}$/.test(messageId) ? new Date(SnowflakeUtil.timestampFrom(messageId)) : null;
+}
 
 const QUOTA_SKIP_LOCKED = '20261130220500_skip_locked_quota_reservations.sql';
 const QUOTA_GRANTORS = '20261130221000_record_voice_provider_quota_grantors.sql';
@@ -828,12 +834,38 @@ export class PostgresAdapter implements DatabaseAdapter {
     logger.info('Database disconnected');
   }
 
-  async healthCheck(): Promise<boolean> {
+  async healthCheck(shutdown?: AbortSignal): Promise<boolean> {
+    const timeout = AbortSignal.timeout(2_000);
+    const signal = shutdown ? AbortSignal.any([shutdown, timeout]) : timeout;
+    if (signal.aborted) return false;
+
+    const expired = Promise.withResolvers<never>();
+    const onAbort = () => expired.reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    let client: PoolClient | undefined;
+    let reusable = false;
     try {
-      const result = await this.pool.query('SELECT 1');
+      const checkout = this.pool.connect();
+      try {
+        client = await Promise.race([checkout, expired.promise]);
+      } catch {
+        // pg cannot cancel a queued checkout. Return it unused if it arrives after the deadline.
+        void checkout.then(
+          late => late.release(),
+          () => {}
+        );
+        return false;
+      }
+      signal.throwIfAborted();
+      const result = await Promise.race([client.query('SELECT 1'), expired.promise]);
+      reusable = true;
       return result.rows.length > 0;
     } catch {
       return false;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      // Discard an active query's socket instead of returning a stalled client to the pool.
+      client?.release(!reusable);
     }
   }
 
@@ -1128,9 +1160,14 @@ export class PostgresAdapter implements DatabaseAdapter {
     return result.rowCount === 1;
   }
 
-  async cleanupAssistantMessageIngress(): Promise<void> {
+  async cleanupAssistantMessageIngress(guildId?: string): Promise<void> {
     await this.pool.query(
-      "DELETE FROM assistant_message_ingress WHERE created_at < NOW() - INTERVAL '90 days'"
+      `WITH expired_deletions AS (
+        DELETE FROM app_private.conversation_message_deletions
+        WHERE ($1::text IS NULL OR guild_id = $1) AND deleted_at < clock_timestamp() - INTERVAL '24 hours'
+       ) DELETE FROM assistant_message_ingress
+         WHERE ($1::text IS NULL OR guild_id = $1) AND created_at < NOW() - INTERVAL '90 days'`,
+      [guildId ?? null]
     );
   }
 
@@ -1433,12 +1470,11 @@ export class PostgresAdapter implements DatabaseAdapter {
     channelId: string,
     ids: string[]
   ): Promise<void> {
-    await this.pool.query(
-      `DELETE FROM conversation_messages WHERE guild_id = $1 AND channel_id = $2
-       AND (discord_message_id = ANY($3::text[]) OR turn_id IN
-         (SELECT turn_id FROM conversation_messages WHERE guild_id = $1 AND channel_id = $2 AND discord_message_id = ANY($3::text[])))`,
-      [guildId, channelId, ids]
-    );
+    await this.pool.query('SELECT app_private.forget_conversation_messages($1,$2,$3::text[])', [
+      guildId,
+      channelId,
+      ids
+    ]);
   }
 
   async getPromptContext(query: PromptContextQuery): Promise<PromptContextResult> {
@@ -1727,7 +1763,8 @@ export class PostgresAdapter implements DatabaseAdapter {
          referenced_content,
          image_summary
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+       WHERE app_private.conversation_write_allowed($1,$2,ARRAY[$4,$8]::text[],$12)
        RETURNING *`,
       [
         message.guildId,
@@ -1740,11 +1777,13 @@ export class PostgresAdapter implements DatabaseAdapter {
         message.replyToMessageId ?? null,
         message.replyToUserId ?? null,
         message.referencedContent ?? null,
-        message.imageSummary ?? null
+        message.imageSummary ?? null,
+        discordSourceCreatedAt(message.discordMessageId)
       ]
     );
 
     const row = result.rows[0] as ConversationMessageRow;
+    if (!row) throw new Error('Conversation source expired or deleted');
     return this.mapConversationMessageRow(row);
   }
 
@@ -1779,6 +1818,21 @@ export class PostgresAdapter implements DatabaseAdapter {
     try {
       await client.query('BEGIN');
       transactionStarted = true;
+      const admission = await client.query<{ allowed: boolean }>(
+        'SELECT app_private.conversation_write_allowed($1,$2,$3::text[],$4) AS allowed',
+        [
+          turn.userMessage.guildId,
+          turn.userMessage.channelId,
+          rows
+            .flatMap(message => [message.discordMessageId, message.replyToMessageId])
+            .filter(Boolean),
+          turn.sourceCreatedAt ?? discordSourceCreatedAt(turn.userMessage.discordMessageId)
+        ]
+      );
+      if (admission.rows[0]?.allowed !== true) {
+        await client.query('COMMIT');
+        return [];
+      }
       const stored: ConversationMessageRow[] = [];
 
       for (const message of rows) {

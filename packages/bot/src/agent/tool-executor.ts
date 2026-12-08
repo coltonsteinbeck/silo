@@ -10,6 +10,10 @@ import {
   WebSearchResponse
 } from '@silo/core';
 import { ProviderRegistry } from '../providers/registry';
+import {
+  moderateCommandPrompt,
+  type PromptModerationGuard
+} from '../security/command-prompt-moderation';
 import { sanitizeDiscordMassMentions } from '../security/output-sanitizer';
 import { ImageModelRejectedBeforeGenerationError } from '../providers/image-rejection';
 import type { AgentToolRequest, AgentToolResult } from './types';
@@ -26,6 +30,9 @@ export interface AgentMediaResult {
 export interface AgentToolExecutionContext {
   registry: ProviderRegistry;
   preferredProviderName: string;
+  guildId: string | null;
+  userId: string;
+  promptGuard?: PromptModerationGuard;
   onImageUsage?: (event: {
     provider: string;
     model?: string;
@@ -241,9 +248,43 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
   return async request => {
     context.signal?.throwIfAborted();
     const quota = context.quota;
-    if (!quota || (request.name !== 'image_generation' && request.name !== 'video_generation')) {
+    if (request.name !== 'image_generation' && request.name !== 'video_generation') {
       return execute(request);
     }
+    if (!context.guildId) {
+      return {
+        name: request.name,
+        status: 'error',
+        message: 'Media generation requires a guild context for prompt safety checks.'
+      };
+    }
+    try {
+      const decision = await (context.promptGuard ?? moderateCommandPrompt)({
+        prompt: stringInput(request.input?.prompt, ''),
+        guildId: context.guildId,
+        userId: context.userId,
+        command: request.name === 'image_generation' ? 'draw' : 'video',
+        phase: 'generate',
+        signal: context.signal
+      });
+      context.signal?.throwIfAborted();
+      if (decision.allowed !== true || !decision.processedPrompt?.trim()) {
+        return {
+          name: request.name,
+          status: 'error',
+          message: 'Media prompt blocked by safety checks.'
+        };
+      }
+      request = { ...request, input: { ...request.input, prompt: decision.processedPrompt } };
+    } catch {
+      context.signal?.throwIfAborted();
+      return {
+        name: request.name,
+        status: 'error',
+        message: 'Media prompt moderation unavailable.'
+      };
+    }
+    if (!quota) return execute(request);
     if (!quota.member) {
       return {
         name: request.name,

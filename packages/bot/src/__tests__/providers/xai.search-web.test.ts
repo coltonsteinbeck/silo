@@ -20,7 +20,13 @@ test('keeps the xAI image model reported on the response envelope', async () => 
   );
   globalThis.fetch = fetchResponse as unknown as typeof fetch;
   try {
-    const image = await new XAIProvider('test').generateImage('scene', {
+    const image = await new XAIProvider(
+      'test',
+      undefined,
+      undefined,
+      undefined,
+      'https://configured.example/v1'
+    ).generateImage('scene', {
       model: 'grok-imagine-image'
     });
     expect(JSON.parse(String(fetchResponse.mock.calls[0]?.[1]?.body)).model).toBe(
@@ -51,7 +57,13 @@ describe('XAIProvider.searchWeb', () => {
         );
       }) as unknown as typeof fetch;
       try {
-        const provider = new XAIProvider('test');
+        const provider = new XAIProvider(
+          'test',
+          undefined,
+          undefined,
+          undefined,
+          'https://configured.example/v1'
+        );
         if (kind === 'image') await provider.generateImage('scene', { signal: caller.signal });
         else await provider.searchWeb('query', { signal: caller.signal });
         expect(timeout).toHaveBeenCalledWith(kind === 'image' ? 180_000 : 30_000);
@@ -73,6 +85,31 @@ describe('XAIProvider.searchWeb', () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+  });
+
+  test.each([true, false])(
+    'bounds successful metadata with and without a declared size (%s)',
+    async declared => {
+      const content = JSON.stringify({ output_text: 'a'.repeat(2 * 1024 * 1024) });
+      globalThis.fetch = mock(
+        async () =>
+          new Response(content, {
+            headers: declared ? { 'content-length': String(content.length) } : {}
+          })
+      ) as unknown as typeof fetch;
+      await expect(new XAIProvider('fixture').searchWeb('test')).rejects.toThrow(/size limit/);
+    }
+  );
+
+  test('oversized error details retain the HTTP status without parsing the body', async () => {
+    globalThis.fetch = mock(
+      async () =>
+        new Response(JSON.stringify({ message: 'moderation' + ' '.repeat(65536) }), { status: 400 })
+    ) as unknown as typeof fetch;
+    await expect(new XAIProvider('fixture').searchWeb('test')).rejects.toMatchObject({
+      status: 400,
+      message: 'xAI API error (400)'
+    });
   });
 
   test('uses only documented web_search tools and maps usage from output_text', async () => {

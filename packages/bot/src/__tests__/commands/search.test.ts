@@ -205,6 +205,24 @@ test('records the reported search snapshot separately from the requested model',
   );
 });
 
+test('an impossible first search report cannot overcharge the bounded fallback', async () => {
+  const fixture = setup();
+  fixture.primary.searchWeb.mockResolvedValueOnce({
+    ...answer,
+    citations: [],
+    usage: { promptTokens: 10, completionTokens: 10_000, totalTokens: 10_010 }
+  });
+  await fixture.run();
+  expect(fixture.charged()).toBe(1200 + answer.usage.completionTokens);
+  expect(fixture.logUsage.mock.calls[0]?.[0]).toMatchObject({
+    outputTokens: undefined,
+    metadata: {
+      usageAnomaly: { reason: 'output_limit_exceeded', reportedUsage: { completionTokens: 10_000 } }
+    }
+  });
+  expect(fixture.interaction.followUp).toHaveBeenCalledTimes(1);
+});
+
 test('publishes one sourced, mention-safe response only after exact final-content safety', async () => {
   const f = setup();
   f.primary.searchWeb.mockResolvedValue({ ...answer, content: '@everyone A factual answer.' });
@@ -344,7 +362,7 @@ test('a transient error allows exactly one configured fallback and reserves unce
   await f.run();
   expect(f.primary.searchWeb).toHaveBeenCalledTimes(1);
   expect(f.fallback.searchWeb).toHaveBeenCalledTimes(1);
-  expect(Number.isNaN(f.charged())).toBe(true);
+  expect(f.charged()).toBe(1200 + answer.usage.completionTokens);
   expect(f.interaction.followUp).toHaveBeenCalledTimes(1);
 });
 

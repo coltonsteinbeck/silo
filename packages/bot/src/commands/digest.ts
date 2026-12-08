@@ -4,6 +4,8 @@ import { toLangfuseUsage } from '../telemetry/langfuse-usage';
 import {
   ChatInputCommandInteraction,
   GuildMember,
+  type Guild,
+  type TextChannel,
   SlashCommandBuilder,
   EmbedBuilder,
   ChannelType,
@@ -20,6 +22,28 @@ import {
   detectDeterministicIllicitContent
 } from '../security/content-sanitizer';
 import type { QuotaMiddleware } from '../middleware/quota';
+
+async function readableDigestChannels(
+  guild: Guild,
+  userId: string
+): Promise<Map<string, TextChannel>> {
+  const [channels, member] = await Promise.all([
+    guild.channels.fetch(),
+    guild.members.fetch({ user: userId, force: true }),
+    guild.roles.fetch()
+  ]);
+  const readable = new Map<string, TextChannel>();
+  for (const channel of channels.values()) {
+    if (
+      channel?.type === ChannelType.GuildText &&
+      channel
+        .permissionsFor(member)
+        ?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])
+    )
+      readable.set(channel.id, channel);
+  }
+  return readable;
+}
 
 export class DigestCommand implements Command {
   private readonly historyLimiter = new RateLimiter(2);
@@ -98,7 +122,12 @@ export class DigestCommand implements Command {
     }
 
     // Collect messages from all text channels
-    const channels = interaction.guild.channels.cache.filter(c => c.type === ChannelType.GuildText);
+    const guild = interaction.guild;
+    const refresh = () =>
+      readableDigestChannels(guild, interaction.user.id).catch(
+        () => new Map<string, TextChannel>()
+      );
+    const channels = await refresh();
 
     let totalMessages = 0;
     const messagesByUser = new Map<string, number>();
@@ -106,23 +135,20 @@ export class DigestCommand implements Command {
     const allMessages: string[] = [];
     const sampleCountByAuthor = new Map<string, number>();
     const sourceChannelIds = new Set<string>();
-    const canRead = (channelId: string) =>
-      channels
-        .get(channelId)
-        ?.permissionsFor(interaction.user)
-        ?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory]) === true;
+    const sourcesRemainReadable = async () => {
+      const current = await refresh();
+      return [...sourceChannelIds].every(id => current.has(id));
+    };
 
     let channelRequests = 0;
     for (const [, channel] of channels) {
       signal.throwIfAborted();
-      if (!channel.isTextBased() || !canRead(channel.id)) continue;
 
       if (channelRequests >= 10) break;
       channelRequests++;
       try {
         const messages = await channel.messages.fetch({ limit: 100 });
         signal.throwIfAborted();
-        if (!canRead(channel.id)) continue;
         const recentMessages = messages.filter(m => m.createdAt > since && !m.author.bot);
 
         for (const [, msg] of recentMessages) {
@@ -156,7 +182,7 @@ export class DigestCommand implements Command {
       return;
     }
 
-    if ([...sourceChannelIds].some(channelId => !canRead(channelId))) {
+    if (!(await sourcesRemainReadable())) {
       await interaction.editReply(
         'Channel access changed while preparing the digest. Please try again.'
       );
@@ -317,7 +343,7 @@ Keep it under 300 words and conversational.`
 
       if (topChannels.length > 0) {
         const channelList = topChannels.map(([channelId, count]) => {
-          const channel = interaction.guild!.channels.cache.get(channelId);
+          const channel = channels.get(channelId);
           return `${channel?.name || 'Unknown'}: ${count}`;
         });
         embed.addFields({
@@ -328,7 +354,7 @@ Keep it under 300 words and conversational.`
       }
     }
 
-    if ([...sourceChannelIds].some(channelId => !canRead(channelId))) {
+    if (!(await sourcesRemainReadable())) {
       await interaction.editReply(
         'Channel access changed while preparing the digest. Please try again.'
       );

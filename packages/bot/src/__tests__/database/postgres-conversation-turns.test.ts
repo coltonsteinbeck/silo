@@ -53,6 +53,7 @@ function conversationRow(overrides: Partial<ConversationRow> = {}): Conversation
 
 function conversationTurn(overrides: Partial<ConversationTurn> = {}): ConversationTurn {
   return {
+    sourceCreatedAt: new Date(),
     turnId: '00000000-0000-4000-8000-000000000010',
     requesterUserId: 'requester-1',
     promptEligible: true,
@@ -339,6 +340,8 @@ describe('PostgresAdapter storeConversationTurn', () => {
     const client = {
       query: mock(async (sql: string, params?: unknown[]) => {
         calls.push({ sql, params });
+        if (sql.includes('conversation_write_allowed'))
+          return { rows: [{ allowed: true }], rowCount: 1 };
         if (!sql.includes('INSERT INTO conversation_messages')) {
           return { rows: [], rowCount: 0 };
         }
@@ -371,6 +374,7 @@ describe('PostgresAdapter storeConversationTurn', () => {
 
     expect(calls.map(call => call.sql.trim().split(/\s+/)[0])).toEqual([
       'BEGIN',
+      'SELECT',
       'INSERT',
       'INSERT',
       'COMMIT'
@@ -387,6 +391,8 @@ describe('PostgresAdapter storeConversationTurn', () => {
     let insertCount = 0;
     const client = {
       query: mock(async (sql: string) => {
+        if (sql.includes('conversation_write_allowed'))
+          return { rows: [{ allowed: true }], rowCount: 1 };
         if (sql.includes('INSERT INTO conversation_messages')) {
           insertCount += 1;
           if (insertCount === 2) {

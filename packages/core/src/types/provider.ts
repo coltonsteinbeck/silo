@@ -19,17 +19,28 @@ export interface TextGenerationOptions {
 export type TextGenerationFinishReason =
   'stop' | 'length' | 'content_filter' | 'tool_calls' | 'other';
 
-export interface TextGenerationResponse {
-  content: string;
-  usage?: {
-    promptTokens: number;
-    completionTokens: number;
-    totalTokens: number;
-    reasoningTokens?: number; // For models with extended thinking (OpenAI GPT-5.4+)
-    cacheCreationTokens?: number; // Tokens written to cache
-    cacheReadTokens?: number; // Tokens read from cache
+export interface ProviderTokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  reasoningTokens?: number;
+  cacheCreationTokens?: number;
+  cacheReadTokens?: number;
+}
+
+export interface ProviderUsageReport {
+  usage?: ProviderTokenUsage;
+  usageAnomaly?: {
+    reason: 'invalid_counters' | 'output_limit_exceeded';
+    maxOutputTokens?: number;
+    reportedUsage: Partial<Record<keyof ProviderTokenUsage, number | string>>;
   };
+}
+
+export interface TextGenerationResponse extends ProviderUsageReport {
+  content: string;
   model: string;
+  effectiveOutputTokenLimit?: number;
   provider?: string;
   requestedModel?: string;
   finishReason?: TextGenerationFinishReason;
@@ -79,6 +90,7 @@ export interface VideoGenerationResponse {
 }
 
 export interface ImageAnalysisOptions {
+  signal?: AbortSignal;
   model?: string;
   maxTokens?: number;
 }
@@ -91,13 +103,8 @@ export interface ProviderCapabilities {
   videoGeneration?: boolean;
 }
 
-export interface ImageAnalysisResponse {
+export interface ImageAnalysisResponse extends ProviderUsageReport {
   content: string;
-  usage?: {
-    promptTokens: number;
-    completionTokens: number;
-    totalTokens: number;
-  };
 }
 
 export interface WebSearchCitation {
@@ -113,14 +120,13 @@ export interface WebSearchOptions {
   maxResults?: number;
 }
 
-export interface WebSearchResponse {
+export interface WebSearchResponse extends ProviderUsageReport {
   refused?: boolean;
   searchCalls?: number;
   content: string;
   citations: WebSearchCitation[];
   model?: string;
   requestedModel?: string;
-  usage?: TextGenerationResponse['usage'];
 }
 
 export interface BaseProvider {
@@ -142,6 +148,12 @@ export interface ImageProvider extends BaseProvider {
     prompt: string,
     options?: ImageGenerationOptions
   ): Promise<() => Promise<ImageGenerationResponse>>;
+  /** Prepare an approved input before a billable vision request is marked attempted. */
+  prepareImageAnalysis?(
+    imageUrl: string,
+    prompt: string,
+    options?: ImageAnalysisOptions
+  ): Promise<() => Promise<ImageAnalysisResponse>>;
   analyzeImage?(
     imageUrl: string,
     prompt: string,

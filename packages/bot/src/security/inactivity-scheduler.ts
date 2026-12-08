@@ -392,7 +392,7 @@ class InactivityScheduler {
 
     for (const guild of guilds) {
       try {
-        await this.query(`SELECT delete_guild_data($1)`, [guild.guild_id]);
+        if (!(await guildManager.deleteGuildDataIfDue(guild.guild_id))) continue;
         deleted++;
         logger.info(
           `Deleted data for guild ${guild.guild_name} (deactivated: ${guild.deactivated_at})`

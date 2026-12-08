@@ -8,6 +8,7 @@ import { describe, test, expect, mock, beforeEach, spyOn } from 'bun:test';
 import type { Client } from 'discord.js';
 import type { Pool } from 'pg';
 import { guildManager as productionGuildManager } from '../../security/guild-manager';
+import { deploymentDetector } from '../../security/deployment';
 
 // Mock the deploymentDetector
 const mockDeploymentConfig = {
@@ -173,6 +174,41 @@ describe('GuildManager', () => {
       expect(config.isSelfHosted).toBe(false);
     });
   });
+});
+
+test('passive ingress stays read-only while eligible command ingress can reactivate', async () => {
+  const manager = new (
+    productionGuildManager.constructor as new () => typeof productionGuildManager
+  )();
+  const config = spyOn(deploymentDetector, 'getConfig').mockReturnValue({
+    ...deploymentDetector.getConfig(),
+    isSelfHosted: false,
+    isHosted: true,
+    maxGuilds: 1
+  });
+  const query = mock(async () => ({ rows: [{ active: false, inactive: true }] }));
+  const release = mock(() => {});
+  const transaction = mock(async (sql: string, _values?: unknown[]) => ({
+    rows: [],
+    rowCount: sql.includes('UPDATE guild_registry') ? 1 : 0
+  }));
+  const connect = mock(async () => ({ query: transaction, release }));
+  manager.init({ query, connect } as unknown as Pool, {} as Client);
+  try {
+    expect(await manager.admitsGuild('inactive')).toBe(false);
+    expect(connect).not.toHaveBeenCalled();
+    expect(await manager.admitsGuild('inactive', { reactivateInactive: true })).toBe(true);
+    expect(transaction.mock.calls.map(([sql]) => sql.trim().split(/\s+/, 1)[0])).toEqual([
+      'BEGIN',
+      'SELECT',
+      'UPDATE',
+      'COMMIT'
+    ]);
+    expect(transaction.mock.calls[1]?.[0]).toContain('pg_advisory_xact_lock');
+    expect(release).toHaveBeenCalledTimes(1);
+  } finally {
+    config.mockRestore();
+  }
 });
 
 test.each([false, true])('startup writes only the validated scope (aborted %s)', async aborted => {

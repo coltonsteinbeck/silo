@@ -124,14 +124,41 @@ export async function runDiscordRegression({
     await onInteraction({
       guildId,
       isButton: () => false,
-      get commandName() {
-        throw new Error('waitlisted command reached dispatch');
-      },
-      isChatInputCommand: () => {
-        throw new Error('waitlisted command reached dispatch');
+      type: discord.InteractionType.ApplicationCommand,
+      commandType: discord.ApplicationCommandType.ChatInput,
+      commandName: 'draw',
+      isChatInputCommand: () => true,
+      get options() {
+        throw new Error('waitlisted generation command reached dispatch');
       }
     });
-    assert.equal(admission.mock.calls.length, 2);
+    assert.deepEqual(admission.mock.calls, [[guildId], [guildId, { reactivateInactive: true }]]);
+    const { CommunityMemoryStore } = await import('../../database/community-memory');
+    const consent = spyOn(CommunityMemoryStore.prototype, 'setConsent').mockResolvedValue(
+      undefined
+    );
+    try {
+      for (const enabled of [true, false]) {
+        const replies: Replies = [];
+        await onInteraction({
+          guildId,
+          guild: { id: guildId },
+          inCachedGuild: () => true,
+          user: { id: memberId },
+          isButton: () => false,
+          isChatInputCommand: () => true,
+          isMessageContextMenuCommand: () => false,
+          commandName: 'community-memory',
+          options: { getSubcommand: () => 'consent', getBoolean: () => enabled },
+          deferReply: async (payload: Replies[number]) => replies.push(payload),
+          editReply: async (payload: Replies[number]) => replies.push(payload)
+        });
+        assert.equal(replies.length, enabled ? 0 : 2);
+      }
+      assert.deepEqual(consent.mock.calls, [[guildId, memberId, false]]);
+    } finally {
+      consent.mockRestore();
+    }
     for (const [userId, admin, accepted] of [
       [memberId, false, false],
       [adminId, true, true],

@@ -1,12 +1,24 @@
 import { describe, expect, mock, test } from 'bun:test';
 import { ImageQuotaSettlementPendingError, QuotaMiddleware } from '../../middleware/quota';
 import { ImageModelRejectedBeforeGenerationError } from '../../providers/image-rejection';
-import { createProviderToolExecutor } from '../../agent/tool-executor';
+import {
+  createProviderToolExecutor,
+  type AgentToolExecutionContext
+} from '../../agent/tool-executor';
+
+function fixtureExecutor(context: Omit<AgentToolExecutionContext, 'guildId' | 'userId'>) {
+  return createProviderToolExecutor({
+    guildId: 'guild',
+    userId: 'user',
+    promptGuard: async ({ prompt }) => ({ allowed: true, processedPrompt: prompt }),
+    ...context
+  });
+}
 
 describe('createProviderToolExecutor', () => {
   test('returns the image-credit settlement outcome after the request aborts', async () => {
     const controller = new AbortController();
-    const executor = createProviderToolExecutor({
+    const executor = fixtureExecutor({
       registry: {} as never,
       preferredProviderName: 'openai',
       signal: controller.signal,
@@ -45,7 +57,7 @@ describe('createProviderToolExecutor', () => {
   ])('rejects graph search before looking up or calling providers', async input => {
     const searchWeb = mock(async () => ({ content: 'unused', citations: [] }));
     const getWebSearchProvider = mock(() => ({ searchWeb }));
-    const executor = createProviderToolExecutor({
+    const executor = fixtureExecutor({
       registry: { getWebSearchProvider } as any,
       preferredProviderName: 'openai'
     });
@@ -85,7 +97,7 @@ describe('createProviderToolExecutor', () => {
       getConfiguredVideoModel: mock(() => 'grok-imagine-video')
     } as any;
 
-    const executor = createProviderToolExecutor({
+    const executor = fixtureExecutor({
       registry,
       preferredProviderName: 'openai'
     });
@@ -127,7 +139,7 @@ describe('createProviderToolExecutor', () => {
       getConfiguredVideoModel: mock(() => 'grok-imagine-video')
     } as any;
 
-    const executor = createProviderToolExecutor({
+    const executor = fixtureExecutor({
       registry,
       preferredProviderName: 'openai'
     });
@@ -155,7 +167,7 @@ test('reports image counters from the provider that generated the agent image', 
     model: 'image-snapshot',
     imageUsage: usage
   }));
-  const executor = createProviderToolExecutor({
+  const executor = fixtureExecutor({
     registry: {
       getImageProvider: () => ({
         name: 'openai',
@@ -196,7 +208,7 @@ for (const name of ['image_generation', 'video_generation'] as const) {
       getConfiguredImageModel: () => 'image-model',
       getConfiguredVideoModel: () => 'video-model'
     } as any;
-    const executor = createProviderToolExecutor({
+    const executor = fixtureExecutor({
       registry,
       preferredProviderName: 'xai',
       signal: controller.signal
@@ -221,7 +233,7 @@ for (const name of ['image_generation', 'video_generation'] as const) {
     const getImageProvider = mock(() => {
       throw new Error('must not reach provider');
     });
-    const executor = createProviderToolExecutor({
+    const executor = fixtureExecutor({
       registry: { getImageProvider, getVideoProvider: getImageProvider } as any,
       preferredProviderName: 'xai',
       signal: controller.signal,
@@ -246,7 +258,7 @@ for (const name of ['image_generation', 'video_generation'] as const) {
       moderationPassed: false
     }));
     const provider = { name: 'xai', generateImage: generate, generateVideo: generate };
-    const executor = createProviderToolExecutor({
+    const executor = fixtureExecutor({
       preferredProviderName: 'xai',
       registry: {
         getImageProvider: () => provider,
@@ -324,7 +336,7 @@ for (const name of ['image_generation', 'video_generation'] as const) {
     });
     const provider = { name: 'xai', generateImage: generate, generateVideo: generate };
     const executor = (operationKey: string) =>
-      createProviderToolExecutor({
+      fixtureExecutor({
         preferredProviderName: 'xai',
         registry: {
           getImageProvider: () => provider,
@@ -356,4 +368,60 @@ for (const name of ['image_generation', 'video_generation'] as const) {
     expect(admin.commitQuotaUsage).toHaveBeenCalledWith(`discord:first:${name}`, cost);
     expect(used).toBe(cost);
   });
+}
+
+for (const name of ['image_generation', 'video_generation'] as const) {
+  test.each(['blocked', 'unavailable', 'approved'] as const)(
+    name + ' checks the exact tool prompt before quota or generation (%s)',
+    async outcome => {
+      const generate = mock(async (_prompt: string) => ({
+        url: 'https://example.invalid/approved',
+        moderationPassed: true
+      }));
+      const provider = { name: 'xai', generateImage: generate, generateVideo: generate };
+      const promptGuard = mock(async () => {
+        if (outcome === 'unavailable') throw new Error('fixture');
+        return {
+          allowed: outcome === 'approved',
+          processedPrompt: outcome === 'approved' ? 'checked prompt' : ''
+        };
+      });
+      const reserve = mock(async (operation: any) => {
+        await operation.beforeAttempt();
+        return { allowed: true, value: await operation.execute() };
+      });
+      const executor = fixtureExecutor({
+        preferredProviderName: 'xai',
+        registry: {
+          getImageProvider: () => provider,
+          getVideoProvider: () => provider,
+          getConfiguredImageModel: () => undefined,
+          getConfiguredVideoModel: () => undefined
+        } as any,
+        quota: {
+          middleware: { executeReserved: reserve } as any,
+          operationKey: 'fixture',
+          guildId: 'guild',
+          userId: 'user',
+          member: {} as any,
+          referenceImageCount: 0
+        },
+        promptGuard
+      });
+      const result = await executor({ name, input: { prompt: 'final tool prompt' } });
+      expect(promptGuard).toHaveBeenCalledWith(
+        expect.objectContaining({
+          prompt: 'final tool prompt',
+          guildId: 'guild',
+          userId: 'user',
+          command: name === 'image_generation' ? 'draw' : 'video',
+          phase: 'generate'
+        })
+      );
+      expect(reserve).toHaveBeenCalledTimes(outcome === 'approved' ? 1 : 0);
+      expect(generate).toHaveBeenCalledTimes(outcome === 'approved' ? 1 : 0);
+      expect(result.status).toBe(outcome === 'approved' ? 'success' : 'error');
+      if (outcome === 'approved') expect(generate.mock.calls[0]?.[0]).toBe('checked prompt');
+    }
+  );
 }

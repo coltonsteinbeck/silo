@@ -1,5 +1,7 @@
 import OpenAI from 'openai';
+import { readBoundedResponseBody } from '../services/public-fetch';
 import { defaultModels } from '@silo/core';
+import { assessProviderUsage, SEARCH_OUTPUT_TOKEN_LIMIT } from './usage';
 import type {
   TextProvider,
   ImageProvider,
@@ -17,7 +19,25 @@ import type {
   WebSearchProvider,
   WebSearchResponse
 } from '@silo/core';
+import { prepareNativeXaiImage } from './xai-native-image';
 import { normalizeTextGenerationFinishReason } from './finish-reason';
+
+// These endpoints return JSON metadata and text. Image and video bytes are downloaded separately.
+async function fetchXaiMetadata(...args: Parameters<typeof fetch>): Promise<Response> {
+  const response = await fetch(...args);
+  const bytes = await readBoundedResponseBody(
+    response,
+    response.ok ? 2 * 1024 * 1024 : 64 * 1024
+  ).catch(error => {
+    if (response.ok) throw error;
+    return null;
+  });
+  return new Response(bytes?.toString('utf8') || null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers
+  });
+}
 
 interface XAIErrorResponse {
   error?: string | { message?: string };
@@ -91,24 +111,32 @@ interface XAIUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
   completion_tokens_details?: { reasoning_tokens?: number | null } | null;
+  output_tokens_details?: { reasoning_tokens?: number | null } | null;
 }
 
-function normalizeXAIUsage(usage: XAIUsage | undefined): TextGenerationResponse['usage'] {
+function normalizeXAIUsage(usage: XAIUsage | undefined) {
   if (!usage) return undefined;
   const promptTokens = usage.input_tokens ?? usage.prompt_tokens;
   const completionTokens = usage.output_tokens ?? usage.completion_tokens;
   const totalTokens = usage.total_tokens;
-  // Incomplete usage must retain the callers' conservative quota fallback.
-  if (promptTokens === undefined || completionTokens === undefined || totalTokens === undefined) {
-    return undefined;
-  }
   // xAI's legacy completion counter excludes separately billed reasoning tokens.
   // Responses output_tokens is already the aggregate output counter.
-  const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens ?? 0;
+  const reasoningTokens =
+    usage.output_tokens_details?.reasoning_tokens ??
+    usage.completion_tokens_details?.reasoning_tokens ??
+    undefined;
   return {
     promptTokens,
-    completionTokens: usage.output_tokens ?? completionTokens + reasoningTokens,
-    totalTokens
+    completionTokens:
+      usage.output_tokens ??
+      (typeof completionTokens === 'number' &&
+      Number.isSafeInteger(completionTokens) &&
+      completionTokens >= 0 &&
+      typeof reasoningTokens === 'number'
+        ? completionTokens + reasoningTokens
+        : completionTokens),
+    totalTokens,
+    ...(reasoningTokens !== undefined && { reasoningTokens })
   };
 }
 
@@ -168,6 +196,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       this.client = new OpenAI({
         apiKey,
         baseURL: this.baseUrl,
+        fetch: fetchXaiMetadata,
         timeout: 60000
       });
     }
@@ -185,6 +214,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       throw new Error('xAI provider not configured');
     }
 
+    const maxOutputTokens = options?.maxTokens ?? 1024;
     const response = await this.client.chat.completions.create(
       {
         model: options?.model || this.defaultModel,
@@ -193,7 +223,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
           content: m.content
         })),
         temperature: options?.temperature ?? 0.8,
-        max_tokens: options?.maxTokens ?? 1024,
+        max_tokens: maxOutputTokens,
         stream: false,
         ...(options?.reasoning?.effort ? { reasoning_effort: options.reasoning.effort } : {})
       },
@@ -207,7 +237,11 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
 
     return {
       content: choice.message.content,
-      usage: normalizeXAIUsage(response.usage),
+      ...assessProviderUsage(normalizeXAIUsage(response.usage), {
+        provider: this.name,
+        model: response.model,
+        maxOutputTokens
+      }),
       model: response.model,
       finishReason: normalizeTextGenerationFinishReason(choice.finish_reason),
       providerFinishReason: choice.finish_reason || undefined
@@ -223,7 +257,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       throw new Error('xAI provider not configured');
     }
 
-    const response = await fetch(`${this.baseUrl}${path}`, {
+    const response = await fetchXaiMetadata(`${this.baseUrl}${path}`, {
       ...init,
       signal: AbortSignal.any([
         AbortSignal.timeout(timeoutMs),
@@ -281,8 +315,33 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
     prompt: string,
     options?: ImageGenerationOptions
   ): Promise<ImageGenerationResponse> {
+    return (await this.prepareImage(prompt, options))();
+  }
+
+  async prepareImage(
+    prompt: string,
+    options?: ImageGenerationOptions
+  ): Promise<() => Promise<ImageGenerationResponse>> {
+    options?.signal?.throwIfAborted();
+    if (!this.apiKey) throw new Error('xAI provider not configured');
+    if ((options?.referenceImages?.length ?? 0) > 5) throw new Error('Too many reference images');
+    if (this.baseUrl === defaultModels.xai.baseURL) {
+      return prepareNativeXaiImage(
+        this.apiKey,
+        options?.model || this.defaultImageModel,
+        prompt,
+        options
+      );
+    }
+    // Keep custom REST deployments on the explicitly configured origin.
+    return () => this.generateRestImage(prompt, options);
+  }
+
+  private async generateRestImage(
+    prompt: string,
+    options?: ImageGenerationOptions
+  ): Promise<ImageGenerationResponse> {
     const references = options?.referenceImages || [];
-    if (references.length > 5) throw new Error('Too many reference images');
 
     const payload: {
       model: string;
@@ -446,7 +505,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       model: options?.model?.trim() || this.defaultModel,
       input: [{ role: 'user', content: query }],
       tools: [{ type: 'web_search' }],
-      max_output_tokens: 1200,
+      max_output_tokens: SEARCH_OUTPUT_TOKEN_LIMIT,
       max_tool_calls: 2,
       max_turns: 2,
       store: false,
@@ -490,7 +549,11 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       citations,
       model: response.model || request.model,
       requestedModel: request.model,
-      usage: normalizeXAIUsage(response.usage)
+      ...assessProviderUsage(normalizeXAIUsage(response.usage), {
+        provider: this.name,
+        model: response.model || request.model,
+        maxOutputTokens: request.max_output_tokens
+      })
     };
   }
 
@@ -503,6 +566,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
       throw new Error('xAI provider not configured');
     }
 
+    const maxOutputTokens = options?.maxTokens ?? 1024;
     const response = await this.client.chat.completions.create({
       model: options?.model || this.defaultModel,
       messages: [
@@ -523,7 +587,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
           ]
         }
       ],
-      max_tokens: options?.maxTokens ?? 1024,
+      max_tokens: maxOutputTokens,
       stream: false
     } as any);
 
@@ -534,7 +598,11 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
 
     return {
       content: choice.message.content,
-      usage: normalizeXAIUsage(response.usage)
+      ...assessProviderUsage(normalizeXAIUsage(response.usage), {
+        provider: this.name,
+        model: response.model,
+        maxOutputTokens
+      })
     };
   }
 }

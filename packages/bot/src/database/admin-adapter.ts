@@ -673,8 +673,9 @@ export class AdminAdapter {
       const isSearch = event.command === 'search' || event.command === 'current-status-search';
       const hasSearchUsage =
         !isSearch || (event.inputTokens !== undefined && event.outputTokens !== undefined);
+      const hasUsageAnomaly = event.metadata?.usageAnomaly !== undefined;
       const cost =
-        event.provider && hasSearchUsage
+        event.provider && hasSearchUsage && !hasUsageAnomaly
           ? await this.calculateEventCost({
               provider: event.provider,
               model: event.model,
@@ -709,9 +710,9 @@ export class AdminAdapter {
           event.command,
           event.provider,
           event.model ?? null,
-          event.inputTokens ?? 0,
-          event.outputTokens ?? 0,
-          event.tokensUsed ?? 0,
+          hasUsageAnomaly ? 0 : (event.inputTokens ?? 0),
+          hasUsageAnomaly ? 0 : (event.outputTokens ?? 0),
+          hasUsageAnomaly ? 0 : (event.tokensUsed ?? 0),
           event.responseTimeMs ?? null,
           event.durationMs ?? null,
           event.success,
@@ -984,7 +985,8 @@ export class AdminAdapter {
   async logFeedback(feedback: Omit<ResponseFeedback, 'id' | 'createdAt'>): Promise<void> {
     await this.pool.query(
       `INSERT INTO response_feedback (guild_id, channel_id, message_id, user_id, feedback_type, original_provider)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (guild_id, message_id, user_id, feedback_type) DO NOTHING`,
       [
         feedback.guildId,
         feedback.channelId,

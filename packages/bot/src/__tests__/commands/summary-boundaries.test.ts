@@ -57,9 +57,16 @@ function setup(kind: 'thread' | 'digest', withQuota = true) {
     },
     threads: { create: createThread }
   };
-  const guild = { id: 'guild', channels: { cache: new Collection([['channel', channel]]) } };
   const user = { id: 'user', username: 'tester' };
-  const member = Object.assign(Object.create(GuildMember.prototype), { user, guild });
+  const member = Object.create(GuildMember.prototype);
+  const channels = new Collection([['channel', channel]]);
+  const guild = {
+    id: 'guild',
+    channels: { cache: channels, fetch: async () => channels },
+    roles: { fetch: async () => new Collection() },
+    members: { fetch: async () => member }
+  };
+  Object.assign(member, { user, guild });
   const interaction = {
     id: 'interaction',
     guildId: guild.id,

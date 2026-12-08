@@ -521,6 +521,7 @@ describe('OpenAIProvider.generateText Responses contract', () => {
     expect(create.mock.calls[0]?.[0].temperature).toBeUndefined();
     expect(result.finishReason).toBe('length');
     expect(result.providerFinishReason).toBe('max_output_tokens');
+    expect(result.effectiveOutputTokenLimit).toBe(5000);
     expect(result.usage).toEqual({
       promptTokens: 10,
       completionTokens: 5,
@@ -623,9 +624,12 @@ describe('OpenAIProvider vision model contract', () => {
       choices: [{ message: { content: 'a blue square' } }],
       usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 }
     }));
-    (provider as any).client = { chat: { completions: { create } } };
-    await provider.analyzeImage('https://example.com/image.png', 'Describe');
-    const result = await provider.analyzeImage('https://example.com/image.png', 'Describe', {
+    (provider as any).client = {
+      chat: { completions: { create } },
+      moderations: { create: async () => ({ results: [{ flagged: false }] }) }
+    };
+    await provider.analyzeImage('data:image/png;base64,AQID', 'Describe');
+    const result = await provider.analyzeImage('data:image/png;base64,AQID', 'Describe', {
       model: 'vision-override',
       maxTokens: 700
     });
@@ -641,11 +645,67 @@ describe('OpenAIProvider vision model contract', () => {
           role: 'user',
           content: [
             { type: 'text', text: 'Describe' },
-            { type: 'image_url', image_url: { url: 'https://example.com/image.png' } }
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,AQID' } }
           ]
         }
       ]
     });
     expect(result.usage).toEqual({ promptTokens: 10, completionTokens: 4, totalTokens: 14 });
   });
+});
+
+describe('OpenAI user-supplied image admission', () => {
+  test.each(['vision', 'edit'] as const)(
+    'screens fetched bytes before %s, withholds flagged and unavailable decisions',
+    async path => {
+      const url = 'https://example.invalid/synthetic-attachment.png';
+      const download = spyOn(mediaDownload, 'downloadMedia').mockResolvedValue({
+        contentType: 'image/png',
+        bytes: Buffer.from([1, 2, 3])
+      });
+      try {
+        for (const flagged of [true, undefined, false]) {
+          const provider = new OpenAIProvider('fixture');
+          const moderate = mock(async () => ({ results: [{ flagged }] }));
+          const create = mock(async (_request: any) => ({
+            choices: [{ message: { content: 'fixture' } }]
+          }));
+          const edit = mock(async (_request: any) => ({ data: [{ b64_json: 'AQID' }] }));
+          (provider as any).client = {
+            moderations: { create: moderate },
+            chat: { completions: { create } },
+            images: { edit }
+          };
+          const run = () =>
+            path === 'vision'
+              ? provider.analyzeImage(url, 'describe')
+              : provider.generateImage('draw', { referenceImages: [url] });
+          if (flagged === false) {
+            await run();
+            if (path === 'vision')
+              expect(create.mock.calls[0]?.[0].messages[0].content[1].image_url.url).toBe(
+                'data:image/png;base64,AQID'
+              );
+            else
+              expect(new Uint8Array(await edit.mock.calls[0]?.[0].image[0].arrayBuffer())).toEqual(
+                new Uint8Array([1, 2, 3])
+              );
+          } else {
+            await expect(run()).rejects.toThrow('image');
+            expect(create).not.toHaveBeenCalled();
+            expect(edit).not.toHaveBeenCalled();
+          }
+          expect(moderate).toHaveBeenCalledWith(
+            {
+              model: 'omni-moderation-latest',
+              input: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AQID' } }]
+            },
+            expect.objectContaining({ maxRetries: 0 })
+          );
+        }
+      } finally {
+        download.mockRestore();
+      }
+    }
+  );
 });

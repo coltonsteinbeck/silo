@@ -195,7 +195,7 @@ export class HealthServer {
     let dbResponseTime: number | undefined;
     try {
       const start = Date.now();
-      dbConnected = await this.db.healthCheck();
+      dbConnected = await this.db.healthCheck(this.shutdownSignal);
       dbResponseTime = Date.now() - start;
     } catch (error) {
       logger.error('Database health check failed:', error);

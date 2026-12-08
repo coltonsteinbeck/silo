@@ -104,7 +104,7 @@ mock.module(source('database/postgres.ts'), () => ({
     pool = {
       options: { connectionString: databaseUrl },
       query: async (sql: string, values?: unknown[]) => {
-        if (sql.includes('DELETE FROM conversation_messages')) deletedTurns.push(values);
+        if (sql.includes('app_private.forget_conversation_messages')) deletedTurns.push(values);
         if (!sql.includes('INSERT INTO assistant_message_ingress')) return { rows: [] };
         const id = String(values?.[0]);
         if (claims.has(id)) return { rows: [], rowCount: 0 };

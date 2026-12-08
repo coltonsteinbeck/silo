@@ -2,9 +2,11 @@ import { expect, spyOn, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { Pool } from 'pg';
-import type { Client } from 'discord.js';
+import { SnowflakeUtil, type Client, type Guild } from 'discord.js';
 import { guildManager } from '../../security/guild-manager';
 import { deploymentDetector } from '../../security/deployment';
+import { inactivityScheduler } from '../../security/inactivity-scheduler';
+import { PostgresAdapter } from '../../database/postgres';
 import { AdminAdapter } from '../../database/admin-adapter';
 
 const databaseUrl = process.env.SILO_RELEASE_DB_TEST_DATABASE_URL;
@@ -22,6 +24,100 @@ function openPool() {
   }
   return new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 3000 });
 }
+
+test.skipIf(!databaseUrl)(
+  'feedback replays count once per guild, message, actor and type',
+  async () => {
+    const pool = openPool();
+    const first = new AdminAdapter(pool);
+    const second = new AdminAdapter(pool);
+    const receipt = {
+      guildId: randomUUID(),
+      channelId: 'fixture-channel',
+      messageId: randomUUID(),
+      userId: 'fixture-member',
+      feedbackType: 'positive' as const
+    };
+    const otherGuild = randomUUID();
+    const since = new Date(Date.now() - 60_000);
+    try {
+      await Promise.all([first.logFeedback(receipt), second.logFeedback(receipt)]);
+      await second.logFeedback(receipt);
+      await second.logFeedback({ ...receipt, feedbackType: 'negative' });
+      await second.logFeedback({ ...receipt, guildId: otherGuild });
+      expect(await first.getFeedbackStats(receipt.guildId, since)).toEqual({
+        positive: 1,
+        negative: 1
+      });
+      expect(await first.getFeedbackStats(otherGuild, since)).toEqual({ positive: 1 });
+      expect(
+        (
+          await pool.query('SELECT 1 FROM response_feedback WHERE message_id = $1', [
+            receipt.messageId
+          ])
+        ).rowCount
+      ).toBe(3);
+    } finally {
+      await pool.query('DELETE FROM response_feedback WHERE message_id = $1', [receipt.messageId]);
+      await pool.end();
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'feedback upgrade retains the first receipt and independent votes',
+  async () => {
+    const migration = await Bun.file(
+      new URL(
+        '../../../../../supabase/migrations/20261207023000_deduplicate_response_feedback_receipts.sql',
+        import.meta.url
+      )
+    ).text();
+    const pool = openPool();
+    const client = await pool.connect();
+    const first = randomUUID();
+    const replay = randomUUID();
+    const noDate = randomUUID();
+    const negative = randomUUID();
+    const otherActor = randomUUID();
+    const otherGuild = randomUUID();
+    const guildId = randomUUID();
+    const messageId = randomUUID();
+    try {
+      await client.query('BEGIN');
+      await client.query('DROP INDEX public.response_feedback_receipt_unique');
+      await client.query(
+        `INSERT INTO response_feedback (id, guild_id, channel_id, message_id, user_id, feedback_type, created_at)
+       VALUES ($3, $1, 'original-channel', $2, 'member', 'positive', '2026-11-01'),
+              ($4, $1, 'test', $2, 'member', 'positive', '2026-12-01'),
+              ($5, $1, 'test', $2, 'member', 'positive', NULL),
+              ($6, $1, 'test', $2, 'member', 'negative', '2026-12-01'),
+              ($7, $1, 'test', $2, 'other-member', 'positive', '2026-12-01'),
+              ($8, 'other-fixture-guild', 'test', $2, 'member', 'positive', '2026-12-01')`,
+        [guildId, messageId, first, replay, noDate, negative, otherActor, otherGuild]
+      );
+      await client.query(migration);
+      await client.query(migration);
+      const { rows } = await client.query(
+        'SELECT id, channel_id FROM response_feedback WHERE message_id = $1',
+        [messageId]
+      );
+      expect(rows).toHaveLength(4);
+      expect(rows).toEqual(
+        expect.arrayContaining([
+          { id: first, channel_id: 'original-channel' },
+          { id: negative, channel_id: 'test' },
+          { id: otherActor, channel_id: 'test' },
+          { id: otherGuild, channel_id: 'test' }
+        ])
+      );
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  }
+);
 
 test.skipIf(!databaseUrl)(
   'a patch note can only claim and complete one delivery per version',
@@ -164,6 +260,366 @@ test.skipIf(!databaseUrl)(
       await pool.query('DELETE FROM guild_registry WHERE guild_id=ANY($1::text[])', [ids]);
       await pool.query('DELETE FROM guild_waitlist WHERE guild_id=ANY($1::text[])', [ids]);
       await pool.end();
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'a delayed join cannot put a promoted guild back on the waitlist',
+  async () => {
+    const pool = openPool();
+    const manager = new (guildManager.constructor as new () => typeof guildManager)();
+    manager.init(pool, {} as Client);
+    const id = randomUUID();
+    const guild = { id, name: 'test', ownerId: 'owner', memberCount: 2 } as Guild;
+    const info = {
+      guildId: id,
+      guildName: guild.name,
+      ownerId: guild.ownerId,
+      memberCount: guild.memberCount,
+      warningChannelId: null
+    };
+    const config = spyOn(deploymentDetector, 'getConfig').mockReturnValue({
+      ...deploymentDetector.getConfig(),
+      mode: 'hosted',
+      isSelfHosted: false,
+      isHosted: true,
+      maxGuilds: (await manager.getActiveGuildCount()) + 1
+    });
+    const warningChannel = spyOn(manager, 'findWarningChannel').mockResolvedValue(null);
+    const beforeEnqueue = Promise.withResolvers<void>();
+    const allowEnqueue = Promise.withResolvers<void>();
+    const addToWaitlist = manager.addToWaitlist.bind(manager);
+    const enqueue = spyOn(manager, 'addToWaitlist').mockImplementation(async entry => {
+      beforeEnqueue.resolve();
+      await allowEnqueue.promise;
+      return addToWaitlist(entry);
+    });
+    try {
+      await pool.query(
+        `INSERT INTO guild_waitlist (guild_id, guild_name, owner_id, status, expires_at)
+       VALUES ($1, 'test', 'owner', 'notified', NOW() + INTERVAL '48 hours')`,
+        [id]
+      );
+      const joining = manager.handleGuildJoin(guild);
+      try {
+        await Promise.race([beforeEnqueue.promise, joining]);
+        expect(await manager.registerGuild(info, 'hosted', true)).toBe(true);
+      } finally {
+        allowEnqueue.resolve();
+        await joining;
+      }
+      expect(await joining).toMatchObject({ success: true, action: 'joined' });
+      expect(await manager.admitsGuild(id)).toBe(true);
+      expect(
+        (await pool.query('SELECT status FROM guild_waitlist WHERE guild_id = $1', [id])).rows
+      ).toEqual([{ status: 'joined' }]);
+    } finally {
+      enqueue.mockRestore();
+      warningChannel.mockRestore();
+      config.mockRestore();
+      await pool.query('DELETE FROM guild_registry WHERE guild_id = $1', [id]);
+      await pool.query('DELETE FROM guild_waitlist WHERE guild_id = $1', [id]);
+      await pool.end();
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'only eligible commands can claim the last hosted reactivation slot',
+  async () => {
+    const pool = openPool();
+    const manager = new (guildManager.constructor as new () => typeof guildManager)();
+    manager.init(pool, {} as Client);
+    const first = randomUUID();
+    const second = randomUUID();
+    const waitlisted = randomUUID();
+    const manual = randomUUID();
+    const unknown = randomUUID();
+    const ids = [first, second, waitlisted, manual, unknown];
+    const config = spyOn(deploymentDetector, 'getConfig').mockReturnValue({
+      ...deploymentDetector.getConfig(),
+      mode: 'hosted',
+      isSelfHosted: false,
+      isHosted: true,
+      maxGuilds: (await manager.getActiveGuildCount()) + 1
+    });
+    const command = { reactivateInactive: true };
+    try {
+      await pool.query(
+        `INSERT INTO guild_registry (guild_id, guild_name, owner_id, is_active, deactivation_reason, deactivated_at, scheduled_deletion_at)
+       SELECT guild_id, 'test', 'owner', false,
+              CASE WHEN guild_id = $2 THEN 'manual' ELSE 'inactivity' END,
+              NOW(), NOW() + INTERVAL '30 days'
+         FROM UNNEST($1::text[]) AS guild_id`,
+        [[first, second, waitlisted, manual], manual]
+      );
+      await pool.query(
+        `INSERT INTO guild_waitlist (guild_id, guild_name, owner_id) VALUES ($1, 'test', 'owner')`,
+        [waitlisted]
+      );
+      expect(await manager.admitsGuild(first)).toBe(false);
+      for (const id of [waitlisted, manual, unknown]) {
+        expect(await manager.admitsGuild(id, command)).toBe(false);
+      }
+      const outcomes = await Promise.all([
+        manager.admitsGuild(first, command),
+        manager.admitsGuild(second, command)
+      ]);
+      expect(outcomes.filter(Boolean)).toHaveLength(1);
+      const winner = outcomes[0] ? first : second;
+      const loser = outcomes[0] ? second : first;
+      expect(await manager.admitsGuild(winner, command)).toBe(true);
+      expect(await manager.admitsGuild(loser, command)).toBe(false);
+      expect(await manager.admitsGuild(winner)).toBe(true);
+      expect(
+        (
+          await pool.query(
+            'SELECT is_active, deactivation_reason, deactivated_at, scheduled_deletion_at FROM guild_registry WHERE guild_id = $1',
+            [winner]
+          )
+        ).rows
+      ).toEqual([
+        {
+          is_active: true,
+          deactivation_reason: null,
+          deactivated_at: null,
+          scheduled_deletion_at: null
+        }
+      ]);
+      expect(
+        (await pool.query('SELECT 1 FROM guild_registry WHERE guild_id = $1', [unknown])).rowCount
+      ).toBe(0);
+    } finally {
+      config.mockRestore();
+      await pool.query('DELETE FROM guild_registry WHERE guild_id = ANY($1::text[])', [ids]);
+      await pool.query('DELETE FROM guild_waitlist WHERE guild_id = ANY($1::text[])', [ids]);
+      await pool.end();
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'scheduled deletion skips a guild reactivated after discovery and deletes a still-due guild',
+  async () => {
+    const pool = openPool();
+    const manager = new (guildManager.constructor as new () => typeof guildManager)();
+    manager.init(pool, {} as Client);
+    const scheduler = new (
+      inactivityScheduler.constructor as new () => typeof inactivityScheduler
+    )();
+    const recovered = randomUUID();
+    const due = randomUUID();
+    const ids = [recovered, due];
+    const candidates = Promise.withResolvers<string[]>();
+    const resume = Promise.withResolvers<void>();
+    scheduler.init(
+      {
+        connect: () => pool.connect(),
+        query: async (sql: string, params: unknown[]) => {
+          const result = await pool.query(sql, params);
+          if (sql.includes('get_guilds_for_data_deletion()')) {
+            candidates.resolve(result.rows.map(row => row.guild_id));
+            await resume.promise;
+          }
+          return result;
+        }
+      } as unknown as Pool,
+      {} as Client
+    );
+    const config = spyOn(deploymentDetector, 'getConfig').mockReturnValue({
+      ...deploymentDetector.getConfig(),
+      mode: 'hosted',
+      isSelfHosted: false,
+      isHosted: true,
+      maxGuilds: (await manager.getActiveGuildCount()) + 1
+    });
+    try {
+      await pool.query(
+        `INSERT INTO guild_registry (guild_id, guild_name, owner_id, is_active, deactivation_reason, deactivated_at, scheduled_deletion_at)
+         SELECT guild_id, 'test', 'owner', false, 'inactivity',
+                NOW() - INTERVAL '31 days', NOW() - INTERVAL '1 day'
+           FROM UNNEST($1::text[]) AS guild_id`,
+        [ids]
+      );
+      await pool.query(
+        `INSERT INTO analytics_events (guild_id, user_id, event_type)
+         SELECT guild_id, 'test', 'message_response' FROM UNNEST($1::text[]) AS guild_id`,
+        [ids]
+      );
+      const deletion = scheduler.processDataDeletions();
+      try {
+        const selected = await Promise.race([candidates.promise, deletion.then(() => [])]);
+        expect(selected).toEqual(expect.arrayContaining(ids));
+        expect(await manager.admitsGuild(recovered, { reactivateInactive: true })).toBe(true);
+      } finally {
+        resume.resolve();
+        await deletion;
+      }
+      expect(await deletion).toEqual({ deleted: 1, failed: 0 });
+      expect(await manager.admitsGuild(recovered)).toBe(true);
+      expect(
+        (
+          await pool.query(
+            'SELECT guild_id FROM analytics_events WHERE guild_id = ANY($1::text[])',
+            [ids]
+          )
+        ).rows
+      ).toEqual([{ guild_id: recovered }]);
+      expect(
+        (await pool.query('SELECT 1 FROM guild_registry WHERE guild_id = $1', [due])).rowCount
+      ).toBe(0);
+    } finally {
+      config.mockRestore();
+      await pool.query('DELETE FROM analytics_events WHERE guild_id = ANY($1::text[])', [ids]);
+      await pool.query('DELETE FROM guild_registry WHERE guild_id = ANY($1::text[])', [ids]);
+      await pool.end();
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'conversation deletion wins across sessions in either write order',
+  async () => {
+    const pool = openPool();
+    const writer = new PostgresAdapter(databaseUrl!);
+    const remover = new PostgresAdapter(databaseUrl!);
+    const guild = randomUUID(),
+      channel = randomUUID();
+    const turn = (source: string, guildId = guild, sourceCreatedAt = new Date()) => {
+      const scope = { guildId, channelId: channel, promptHash: 'fixture' };
+      return {
+        turnId: randomUUID(),
+        sourceCreatedAt,
+        requesterUserId: 'requester',
+        promptEligible: true,
+        safetyState: 'allowed',
+        safetyCategories: [],
+        userMessage: {
+          ...scope,
+          role: 'user' as const,
+          discordMessageId: source,
+          userId: 'requester',
+          content: 'fixture'
+        },
+        assistantMessage: {
+          ...scope,
+          role: 'assistant' as const,
+          discordMessageId: randomUUID(),
+          replyToMessageId: source,
+          userId: 'bot',
+          content: 'reply'
+        }
+      };
+    };
+    const read = async (id: string) =>
+      (await pool.query('SELECT id FROM conversation_messages WHERE turn_id=$1', [id])).rowCount;
+    try {
+      const early = turn(randomUUID());
+      await remover.forgetConversationMessages(guild, channel, [
+        early.userMessage.discordMessageId,
+        early.userMessage.discordMessageId
+      ]);
+      expect(await writer.storeConversationTurn(early)).toEqual([]);
+      expect(await read(early.turnId)).toBe(0);
+      const delivered = turn(randomUUID());
+      await writer.storeConversationTurn(delivered);
+      expect(await read(delivered.turnId)).toBe(2);
+      await remover.forgetConversationMessages(guild, channel, [
+        delivered.assistantMessage.discordMessageId
+      ]);
+      expect(await read(delivered.turnId)).toBe(0);
+      expect(await writer.storeConversationTurn(delivered)).toEqual([]);
+      const original = turn(randomUUID()),
+        reply = turn(randomUUID());
+      Object.assign(reply.userMessage, {
+        replyToMessageId: original.userMessage.discordMessageId,
+        referencedContent: 'copied fixture'
+      });
+      await writer.storeConversationTurn(original);
+      await writer.storeConversationTurn(reply);
+      await remover.forgetConversationMessages(guild, channel, [
+        original.userMessage.discordMessageId
+      ]);
+      expect(
+        (
+          await pool.query(
+            "SELECT referenced_content FROM conversation_messages WHERE turn_id=$1 AND role='user'",
+            [reply.turnId]
+          )
+        ).rows
+      ).toEqual([{ referenced_content: null }]);
+      expect(await writer.storeConversationTurn({ ...reply, turnId: randomUUID() })).toEqual([]);
+      const legacy = turn(SnowflakeUtil.generate().toString()).userMessage;
+      expect((await writer.storeConversationMessage(legacy)).discordMessageId).toBe(
+        legacy.discordMessageId
+      );
+      await remover.forgetConversationMessages(guild, channel, [legacy.discordMessageId]);
+      await expect(writer.storeConversationMessage(legacy)).rejects.toThrow(
+        'source expired or deleted'
+      );
+      const overlap = turn(randomUUID());
+      const pendingDelete = await pool.connect();
+      let pendingWrite: ReturnType<PostgresAdapter['storeConversationTurn']> | undefined;
+      try {
+        await pendingDelete.query('BEGIN');
+        await pendingDelete.query(
+          'SELECT app_private.forget_conversation_messages($1,$2,$3::text[])',
+          [guild, channel, [overlap.userMessage.discordMessageId]]
+        );
+        pendingWrite = writer.storeConversationTurn(overlap);
+        const deadline = Date.now() + 2000;
+        let waiting = false;
+        while (!waiting && Date.now() < deadline) {
+          waiting = (
+            await pendingDelete.query(
+              'SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS waiting'
+            )
+          ).rows[0].waiting;
+          if (!waiting) await Bun.sleep(10);
+        }
+        expect(waiting).toBe(true);
+        await pendingDelete.query('COMMIT');
+        expect(await pendingWrite).toEqual([]);
+      } finally {
+        await pendingDelete.query('ROLLBACK');
+        pendingDelete.release();
+        await pendingWrite;
+      }
+      expect(await read(overlap.turnId)).toBe(0);
+      expect(
+        await writer.storeConversationTurn(turn(early.userMessage.discordMessageId, randomUUID()))
+      ).toHaveLength(2);
+      await pool.query(
+        "UPDATE app_private.conversation_message_deletions SET deleted_at=now()-interval '2 days' WHERE guild_id=$1",
+        [guild]
+      );
+      await remover.cleanupAssistantMessageIngress(randomUUID());
+      expect(
+        (
+          await pool.query(
+            'SELECT 1 FROM app_private.conversation_message_deletions WHERE guild_id=$1',
+            [guild]
+          )
+        ).rowCount
+      ).toBeGreaterThan(0);
+      await remover.cleanupAssistantMessageIngress(guild);
+      expect(
+        (
+          await pool.query(
+            'SELECT 1 FROM app_private.conversation_message_deletions WHERE guild_id=$1',
+            [guild]
+          )
+        ).rowCount
+      ).toBe(0);
+      expect(
+        await writer.storeConversationTurn(
+          turn(early.userMessage.discordMessageId, guild, new Date(Date.now() - 2 * 86400000))
+        )
+      ).toEqual([]);
+    } finally {
+      await pool.query('DELETE FROM conversation_messages WHERE channel_id=$1', [channel]);
+      await Promise.all([writer.disconnect(), remover.disconnect(), pool.end()]);
     }
   }
 );

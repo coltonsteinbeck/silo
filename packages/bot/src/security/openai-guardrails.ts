@@ -549,6 +549,15 @@ async function evaluateWithPipeline(
                   ...(init?.signal ? [init.signal] : [])
                 ]);
                 signal.throwIfAborted();
+                const endpoint = new URL(
+                  input instanceof globalThis.Request ? input.url : String(input)
+                ).pathname;
+                if (endpoint.endsWith('/moderations')) {
+                  return globalThis.fetch(input, { ...init, signal });
+                }
+                if (!endpoint.endsWith('/chat/completions')) {
+                  throw new Error('Unsupported semantic safety endpoint');
+                }
                 const effort = process.env.OPENAI_GUARDRAILS_REASONING_EFFORT;
                 if (effort && !['none', 'low', 'medium', 'high', 'xhigh'].includes(effort))
                   throw new Error('Unsupported guardrail reasoning effort');

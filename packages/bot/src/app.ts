@@ -9,6 +9,8 @@ import { toLangfuseUsage } from './telemetry/langfuse-usage';
 import {
   Client,
   ChannelType,
+  InteractionType,
+  ApplicationCommandType,
   GatewayIntentBits,
   Events,
   REST,
@@ -1000,12 +1002,25 @@ export async function startBot(): Promise<void> {
     const waitlistAction =
       interaction.isButton() &&
       ['waitlist_check_position', 'waitlist_activate'].includes(interaction.customId);
-    if (
-      !waitlistAction &&
-      interaction.guildId &&
-      !(await guildManager.admitsGuild(interaction.guildId))
-    )
-      return;
+    const admitted =
+      waitlistAction ||
+      !interaction.guildId ||
+      (await guildManager.admitsGuild(interaction.guildId, {
+        reactivateInactive:
+          client.guilds.cache.has(interaction.guildId) &&
+          interaction.type === InteractionType.ApplicationCommand &&
+          (interaction.commandType === ApplicationCommandType.ChatInput ||
+            interaction.commandType === ApplicationCommandType.Message)
+      }));
+    if (!admitted) {
+      // Members must be able to withdraw and erase previously captured sources after admission changes.
+      const withdrawing =
+        interaction.isChatInputCommand() &&
+        interaction.commandName === communityMemoryCommand.name &&
+        interaction.options.getSubcommand(false) === 'consent' &&
+        interaction.options.getBoolean('enabled') === false;
+      if (!withdrawing) return;
+    }
     if (interaction.isChatInputCommand() || interaction.isMessageContextMenuCommand()) {
       if (!commandLimiter.check(interaction.user.id).allowed) {
         await interaction.reply({
@@ -1024,7 +1039,7 @@ export async function startBot(): Promise<void> {
         });
         return;
       }
-      if (interaction.guildId) recordGuildActivity(interaction.guildId);
+      if (admitted && interaction.guildId) recordGuildActivity(interaction.guildId);
     }
     if (
       'commandName' in interaction &&
@@ -2565,7 +2580,7 @@ export async function startBot(): Promise<void> {
           // === Phase 4: LLM call ===
           const llmStart = Date.now();
           let usedVision = false;
-          let visionTokensUsed = 0;
+          let visionTokensUsed: number | null = 0;
           let imageSummaryBlock = '';
           const imageSummaries: string[] = [];
           let imageSummaryExcludedCount = 0;
@@ -2703,26 +2718,42 @@ export async function startBot(): Promise<void> {
                     ...(effectiveUserPrompt ? [`User text: ${effectiveUserPrompt}`] : [])
                   ].join('\n');
 
+                  const visionOptions = { maxTokens: 140, signal: commandShutdown.signal };
+                  let analyze = () =>
+                    visionProvider.analyzeImage!(target.url, visionPrompt, visionOptions);
+                  const visionQuotaBudget = 1000;
                   const reserved = await quotaMiddleware.executeReserved({
                     operationKey: `message:${message.id}:vision:${index}`,
                     guildId,
                     userId: message.author.id,
                     member,
                     usageType: 'vision_tokens',
-                    requestedAmount: 1000,
+                    requestedAmount: visionQuotaBudget,
                     signal: commandShutdown.signal,
-                    execute: () =>
-                      visionProvider.analyzeImage!(target.url, visionPrompt, {
-                        maxTokens: 140
-                      }),
+                    beforeAttempt: async () => {
+                      if (visionProvider.prepareImageAnalysis) {
+                        analyze = await visionProvider.prepareImageAnalysis(
+                          target.url,
+                          visionPrompt,
+                          visionOptions
+                        );
+                      }
+                    },
+                    execute: () => analyze(),
                     getActualAmount: result =>
-                      result.usage?.totalTokens ||
-                      result.usage?.completionTokens ||
-                      result.usage?.promptTokens ||
-                      120
+                      Math.max(
+                        1,
+                        Math.min(visionQuotaBudget, result.usage?.totalTokens ?? visionQuotaBudget)
+                      )
                   });
                   if (!reserved.allowed) throw new Error('Vision quota reservation denied');
                   const visionResult = reserved.value;
+                  usedVision = true;
+                  const measuredVisionTokens = visionResult.usage?.totalTokens;
+                  visionTokensUsed =
+                    visionTokensUsed === null || measuredVisionTokens === undefined
+                      ? null
+                      : visionTokensUsed + measuredVisionTokens;
 
                   const normalizedSummary = visionResult.content.replace(/\s+/g, ' ').trim();
                   const imageSummarySafety = await evaluateSafetyDecision(normalizedSummary, {
@@ -2746,14 +2777,7 @@ export async function startBot(): Promise<void> {
                       categories: imageSummarySafety.categories
                     });
                   }
-                  visionTokensUsed +=
-                    visionResult.usage?.totalTokens ||
-                    visionResult.usage?.completionTokens ||
-                    visionResult.usage?.promptTokens ||
-                    120;
                 }
-
-                usedVision = visionTokensUsed > 0;
               }
 
               imageSummaryBlock = buildImageSummaryBlock(imageSummaries);
@@ -2865,6 +2889,8 @@ export async function startBot(): Promise<void> {
                   );
                 }
                 const providerToolExecutor = createProviderToolExecutor({
+                  guildId,
+                  userId: message.author.id,
                   registry: providers,
                   signal: textRoute.options.signal,
                   preferredProviderName: textProvider.name,
@@ -3823,9 +3849,7 @@ export async function startBot(): Promise<void> {
             }
           }
 
-          const actualTokens = isDeterministicGeneration
-            ? 0
-            : quotaMiddleware.getChargeableTextTokens(response.usage, responseContent);
+          const actualTokens = response.usage?.completionTokens;
           const finalSafetyCategories = Array.from(
             new Set([
               ...(inputSafetyDecision?.categories || moderation.flaggedCategories),
@@ -4040,6 +4064,7 @@ export async function startBot(): Promise<void> {
             );
           const conversationWrite = canStoreConversation
             ? db.storeConversationTurn({
+                sourceCreatedAt: message.createdAt,
                 turnId: randomUUID(),
                 requesterUserId: message.author.id,
                 promptEligible: finalPersistenceEligible,
@@ -4095,11 +4120,12 @@ export async function startBot(): Promise<void> {
             model: isDeterministicGeneration ? undefined : response.model || undefined,
             inputTokens: response.usage?.promptTokens,
             outputTokens: response.usage?.completionTokens,
-            tokensUsed: response.usage?.totalTokens ?? actualTokens,
+            tokensUsed: response.usage?.totalTokens,
             responseTimeMs: Date.now() - llmStart,
             success: true,
             metadata: {
               requestedModel: response.requestedModel ?? requestedTextModel,
+              ...(response.usageAnomaly && { usageAnomaly: response.usageAnomaly }),
               sentiment: {
                 applied: sentimentApplied,
                 source: promptSentiment?.source || null
@@ -4115,7 +4141,7 @@ export async function startBot(): Promise<void> {
             }
           });
 
-          if (usedVision || isDeterministicGeneration) {
+          if (usedVision || isDeterministicGeneration || actualTokens === undefined) {
             Promise.all([conversationWrite, sentimentEvent]).catch(err => {
               logger.error('Failed to complete post-response writes:', err);
             });
@@ -4172,11 +4198,15 @@ export async function startBot(): Promise<void> {
     logger.error('Discord client error:', error);
   });
 
-  // These cleanup queries cover every guild in the database.
-  if (commandSyncMode === 'legacy') {
+  if (commandSyncMode === 'legacy' || reconcileGuildId) {
     const cleanupTimer = setInterval(
       async () => {
+        if (!scopedReady || !runtimeLease.isHeld() || commandShutdown.signal.aborted) return;
         try {
+          if (reconcileGuildId) {
+            await db.cleanupAssistantMessageIngress(reconcileGuildId);
+            return;
+          }
           const [count] = await Promise.all([
             db.cleanupExpiredMemories(),
             db.cleanupAssistantMessageIngress()

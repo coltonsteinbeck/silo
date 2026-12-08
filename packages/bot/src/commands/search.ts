@@ -1,5 +1,6 @@
 import { createTimedAbortSignal } from '../runtime/abort-signals';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
+import { assessProviderUsage, SEARCH_OUTPUT_TOKEN_LIMIT } from '../providers/usage';
 import { GuildMember, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
 import { logger, RateLimiter, type AnalyticsEvent, type WebSearchResponse } from '@silo/core';
 import type { ProviderRegistry } from '../providers/registry';
@@ -184,7 +185,7 @@ export class SearchCommand {
             userId: interaction.user.id,
             member: interaction.member,
             usageType: 'text_tokens',
-            requestedAmount: 1200 * providers.length,
+            requestedAmount: SEARCH_OUTPUT_TOKEN_LIMIT * providers.length,
             signal,
             beforeAttempt: async () => {
               signal.throwIfAborted();
@@ -208,6 +209,7 @@ export class SearchCommand {
               for (const provider of providers) {
                 providerSignal.throwIfAborted();
                 attempts++;
+                let attemptTokens = SEARCH_OUTPUT_TOKEN_LIMIT;
                 try {
                   const response = await withLangfuseGeneration(
                     {
@@ -219,6 +221,14 @@ export class SearchCommand {
                         maxResults: 3,
                         signal: AbortSignal.any([providerSignal, AbortSignal.timeout(20_000)])
                       });
+                      const { usage, usageAnomaly = result.usageAnomaly } = assessProviderUsage(
+                        result.usage,
+                        {
+                          provider: provider.name,
+                          model: result.model,
+                          maxOutputTokens: SEARCH_OUTPUT_TOKEN_LIMIT
+                        }
+                      );
                       void this.logUsage?.({
                         guildId: interaction.guildId!,
                         userId: interaction.user.id,
@@ -226,15 +236,18 @@ export class SearchCommand {
                         command: 'search',
                         provider: provider.name,
                         model: result.model,
-                        inputTokens: result.usage?.promptTokens,
-                        outputTokens: result.usage?.completionTokens,
-                        tokensUsed: result.usage?.totalTokens,
-                        metadata: { requestedModel: result.requestedModel },
+                        inputTokens: usage?.promptTokens,
+                        outputTokens: usage?.completionTokens,
+                        tokensUsed: usage?.totalTokens,
+                        metadata: {
+                          requestedModel: result.requestedModel,
+                          ...(usageAnomaly && { usageAnomaly })
+                        },
                         success: !result.refused && (result.searchCalls ?? 0) > 0
                       }).catch(() => logger.warn('Could not record search usage'));
                       generation?.update({
                         model: result.model,
-                        usageDetails: toLangfuseUsage(result.usage),
+                        usageDetails: toLangfuseUsage(usage),
                         output: {
                           contentCharacters: result.content.length,
                           citations: result.citations.length
@@ -245,17 +258,17 @@ export class SearchCommand {
                           attempt: attempts,
                           refused: result.refused ?? false,
                           searchCalls: result.searchCalls,
-                          usageKnown: result.usage !== undefined
+                          usageKnown: usage !== undefined,
+                          usageAnomaly
                         }
                       });
-                      return result;
+                      return { ...result, usage, usageAnomaly };
                     }
                   );
                   providerSignal.throwIfAborted();
                   const tokens = response.usage?.completionTokens;
-                  if (typeof tokens !== 'number' || !Number.isSafeInteger(tokens) || tokens < 0)
-                    usageKnown = false;
-                  else actualTokens += tokens;
+                  if (tokens === undefined) usageKnown = false;
+                  attemptTokens = Math.max(1, tokens ?? SEARCH_OUTPUT_TOKEN_LIMIT);
                   if (response.searchCalls === undefined) searchCallsKnown = false;
                   else searchCalls += response.searchCalls;
                   if (response.refused) {
@@ -278,11 +291,13 @@ export class SearchCommand {
                     error instanceof Error && /Timeout|Abort/.test(error.name)
                       ? 'timed_out'
                       : 'unavailable';
+                } finally {
+                  actualTokens += attemptTokens;
                 }
               }
               return null;
             },
-            getActualAmount: () => (usageKnown && actualTokens > 0 ? actualTokens : Number.NaN)
+            getActualAmount: () => actualTokens
           });
           signal.throwIfAborted();
           if (!execution.allowed) {
