@@ -2,13 +2,15 @@
 
 ## Conversation and search
 
-Mention Silo to start a conversation. When Silo describes a mentioned member, it prefers their server display name and falls back to their account username. Replies disable mention parsing. Date replies use the configured clock and timezone. An explicit recheck of a current fact uses fresh sources when available.
+Use `/help` for the commands and subcommands registered on this installation, including message actions. Mention Silo to start a conversation. When Silo describes a mentioned member, it prefers their server display name and falls back to their account username. Replies disable mention parsing. Date replies use the configured clock and timezone. An explicit recheck of a current fact uses fresh sources when available.
 
 Use `/search` for an explicit web search when an administrator enables `AGENT_SEARCH_ENABLED` and configures `GOOGLE_SAFE_BROWSING_API_KEY` for citation checks. Silo links supporting sources and reports when it cannot verify a current answer. The conversation graph limits tool calls and applies output safety before delivery and history storage.
 
 ## Community memory
 
 Community memory is available in public server text channels selected by an administrator. `/community-memory channel` requires Manage Server permission. When enabling a channel, automatic capture and manual saves are on by default. Set `automatic:false` for manual saves only, or disable the channel to clear its saved sources.
+
+With Manage Server, run `/community-memory enroll-all` to enable automatic capture in all currently eligible public text channels in your server. Silo posts the notice in each newly enrolled channel first. Existing channel settings, including manual-only capture, are preserved. Run it again to enroll newly created channels or retry failures.
 
 Members participate by default. Use `/community-memory consent enabled:false` to opt out of future capture and remove your saved community messages in that server. `enabled:true` resumes capture for future eligible messages. Community sources expire 30 days after posting. Capture excludes private channels, threads, age-restricted channels, attachments, and direct messages.
 

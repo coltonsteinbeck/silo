@@ -246,7 +246,7 @@ export async function runDiscordRegression({
   }
   assert.equal(calls.filter(call => call === 'patch-notes-status-read').length, 1);
 
-  const helpReplies: Array<Replies[number] & { ephemeral?: boolean }> = [];
+  const helpReplies: Array<Replies[number] & { embeds: Discord.APIEmbed[] }> = [];
   await onInteraction({
     id: syntheticDiscordId(11),
     guildId,
@@ -259,8 +259,18 @@ export async function runDiscordRegression({
     reply: async (payload: (typeof helpReplies)[number]) => helpReplies.push(payload)
   });
   assert.equal(helpReplies.length, 1);
-  assert(helpReplies[0]?.ephemeral);
-  assert.equal(helpReplies[0].content?.includes('/search -'), searchEnabled);
+  assert.equal(helpReplies[0]?.flags, discord.MessageFlags.Ephemeral);
+  const fields = helpReplies[0]?.embeds[0]?.fields;
+  assert(fields);
+  assert.deepEqual(
+    fields.map(f => f.name).sort(),
+    write.body
+      .map(command =>
+        command.type === discord.ApplicationCommandType.Message ? command.name : '/' + command.name
+      )
+      .sort()
+  );
+  assert(fields.find(f => f.name === '/community-memory')?.value.includes('enroll-all'));
 
   const sdk = new SdkClient({
     intents: [discord.GatewayIntentBits.Guilds, discord.GatewayIntentBits.GuildMessages]

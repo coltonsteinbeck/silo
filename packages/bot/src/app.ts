@@ -47,6 +47,7 @@ import {
 import { AdminAdapter } from './database/admin-adapter';
 import { PermissionManager } from './permissions/manager';
 import { createCommands } from './commands';
+import { registeredCommandData } from './commands/help';
 import { DrawCommand } from './commands/draw';
 import { RadioCommand } from './commands/radio';
 import { FeedbackCommand } from './commands/feedback';
@@ -936,11 +937,7 @@ export async function startBot(): Promise<void> {
     }
 
     // Register slash commands
-    const commandData = [
-      ...Array.from(commands.values(), cmd => cmd.data.toJSON()),
-      communityMemoryCommand.toJSON(),
-      saveCommunitySourceCommand.toJSON()
-    ];
+    const commandData = registeredCommandData(commands.values());
 
     try {
       await syncApplicationCommands({
