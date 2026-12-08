@@ -1471,7 +1471,8 @@ export async function startBot(): Promise<void> {
       message.channel.type === ChannelType.GuildText &&
       message.content.length <= 2000 &&
       !message.attachments.size &&
-      captures.canStart(message.id)
+      captures.canStart(message.id) &&
+      captureAdmission.hasCapacity(`${message.guildId}:${message.author.id}`, message.guildId)
     ) {
       void captures
         .run(message.id, async () => {

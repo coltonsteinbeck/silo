@@ -20,8 +20,16 @@ export class AssistantAdmission {
     this.guilds = new RateLimiter(perGuild);
   }
 
+  hasCapacity(userId: string, guildId: string): boolean {
+    return this.users.hasCapacity(userId) && this.guilds.hasCapacity(guildId);
+  }
+
   allowMessage(userId: string, guildId: string): boolean {
-    return this.users.check(userId).allowed && this.guilds.check(guildId).allowed;
+    return (
+      this.guilds.hasCapacity(guildId) &&
+      this.users.check(userId).allowed &&
+      this.guilds.check(guildId).allowed
+    );
   }
 
   allowCommand(command: string, guildId: string): boolean {

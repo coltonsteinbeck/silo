@@ -560,6 +560,30 @@ export async function runDiscordRegression({
       await Promise.all(pending);
     }
     assert.equal(claims.size - recallClaims, searchEnabled ? 12 : 10);
+    const { CommunityMemoryStore } = await import('../../database/community-memory');
+    const eligibility = spyOn(CommunityMemoryStore.prototype, 'captureMode').mockResolvedValue(
+      'automatic'
+    );
+    try {
+      for (let i = 0; i < 12; i++) {
+        sdkIngress.handle({
+          ...packet,
+          id: syntheticDiscordId(600 + i),
+          author: { ...alice, id: syntheticDiscordId(650) },
+          content: 'Meeting notes',
+          mentions: []
+        });
+        await Promise.all(pending);
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      assert.equal(
+        eligibility.mock.calls.length,
+        10,
+        'exhausted author must not occupy a capture slot for eligibility lookup'
+      );
+    } finally {
+      eligibility.mockRestore();
+    }
   } finally {
     await sdk.destroy();
   }
