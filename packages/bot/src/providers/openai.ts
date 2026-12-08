@@ -1,5 +1,9 @@
-import OpenAI, { toFile } from 'openai';
-import { classifyOpenAIImageModelRejection } from './image-rejection';
+import OpenAI, { APIError, toFile } from 'openai';
+import {
+  classifyOpenAIImageModelRejection,
+  ImageModerationDeniedError,
+  imageModerationUnavailable
+} from './image-rejection';
 import {
   localMediaSafety,
   supportedMedia,
@@ -242,10 +246,11 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       { signal, maxRetries: 0 }
     ).catch(() => {
       signal.throwIfAborted();
-      throw new Error('Input or output image moderation unavailable.');
+      throw new Error(imageModerationUnavailable);
     });
-    if (verdict.results?.length !== 1 || verdict.results[0]?.flagged !== false)
-      throw new Error('The image did not pass safety checks.');
+    if (verdict?.results?.length !== 1 || typeof verdict.results[0]?.flagged !== 'boolean')
+      throw new Error(imageModerationUnavailable);
+    if (verdict.results[0].flagged) throw new ImageModerationDeniedError();
     return { ...media, dataUrl };
   }
 
@@ -304,7 +309,6 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       ]);
       signal.throwIfAborted();
       const requestOptions = { signal, maxRetries: 0 };
-      let failureReason: string;
       try {
         const response = references.length
           ? await client.images.edit(
@@ -341,6 +345,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
 
         if (!image.b64_json && !image.url) throw new Error('No image URL from OpenAI');
         let approvedImage = '';
+        let moderationFailure: ImageGenerationResponse['moderationFailure'];
         try {
           // Moderate and deliver the same bytes, including for legacy URL responses.
           const checked = await this.approveImage(
@@ -348,13 +353,16 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
             signal
           );
           approvedImage = checked.dataUrl;
-        } catch {
+        } catch (error) {
           // Generation completed. Withhold the artifact and retain its billable usage.
-          logger.warn('Generated image output moderation unavailable');
+          moderationFailure =
+            error instanceof ImageModerationDeniedError ? 'denied' : 'unavailable';
+          logger.warn('Generated image withheld', { reason: moderationFailure });
         }
         return {
           url: approvedImage,
           moderationPassed: Boolean(approvedImage),
+          ...(moderationFailure && { moderationFailure }),
           model,
           ...(approvedImage && image.revised_prompt && { revisedPrompt: image.revised_prompt }),
           ...(imageUsage && { imageUsage })
@@ -362,7 +370,7 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
       } catch (error) {
         const rejectedModel = classifyOpenAIImageModelRejection(error);
         if (rejectedModel) throw rejectedModel;
-        failureReason =
+        const failureReason =
           error instanceof Error &&
           [
             'No image data from OpenAI',
@@ -371,9 +379,19 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
           ].includes(error.message)
             ? error.message
             : 'provider request failed';
+        const failure = new Error('OpenAI image generation failed: ' + failureReason);
+        if (
+          error instanceof APIError &&
+          typeof error.status === 'number' &&
+          Number.isInteger(error.status) &&
+          error.status >= 400 &&
+          error.status < 600
+        ) {
+          Object.assign(failure, { status: error.status });
+        }
+        logger.error('OpenAI image generation failed', { reason: failureReason });
+        throw failure;
       }
-      logger.error('OpenAI image generation failed', { reason: failureReason });
-      throw new Error('OpenAI image generation failed: ' + failureReason);
     };
   }
 

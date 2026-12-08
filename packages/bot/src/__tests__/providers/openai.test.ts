@@ -212,6 +212,9 @@ describe('OpenAIProvider image editing', () => {
         },
         expect.objectContaining({ maxRetries: 0 })
       );
+      expect(result.moderationFailure).toBe(
+        flagged === false ? undefined : flagged === true ? 'denied' : 'unavailable'
+      );
       expect(result.moderationPassed).toBe(flagged === false);
       expect(result.url).toBe(flagged === false ? 'data:image/png;base64,AQID' : '');
       expect(result.imageUsage).toEqual({ inputTokens: 4, imageInputTokens: 2, outputTokens: 3 });
@@ -260,6 +263,7 @@ describe('OpenAIProvider image editing', () => {
     };
     expect(await provider.generateImage('scene')).toMatchObject({
       model: 'reported-model',
+      moderationFailure: 'unavailable',
       url: '',
       moderationPassed: false,
       imageUsage: { inputTokens: 7, imageInputTokens: 2, outputTokens: 5 }
@@ -501,14 +505,15 @@ describe('OpenAIProvider.generateText Responses contract', () => {
   });
 
   test.each([
-    [41, 0],
-    [0, 101]
-  ])('rejects impossible OpenAI usage details (%d, %d)', async (reasoning, cached) => {
+    [41, 0, 140],
+    [0, 101, 140],
+    [0, 0, 141]
+  ])('rejects impossible OpenAI usage counters (%d, %d, %d)', async (reasoning, cached, total) => {
     const { provider } = setup({
       usage: {
         input_tokens: 100,
         output_tokens: 40,
-        total_tokens: 140,
+        total_tokens: total,
         output_tokens_details: { reasoning_tokens: reasoning },
         input_tokens_details: { cached_tokens: cached }
       }
@@ -712,7 +717,11 @@ describe('OpenAI user-supplied image admission', () => {
                 new Uint8Array([1, 2, 3])
               );
           } else {
-            await expect(run()).rejects.toThrow('image');
+            await expect(run()).rejects.toThrow(
+              flagged === true
+                ? 'The image did not pass safety checks.'
+                : 'Image safety checks are temporarily unavailable.'
+            );
             expect(create).not.toHaveBeenCalled();
             expect(edit).not.toHaveBeenCalled();
           }

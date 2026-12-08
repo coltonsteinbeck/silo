@@ -16,7 +16,10 @@ import {
   type PromptModerationGuard
 } from '../security/command-prompt-moderation';
 import { sanitizeDiscordMassMentions } from '../security/output-sanitizer';
-import { ImageModelRejectedBeforeGenerationError } from '../providers/image-rejection';
+import {
+  ImageModelRejectedBeforeGenerationError,
+  imageModerationUnavailable
+} from '../providers/image-rejection';
 import type { AgentToolRequest, AgentToolResult } from './types';
 
 export interface AgentMediaResult {
@@ -26,6 +29,7 @@ export interface AgentMediaResult {
   prompt: string;
   revisedPrompt?: string;
   moderationPassed?: boolean;
+  moderationFailure?: ImageGenerationResponse['moderationFailure'];
 }
 
 export interface AgentToolExecutionContext {
@@ -172,7 +176,10 @@ export function createProviderToolExecutor(context: AgentToolExecutionContext): 
           return {
             name: 'image_generation',
             status: 'error',
-            message: 'Media generation was blocked by safety checks.'
+            message:
+              result.moderationFailure === 'unavailable'
+                ? imageModerationUnavailable
+                : 'Media generation was blocked by safety checks.'
           };
         }
 

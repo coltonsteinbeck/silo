@@ -97,7 +97,9 @@ describe('assistant response recovery', () => {
     let calls = 0;
     const primary = graphResult(true, 'unsafe candidate');
     primary.response.usage = { promptTokens: 10, completionTokens: 5, totalTokens: 15 };
+    primary.response.provider = 'openai';
     const recovered = graphResult(false, 'A clean answer to the latest prompt.');
+    recovered.response.provider = 'xai';
     recovered.response.usage = { promptTokens: 7, completionTokens: 4, totalTokens: 11 };
     const result = await recoverUnsafeAgentResponse({
       primaryResult: primary,
@@ -111,11 +113,11 @@ describe('assistant response recovery', () => {
     expect(calls).toBe(1);
     expect(result.retryCount).toBe(1);
     expect(result.retrySucceeded).toBe(true);
-    expect(result.result.response.content).toBe(recovered.response.content);
+    expect(result.result.response).toBe(recovered.response);
     expect(result.result.response.usage).toMatchObject({
-      promptTokens: 17,
-      completionTokens: 9,
-      totalTokens: 26
+      promptTokens: 7,
+      completionTokens: 4,
+      totalTokens: 11
     });
     expect(result.originalCandidateHash).toBe('blocked-candidate-hash');
     expect(result.recoveryReason).toBe('safety');
@@ -246,7 +248,7 @@ describe('direct assistant response recovery', () => {
     expect(result.originalContent).toBeNull();
   });
 
-  test('performs exactly one retry for an unsafe primary and merges retry-safe usage', async () => {
+  test('performs exactly one retry for an unsafe primary and preserves retry usage', async () => {
     let retryCalls = 0;
     const assessments = new Map([
       ['unsafe primary', directAssessment('block')],
@@ -276,9 +278,9 @@ describe('direct assistant response recovery', () => {
     expect(result.retrySucceeded).toBe(true);
     expect(result.response.content).toBe('safe retry');
     expect(result.response.usage).toMatchObject({
-      promptTokens: 17,
-      completionTokens: 9,
-      totalTokens: 26
+      promptTokens: 7,
+      completionTokens: 4,
+      totalTokens: 11
     });
     expect(result.originalAssessment).toBe(assessments.get('unsafe primary')!);
     expect(result.originalContent).toBe('unsafe primary');

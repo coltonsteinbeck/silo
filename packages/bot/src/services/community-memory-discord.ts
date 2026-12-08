@@ -186,36 +186,6 @@ export async function captureCommunityMessage(
     );
 }
 
-export async function forgetCommunityMessage(
-  store: CommunityMemoryStore,
-  message: Message | PartialMessage,
-  accepting: () => boolean
-) {
-  if (message.inGuild() && accepting()) await store.forgetSource(sourceKey(message));
-}
-
-export async function forgetCommunityMessages(
-  store: CommunityMemoryStore,
-  messages: Iterable<Message | PartialMessage>,
-  accepting: () => boolean,
-  onFailure: (error: unknown) => void
-) {
-  const retry: (Message | PartialMessage)[] = [];
-  for (const message of messages) {
-    if (!accepting()) return;
-    try {
-      await forgetCommunityMessage(store, message, accepting);
-    } catch (error) {
-      onFailure(error);
-      retry.push(message);
-    }
-  }
-  for (const message of retry) {
-    if (!accepting()) return;
-    await forgetCommunityMessage(store, message, accepting).catch(onFailure);
-  }
-}
-
 export function communityRecallQuery(
   content: string,
   applicationUserId: string

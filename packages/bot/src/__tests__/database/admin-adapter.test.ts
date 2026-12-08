@@ -233,6 +233,7 @@ describe('AdminAdapter cost helpers', () => {
       eventType: 'provider_usage',
       command: 'image_generation',
       provider: 'openai',
+      model: 'fixture-model',
       imageInputTokens: 0,
       success: true
     });
@@ -251,6 +252,24 @@ describe('AdminAdapter cost helpers', () => {
     const events = await adapter.getAnalytics('guild-1', new Date());
     expect(events.map(event => event.imageInputTokens)).toEqual([undefined, 0]);
     expect(events.map(event => event.estimatedCostUsd)).toEqual([undefined, 0]);
+  });
+
+  test('keeps measured text usage unpriced when only the requested model is known', async () => {
+    await adapter.logEvent({
+      guildId: 'guild-1',
+      userId: 'user-1',
+      eventType: 'message_response',
+      provider: 'openai',
+      inputTokens: 12,
+      outputTokens: 14,
+      tokensUsed: 26,
+      metadata: { requestedModel: 'requested-text' },
+      success: true
+    });
+    expect(pool.query.mock.calls).toHaveLength(1);
+    const values = pool.query.mock.calls[0]?.[1];
+    expect(values?.slice(5, 9)).toEqual([null, 12, 14, 26]);
+    expect(values?.[13]).toBeNull();
   });
 
   test('stores an unknown cost when current-status search usage is unavailable', async () => {

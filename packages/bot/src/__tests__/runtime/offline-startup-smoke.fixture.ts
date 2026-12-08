@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mock } from 'bun:test';
 import { strict as assert } from 'node:assert';
+import type { AnalyticsEvent, TextGenerationResponse } from '@silo/core';
 import { runDiscordRegression, syntheticDiscordId } from './discord-regression.fixture';
 
 // Run with: bun --no-env-file packages/bot/src/__tests__/runtime/offline-startup-smoke.fixture.ts
@@ -53,6 +54,9 @@ const persisted: unknown[] = [];
 const deletedTurns: unknown[] = [];
 const previousRows: Array<Record<string, unknown>> = [];
 const modelInputs: unknown[] = [];
+const nextTextResponses: TextGenerationResponse[] = [];
+const analyticsEvents: Array<Omit<AnalyticsEvent, 'id' | 'createdAt'>> = [];
+const quotaAccuracy: unknown[][] = [];
 let moderationUnavailable = false;
 
 mock.module('pg', () => ({
@@ -105,6 +109,9 @@ mock.module(source('database/postgres.ts'), () => ({
       options: { connectionString: databaseUrl },
       query: async (sql: string, values?: unknown[]) => {
         if (sql.includes('app_private.forget_conversation_messages')) deletedTurns.push(values);
+        if (sql.includes('app_private.stage_discord_message_deletions')) {
+          return { rows: (values?.[2] as string[]).map(message_id => ({ message_id })) };
+        }
         if (!sql.includes('INSERT INTO assistant_message_ingress')) return { rows: [] };
         const id = String(values?.[0]);
         if (claims.has(id)) return { rows: [], rowCount: 0 };
@@ -126,6 +133,12 @@ mock.module(source('database/postgres.ts'), () => ({
       message: Parameters<typeof PostgresAdapter.prototype.claimAssistantMessage>[0]
     ) {
       return PostgresAdapter.prototype.claimAssistantMessage.call(this, message);
+    }
+    stageDiscordMessageDeletions(guild: string, channel: string, ids: string[]) {
+      return PostgresAdapter.prototype.stageDiscordMessageDeletions.call(this, guild, channel, ids);
+    }
+    listPendingDiscordMessageDeletions(guild?: string) {
+      return PostgresAdapter.prototype.listPendingDiscordMessageDeletions.call(this, guild);
     }
     forgetConversationMessages(guild: string, channel: string, ids: string[]) {
       return PostgresAdapter.prototype.forgetConversationMessages.call(this, guild, channel, ids);
@@ -193,9 +206,11 @@ if (regression) {
   const registry = await import(source('providers/registry.ts'));
   const promptSafety = await import(source('security/prompt-safety.ts'));
   promptSafety.setPromptSafetyRuntimeForTests({
-    moderationRunner: async () => {
+    moderationRunner: async (text: string) => {
       if (moderationUnavailable) throw new Error('Fixture moderation unavailable');
-      return { flaggedCategories: [], scores: {} };
+      return text === 'Fixture rejected candidate.'
+        ? { flaggedCategories: ['harassment'], scores: { harassment: 1 } }
+        : { flaggedCategories: [], scores: {} };
     }
   });
   mock.module(source('providers/registry.ts'), () => ({
@@ -230,11 +245,13 @@ if (regression) {
             isConfigured: () => true,
             generateText: async (messages: unknown) => {
               modelInputs.push(messages);
-              return {
-                content: 'The chain transfers power.',
-                model: 'fixture-text',
-                usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 }
-              };
+              return (
+                nextTextResponses.shift() ?? {
+                  content: 'The chain transfers power.',
+                  model: 'fixture-text',
+                  usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 }
+                }
+              );
             }
           }
         };
@@ -256,7 +273,9 @@ if (regression) {
         calls.push('patch-notes-status-read');
         return null;
       }
-      async logEvent() {}
+      async logEvent(event: (typeof analyticsEvents)[number]) {
+        analyticsEvents.push(event);
+      }
     }
   }));
   const { QuotaMiddleware } = await import(source('middleware/quota.ts'));
@@ -271,7 +290,9 @@ if (regression) {
       getChargeableTextTokens() {
         return 6;
       }
-      async logAccuracy() {}
+      async logAccuracy(...args: unknown[]) {
+        quotaAccuracy.push(args);
+      }
       async recordUsage() {}
     }
   }));
@@ -356,6 +377,9 @@ try {
       deletedTurns,
       previousRows,
       modelInputs,
+      nextTextResponses,
+      analyticsEvents,
+      quotaAccuracy,
       commandWrites,
       searchEnabled,
       disableModeration: () => {

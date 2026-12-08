@@ -1,6 +1,7 @@
 import { SnowflakeUtil } from 'discord.js';
 import { escapeIdentifier, Pool, PoolClient, type Client, type ClientConfig } from 'pg';
 import { readFileSync, readdirSync, existsSync, statSync } from 'fs';
+import { loopbackPeer } from './loopback-peer';
 import { dirname, join, resolve } from 'path';
 import {
   DatabaseAdapter,
@@ -145,13 +146,17 @@ export function resolvePostgresTransport(
   };
   const host =
     url.searchParams.getAll('host').at(-1) || (hostless ? '' : decodeURIComponent(url.hostname));
-  if (url.protocol !== 'socket:' && !host && environment.PGHOST) {
-    url.searchParams.set('host', environment.PGHOST);
+  const effectiveHost = host || environment.PGHOST || '';
+  const socketUri = url.protocol === 'socket:';
+  if (socketUri && !url.pathname.startsWith('/')) throw new Error('Invalid PostgreSQL socket path');
+  const hostedSupabase = !socketUri && isHostedPostgres(effectiveHost);
+  const unixSocket = socketUri || effectiveHost.startsWith('/');
+  const peer = !unixSocket && !hostedSupabase ? loopbackPeer(effectiveHost) : undefined;
+  if (!socketUri && !host) {
+    const target = effectiveHost || peer;
+    if (!target) throw new Error('No loopback interface available for PostgreSQL.');
+    url.searchParams.set('host', target);
   }
-  const hostedSupabase =
-    url.protocol !== 'socket:' && isHostedPostgres(host || environment.PGHOST || '');
-  const unixSocket =
-    url.protocol === 'socket:' || (host || environment.PGHOST || '').startsWith('/');
   const urlMode = url.searchParams.getAll('sslmode').at(-1);
   const urlSsl = url.searchParams.getAll('ssl').at(-1);
   const mode = urlMode || (ssl || urlSsl ? undefined : environment.PGSSLMODE);
@@ -168,6 +173,7 @@ export function resolvePostgresTransport(
   }
   if (
     hostedSupabase ||
+    (!unixSocket && !peer && !tlsDisabled) ||
     ssl ||
     (!unixSocket && urlMode === 'allow') ||
     (mode && mode !== 'disable' && mode !== 'allow' && !(unixSocket && mode === 'prefer')) ||
@@ -182,6 +188,7 @@ export function resolvePostgresTransport(
     if (url.protocol === 'socket:') url.searchParams.delete('ssl');
     return { connectionString: stringify(), ssl: { rejectUnauthorized: true } };
   }
+  if (peer) url.searchParams.set('host', peer);
   if (urlSslDisabled) {
     url.searchParams.delete('ssl');
     url.searchParams.set('sslmode', 'disable');
@@ -1463,6 +1470,37 @@ export class PostgresAdapter implements DatabaseAdapter {
     );
 
     return result.rows.map(row => this.mapConversationMessageRow(row));
+  }
+
+  async stageDiscordMessageDeletions(guildId: string, channelId: string, messageIds: string[]) {
+    const result = await this.pool.query<{ message_id: string }>(
+      'SELECT message_id FROM app_private.stage_discord_message_deletions($1, $2, $3::text[])',
+      [guildId, channelId, messageIds]
+    );
+    return result.rows.map(row => row.message_id);
+  }
+
+  async listPendingDiscordMessageDeletions(
+    guildId?: string,
+    after?: { guild_id: string; channel_id: string; message_id: string }
+  ) {
+    const result = await this.pool.query<{
+      guild_id: string;
+      channel_id: string;
+      message_id: string;
+      conversation_pending: boolean;
+      community_pending: boolean;
+    }>(
+      `SELECT guild_id, channel_id, message_id, conversation_pending, community_pending
+       FROM app_private.conversation_message_deletions
+       WHERE (conversation_pending OR community_pending)
+         AND deleted_at >= clock_timestamp() - INTERVAL '24 hours'
+         AND ($1::text IS NULL OR guild_id = $1)
+         AND (guild_id, channel_id, message_id) > ($2, $3, $4)
+       ORDER BY guild_id, channel_id, message_id LIMIT 100`,
+      [guildId ?? null, after?.guild_id ?? '', after?.channel_id ?? '', after?.message_id ?? '']
+    );
+    return result.rows;
   }
 
   async forgetConversationMessages(

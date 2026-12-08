@@ -201,6 +201,10 @@ describe('XAIProvider.searchWeb', () => {
                 text: 'Search ',
                 annotations: [
                   {
+                    type: 'other_annotation',
+                    url: 'https://uncited.example/irrelevant'
+                  },
+                  {
                     type: 'url_citation',
                     url: 'https://example.com/one',
                     title: 'First source',

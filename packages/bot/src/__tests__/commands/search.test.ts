@@ -14,8 +14,21 @@ const answer = {
   searchCalls: 1
 };
 
-test('release-note searches disclose overview-only sources without publishing unverified details', () => {
-  const content = formatSearchAnswer(
+test.each([
+  ['The U.S. release is available.', 'The US release is available.'],
+  ['The release is available. [1]', 'The release is available.']
+])('publishes benign search prose: %s', async (input, expected) => {
+  const result = await formatSearchAnswer({
+    ...answer,
+    content: input + '\nUncited reference: https://other.example/article'
+  });
+  expect(result).toContain(expected);
+  expect(result).toContain('<https://example.org/source>');
+  expect(result).not.toContain('other.example');
+});
+
+test('release-note searches disclose overview-only sources without publishing unverified details', async () => {
+  const content = await formatSearchAnswer(
     {
       ...answer,
       content: 'The latest release is v9999, published tomorrow. See its release notes.',
@@ -36,14 +49,14 @@ test.each([
   'https://example.org/blog%5C?utm_source=openai',
   'https://example.org/release-notes%5c',
   'https://example.org/page%5Cdetails'
-])('rejects provider citations with encoded backslashes: %s', url => {
+])('rejects provider citations with encoded backslashes: %s', async url => {
   expect(
-    formatSearchAnswer({ ...answer, citations: [{ url }] }, 'Find the release notes.')
+    await formatSearchAnswer({ ...answer, citations: [{ url }] }, 'Find the release notes.')
   ).toBeNull();
 });
 
-test('rejecting a malformed citation retains other valid specific sources', () => {
-  const content = formatSearchAnswer(
+test('rejecting a malformed citation retains other valid specific sources', async () => {
+  const content = await formatSearchAnswer(
     {
       ...answer,
       citations: [
@@ -63,8 +76,8 @@ test.each([
   'https://example.org/project/releases?utm_source=openai',
   'https://example.org/blog?trk=article&utm_source=openai',
   'https://example.org/release-notes?utm_campaign=release&utm_medium=web'
-])('tracking parameters do not make an overview a release source: %s', url => {
-  const content = formatSearchAnswer(
+])('tracking parameters do not make an overview a release source: %s', async url => {
+  const content = await formatSearchAnswer(
     { ...answer, citations: [{ url }] },
     'Find the release notes.'
   );
@@ -79,15 +92,15 @@ test.each([
   'https://example.org/releases?version=1.2.3',
   'https://example.org/releases?version=1.2.3&utm_source=openai',
   'https://example.org/releases#v1.2.3'
-])('retains a retrieved specific release source: %s', url => {
+])('retains a retrieved specific release source: %s', async url => {
   expect(
-    formatSearchAnswer({ ...answer, citations: [{ url }] }, 'Find the release notes.')
+    await formatSearchAnswer({ ...answer, citations: [{ url }] }, 'Find the release notes.')
   ).toContain('A factual answer.');
 });
 
-test('overview citations remain valid for other search questions', () => {
+test('overview citations remain valid for other search questions', async () => {
   expect(
-    formatSearchAnswer(
+    await formatSearchAnswer(
       { ...answer, citations: [{ url: 'https://example.org/' }] },
       'Where is the project website?'
     )
@@ -118,7 +131,7 @@ afterEach(() => {
     else process.env[key] = savedEnv[key];
   }
 });
-function setup() {
+function setup(urlPolicy?: { allowlistDomains: string[] }) {
   const primary = {
     name: 'openai',
     searchWeb: mock(async (_query: string, _options?: any): Promise<WebSearchResponse> => answer)
@@ -165,7 +178,8 @@ function setup() {
     permissions as any,
     shutdown.signal,
     undefined,
-    logUsage
+    logUsage,
+    urlPolicy
   );
   return {
     primary,
@@ -263,7 +277,7 @@ test('deferred private reply cannot swallow and delete the public answer', async
   expect(original).toBeUndefined();
   expect(publicMessages).toHaveLength(1);
   expect(publicMessages[0]).toMatchObject({
-    content: 'A factual answer.\n\nSources:\nhttps://example.org/source',
+    content: 'A factual answer.\n\nSources:\n<https://example.org/source>',
     allowedMentions: { parse: [] }
   });
 });
@@ -434,11 +448,11 @@ test('uncertain Discord delivery is never retried', async () => {
   expect(f.fallback.searchWeb).not.toHaveBeenCalled();
 });
 
-test('citations are unique HTTPS URLs, bounded with final text', () => {
+test('citations are unique HTTPS URLs, bounded with final text', async () => {
   const authenticatedUrl = new URL('https://example.org');
   authenticatedUrl.username = 'user';
   authenticatedUrl.password = 'pass';
-  const content = formatSearchAnswer({
+  const content = await formatSearchAnswer({
     ...answer,
     content: 'x'.repeat(5000),
     citations: [
@@ -571,4 +585,54 @@ test('command deadline replies even while permission I/O is stalled and prevents
   expect(f.interaction.editReply).toHaveBeenCalledTimes(1);
   expect(f.quota.executeReserved).not.toHaveBeenCalled();
   expect(f.primary.searchWeb).not.toHaveBeenCalled();
+});
+
+test('slash search publishes only policy-approved structured source destinations and charges the original usage', async () => {
+  const f = setup({ allowlistDomains: ['docs.example'] });
+  f.primary.searchWeb.mockResolvedValue({
+    ...answer,
+    content:
+      'The service is available. [Details](https://docs.example/status)\n[Another source](https://uncited.example/path)\nhttps://omitted.example/notice',
+    citations: [{ url: 'https://docs.example/status' }, { url: 'https://other.example/index' }]
+  });
+  await f.run();
+  const content = f.interaction.followUp.mock.calls[0]?.[0].content;
+  expect(content).toContain('The service is available.');
+  expect(content).toContain('https://docs.example/status');
+  for (const host of ['uncited.example', 'omitted.example', 'other.example'])
+    expect(content).not.toContain(host);
+  expect(f.charged()).toBe(answer.usage.completionTokens);
+});
+
+test('configured Safe Browsing must confirm a clean result before publication', async () => {
+  const check = spyOn(globalThis, 'fetch');
+  const policy = { safeBrowsingApiKey: 'synthetic-fixture' };
+  try {
+    for (const response of [
+      new Response(null, { status: 503 }),
+      Response.json({ unexpected: true }),
+      Response.json({ matches: [{}] })
+    ]) {
+      check.mockResolvedValueOnce(response);
+      expect(await formatSearchAnswer(answer, '', 2000, policy)).toBeNull();
+    }
+    check.mockResolvedValueOnce(Response.json({}));
+    expect(await formatSearchAnswer(answer, '', 2000, policy)).toContain(
+      '<https://example.org/source>'
+    );
+    expect(check).toHaveBeenCalledTimes(4);
+  } finally {
+    check.mockRestore();
+  }
+});
+test('only the exact destination of a structured citation can gain a source reference', async () => {
+  const content = await formatSearchAnswer({
+    ...answer,
+    content:
+      'Release 2.1.1 is available. [Details](https://example.org/source)\n[Other page](https://example.org/unlisted)\nVisit notice.example for extra details.'
+  });
+  expect(content).toContain('Release 2.1.1 is available. Details (source 1)');
+  expect(content).not.toContain('unlisted');
+  expect(content).not.toContain('notice.example');
+  expect(content?.match(/https:\/\//g)).toHaveLength(1);
 });

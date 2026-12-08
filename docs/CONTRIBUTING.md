@@ -31,16 +31,18 @@ the reason existing coverage applies in the PR's validation section.
 
 For an application rollback, keep the conversation deletion barrier installed.
 To reverse its schema using the repository migration ledger, stop and drain
-all writers, retain a database backup, then execute the following transaction
+new work, let pending conversation and community deletions finish, stop all writers, retain a database backup, then execute the following transaction
 in `psql` with `ON_ERROR_STOP` enabled against the intended database. This
 removes deletion markers. Reapply pending migrations before starting any writer
 that depends on the barrier.
 
 ```sql
 BEGIN;
+DROP FUNCTION IF EXISTS app_private.stage_discord_message_deletions(text,text,text[]);
 DROP FUNCTION app_private.conversation_write_allowed(text,text,text[],timestamptz);
 DROP FUNCTION app_private.forget_conversation_messages(text,text,text[]);
 DROP TABLE app_private.conversation_message_deletions;
-DELETE FROM public.schema_migrations WHERE filename = '20261207021500_conversation_deletion_barrier.sql';
+DELETE FROM public.schema_migrations WHERE filename IN
+  ('20261207021500_conversation_deletion_barrier.sql','20261208023000_reconcile_discord_message_deletions.sql');
 COMMIT;
 ```

@@ -12,7 +12,6 @@ import type { CommunityMemoryStore } from '../../database/community-memory';
 import {
   captureCommunityMessage,
   CommunityCaptureQueue,
-  forgetCommunityMessages,
   communityRecallQuery,
   findCommunitySourceLinks,
   handleCommunityMemoryCommand
@@ -249,27 +248,4 @@ test('an edit waits for the initial capture of its message only', async () => {
     events.push('recovered');
   });
   expect(events.at(-1)).toBe('recovered');
-});
-
-test('bulk delete continues after a failed write and retries that source', async () => {
-  const ids = ['1', '2', '3'].map(digit => digit.repeat(18));
-  const writes: string[] = [];
-  const store = {
-    forgetSource: async (key: { messageId: string }) => {
-      writes.push(key.messageId);
-      if (writes.length === 2) throw Error('temporary');
-    }
-  } as unknown as CommunityMemoryStore;
-  const errors = mock(() => {});
-  await forgetCommunityMessages(
-    store,
-    ids.map(
-      id =>
-        ({ id, guildId: 'guild', channelId: 'channel', inGuild: () => true }) as unknown as Message
-    ),
-    () => true,
-    errors
-  );
-  expect(writes).toEqual([...ids, ids[1]!]);
-  expect(errors).toHaveBeenCalledTimes(1);
 });

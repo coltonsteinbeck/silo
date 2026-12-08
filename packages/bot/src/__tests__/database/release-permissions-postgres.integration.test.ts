@@ -8,6 +8,7 @@ import { deploymentDetector } from '../../security/deployment';
 import { inactivityScheduler } from '../../security/inactivity-scheduler';
 import { PostgresAdapter } from '../../database/postgres';
 import { AdminAdapter } from '../../database/admin-adapter';
+import { CommunityMemoryStore } from '../../database/community-memory';
 
 const databaseUrl = process.env.SILO_RELEASE_DB_TEST_DATABASE_URL;
 
@@ -648,6 +649,85 @@ test.skipIf(!databaseUrl)(
     } finally {
       await pool.query('DELETE FROM conversation_messages WHERE channel_id=$1', [channel]);
       await Promise.all([writer.disconnect(), remover.disconnect(), pool.end()]);
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'persists only incomplete deletion work within a guild after restart',
+  async () => {
+    const pool = openPool();
+    const remover = new PostgresAdapter(databaseUrl!);
+    const restarted = new PostgresAdapter(databaseUrl!);
+    const community = new CommunityMemoryStore(pool);
+    const guild = randomUUID();
+    const otherGuild = randomUUID();
+    const channel = randomUUID();
+    const first = SnowflakeUtil.generate().toString();
+    const second = SnowflakeUtil.generate().toString();
+    const source = (messageId: string) => ({
+      guildId: guild,
+      channelId: channel,
+      messageId,
+      createdAt: new Date(SnowflakeUtil.timestampFrom(messageId))
+    });
+    try {
+      await community.setChannel(guild, channel, 'automatic');
+      await community.setConsent(guild, 'fixture-author', true);
+      await pool.query(
+        `INSERT INTO app_private.community_memory_sources
+         (guild_id, channel_id, message_id, author_id, body, source_created_at, source_revision, expires_at)
+       SELECT $1, $2, id, 'fixture-author', 'fixture content', now(), now(), now() + INTERVAL '720 hours'
+       FROM unnest($3::text[]) AS ids(id)`,
+        [guild, channel, [first, second]]
+      );
+      expect(
+        new Set(await remover.stageDiscordMessageDeletions(guild, channel, [first, second, first]))
+      ).toEqual(new Set([first, second]));
+      expect(await remover.stageDiscordMessageDeletions(guild, channel, [first, second])).toEqual(
+        []
+      );
+      await remover.stageDiscordMessageDeletions(otherGuild, channel, [first]);
+      await remover.forgetConversationMessages(guild, channel, [first]);
+      await community.forgetSource(source(second));
+
+      const pending = await restarted.listPendingDiscordMessageDeletions(guild);
+      expect(
+        pending.map(row => [row.message_id, row.conversation_pending, row.community_pending])
+      ).toEqual([
+        [first, false, true],
+        [second, true, false]
+      ]);
+      expect(await restarted.listPendingDiscordMessageDeletions(guild, pending[0])).toEqual(
+        pending.slice(1)
+      );
+      expect(await restarted.stageDiscordMessageDeletions(guild, channel, [first, second])).toEqual(
+        []
+      );
+      await restarted.forgetConversationMessages(guild, channel, [second]);
+      await community.forgetSource(source(first));
+      expect(await restarted.listPendingDiscordMessageDeletions(guild)).toEqual([]);
+      expect(await restarted.listPendingDiscordMessageDeletions(otherGuild)).toHaveLength(1);
+      expect(
+        (
+          await pool.query(
+            'SELECT body FROM app_private.community_memory_sources WHERE guild_id = $1',
+            [guild]
+          )
+        ).rows
+      ).toEqual([{ body: null }, { body: null }]);
+    } finally {
+      await pool.query('DELETE FROM app_private.community_memory_channels WHERE guild_id = $1', [
+        guild
+      ]);
+      await pool.query('DELETE FROM app_private.community_memory_consent WHERE guild_id = $1', [
+        guild
+      ]);
+      await pool.query(
+        'DELETE FROM app_private.conversation_message_deletions WHERE guild_id = ANY ($1::text[])',
+        [[guild, otherGuild]]
+      );
+      await Promise.all([remover.disconnect(), restarted.disconnect(), pool.end()]);
     }
   }
 );

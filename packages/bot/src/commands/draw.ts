@@ -27,7 +27,11 @@ import {
 } from '@silo/core';
 import { Command } from './types';
 import { executeCommandMedia, MediaQuotaDeniedError } from './media-execution';
-import { ImageModelRejectedBeforeGenerationError } from '../providers/image-rejection';
+import {
+  ImageModelRejectedBeforeGenerationError,
+  ImageModerationDeniedError,
+  imageModerationUnavailable
+} from '../providers/image-rejection';
 import { ProviderRegistry } from '../providers/registry';
 import { ImageQuotaSettlementPendingError, QuotaMiddleware } from '../middleware/quota';
 import { AdminAdapter } from '../database/admin-adapter';
@@ -243,6 +247,11 @@ export class DrawCommand implements Command {
     context: 'generation' | 'regeneration' | 'edit'
   ): string {
     if (error instanceof Error && [classifierUnavailable, classifierDenied].includes(error.message))
+      return error.message;
+    if (
+      error instanceof ImageModerationDeniedError ||
+      (error instanceof Error && error.message === imageModerationUnavailable)
+    )
       return error.message;
     if (error instanceof MediaQuotaDeniedError) return error.message;
     if (error instanceof ImageQuotaSettlementPendingError) {
@@ -531,7 +540,8 @@ export class DrawCommand implements Command {
         model: result.model || requestedModel,
         prompt: session.prompt,
         revisedPrompt: result.revisedPrompt,
-        moderationPassed: result.moderationPassed
+        moderationPassed: result.moderationPassed,
+        moderationFailure: result.moderationFailure
       },
       { signal }
     );

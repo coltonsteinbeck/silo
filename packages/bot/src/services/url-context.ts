@@ -283,20 +283,23 @@ function evaluatePolicy(
   return { allowed: true, reason: 'policy_pass' };
 }
 
-async function checkSafeBrowsing(url: string, apiKey: string, timeoutMs: number): Promise<boolean> {
+async function checkSafeBrowsing(
+  url: string,
+  apiKey: string,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<boolean | null> {
   if (!apiKey) {
     return false;
   }
 
-  const controller = new globalThis.AbortController();
-  const timeout = setTimeout(() => controller.abort(), Math.min(timeoutMs, 1500));
-
+  const deadline = AbortSignal.timeout(Math.min(timeoutMs, 1500));
   try {
     const response = await fetch(
       `https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${encodeURIComponent(apiKey)}`,
       {
         method: 'POST',
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
         headers: {
           'Content-Type': 'application/json'
         },
@@ -321,21 +324,35 @@ async function checkSafeBrowsing(url: string, apiKey: string, timeoutMs: number)
     );
 
     if (!response.ok) {
-      return false;
+      await response.body?.cancel();
+      return null;
     }
 
-    const data = (await response.json()) as { matches?: unknown[] };
+    const data = JSON.parse((await readBoundedResponseBody(response, 32768)).toString('utf8')) as {
+      matches?: unknown[];
+    };
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      Array.isArray(data) ||
+      (data.matches === undefined && Object.keys(data).length !== 0) ||
+      (data.matches !== undefined && !Array.isArray(data.matches))
+    )
+      return null;
     return Array.isArray(data.matches) && data.matches.length > 0;
   } catch {
-    return false;
-  } finally {
-    clearTimeout(timeout);
+    return null;
   }
 }
 
 export async function screenExternalUrl(
   url: string,
-  options: { policy?: UrlPolicyOptions; timeoutMs?: number } = {}
+  options: {
+    policy?: UrlPolicyOptions;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    requireSafeBrowsingVerdict?: boolean;
+  } = {}
 ): Promise<{ allowed: boolean; reason: string; domain: string }> {
   const policy = buildEffectivePolicy(options.policy);
   const timeoutMs = options.timeoutMs ?? 2500;
@@ -366,8 +383,11 @@ export async function screenExternalUrl(
     const malicious = await checkSafeBrowsing(
       parsed.toString(),
       policy.safeBrowsingApiKey,
-      timeoutMs
+      timeoutMs,
+      options.signal
     );
+    if (malicious === null && options.requireSafeBrowsingVerdict)
+      return { allowed: false, reason: 'safe_browsing_unavailable', domain };
     if (malicious) {
       return { allowed: false, reason: 'safe_browsing_match', domain };
     }

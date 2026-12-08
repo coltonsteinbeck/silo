@@ -18,14 +18,16 @@ test('migration clients receive verified remote settings and credentials outside
     const loopback = Object.values(networkInterfaces())
       .flat()
       .find(entry => entry?.internal && entry.family === 'IPv4')!.address;
-    for (const [target, host, expectedMode] of [
-      ['remote', 'database.example', 'verify-full'],
-      ['local', loopback, 'disable']
-    ]) {
-      const run = spawnSync(process.execPath, [script, target!, 'psql', '-X'], {
+    for (const [target, host, query, expectedMode] of [
+      ['remote', 'database.example', '', 'verify-full'],
+      ['remote', 'database.example', '?sslmode=disable', 'verify-full'],
+      ['local', loopback, '?sslmode=disable', 'disable']
+    ] as const) {
+      const run = spawnSync(process.execPath, [script, target, 'psql', '-X'], {
         env: {
           PATH: dir,
-          SILO_CLIENT_URL: `postgresql://tester:fixture%20only@${host}:5432/test?sslmode=disable`
+          PGSSLMODE: 'disable',
+          SILO_CLIENT_URL: `postgresql://tester:fixture%20only@${host}:5432/test${query}`
         },
         encoding: 'utf8'
       });

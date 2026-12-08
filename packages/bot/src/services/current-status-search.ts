@@ -13,6 +13,7 @@ import {
   quotaOutputTokens,
   SEARCH_OUTPUT_TOKEN_LIMIT
 } from '../providers/usage';
+import type { UrlPolicyOptions } from './url-context';
 import { formatSearchAnswer } from '../commands/search';
 import { hasHistoricalStatusReference, isCurrentStatusQuestion } from './conversation-context';
 import { selectLatestTaskDefiningUserText } from './response-quality';
@@ -124,6 +125,7 @@ export function createCurrentStatusSearch(options: {
   permissions: Pick<PermissionManager, 'getRateLimits'>;
   enabled: boolean;
   limiter?: RateLimiter;
+  urlPolicy?: UrlPolicyOptions;
   shutdownSignal?: AbortSignal;
   logUsage?: (event: Omit<AnalyticsEvent, 'id' | 'createdAt'>) => Promise<void>;
   moderate?: typeof moderateCommandPrompt;
@@ -249,7 +251,7 @@ export function createCurrentStatusSearch(options: {
           completionTokens = quotaOutputTokens(response.usage) ?? null;
           if (response.refused || !response.searchCalls || response.searchCalls < 1) return null;
           const room = Math.min(1900, (input.maxResponseLength ?? 2000) - RESPONSE_INTRO.length);
-          return formatSearchAnswer(response, moderatedQuery, room);
+          return formatSearchAnswer(response, moderatedQuery, room, options.urlPolicy, signal);
         },
         getActualAmount: () => Math.max(1, completionTokens ?? SEARCH_OUTPUT_TOKEN_LIMIT)
       });

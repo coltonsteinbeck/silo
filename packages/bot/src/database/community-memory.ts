@@ -151,12 +151,16 @@ export class CommunityMemoryStore {
   async forgetSource(source: SourceKey) {
     // Retain only the key until the source could no longer be admitted.
     await this.pool.query(
-      `INSERT INTO app_private.community_memory_sources
-         (guild_id, channel_id, message_id, source_created_at, source_revision, expires_at)
-       SELECT $1, $2, $3, $4::timestamptz, $4::timestamptz, $4::timestamptz + interval '720 hours'
-       FROM app_private.community_memory_channels WHERE guild_id = $1 AND channel_id = $2
-         AND $4::timestamptz BETWEEN now() - interval '720 hours' AND now()
-       ON CONFLICT (guild_id, channel_id, message_id) DO UPDATE SET author_id = NULL, body = NULL`,
+      `WITH forgotten AS (
+         INSERT INTO app_private.community_memory_sources
+           (guild_id, channel_id, message_id, source_created_at, source_revision, expires_at)
+         SELECT $1, $2, $3, $4::timestamptz, $4::timestamptz, $4::timestamptz + interval '720 hours'
+         FROM app_private.community_memory_channels WHERE guild_id = $1 AND channel_id = $2
+           AND $4::timestamptz BETWEEN now() - interval '720 hours' AND now()
+         ON CONFLICT (guild_id, channel_id, message_id) DO UPDATE SET author_id = NULL, body = NULL
+       )
+       UPDATE app_private.conversation_message_deletions SET community_pending = false
+       WHERE guild_id = $1 AND channel_id = $2 AND message_id = $3 AND community_pending`,
       [source.guildId, source.channelId, source.messageId, source.createdAt]
     );
   }

@@ -1,3 +1,5 @@
+import { ResponseSizeLimitError } from './public-fetch';
+import { imageModerationUnavailable } from '../providers/image-rejection';
 import { localMediaSafety, unavailable, denied } from './local-media-safety';
 import { downloadMedia, readBoundedMediaResponse } from './media-download';
 import { AttachmentBuilder } from 'discord.js';
@@ -80,10 +82,16 @@ export async function buildMediaReplyPayload(
   options.signal?.throwIfAborted();
   if (media.moderationPassed !== true) {
     return {
-      content: 'Media generation was blocked by safety checks.',
+      content:
+        media.moderationFailure === 'unavailable'
+          ? imageModerationUnavailable
+          : 'Media generation was blocked by safety checks.',
       files: [],
       uploaded: false,
-      failureReason: 'provider moderation rejected media'
+      failureReason:
+        media.moderationFailure === 'unavailable'
+          ? 'provider moderation unavailable'
+          : 'provider moderation rejected media'
     };
   }
   const maxBytes = Math.min(
@@ -124,7 +132,7 @@ export async function buildMediaReplyPayload(
       files: [],
       uploaded: false,
       failureReason:
-        reason === 'Media exceeds size limit'
+        error instanceof ResponseSizeLimitError
           ? 'media exceeds size limit'
           : [denied, unavailable].includes(reason)
             ? reason

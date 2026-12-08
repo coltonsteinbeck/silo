@@ -13,6 +13,8 @@ import {
   createMockInteraction as createBaseInteraction,
   createMockProviderRegistry
 } from '@silo/core/test-setup';
+import { APIError } from 'openai';
+import { OpenAIProvider } from '../../providers/openai';
 import { logger } from '@silo/core';
 import { DrawCommand } from '../../commands/draw';
 import { ImageQuotaSettlementPendingError } from '../../middleware/quota';
@@ -575,12 +577,18 @@ describe('DrawCommand', () => {
       [404, 'unavailable for this model'],
       [429, 'temporarily unavailable from the provider']
     ])('classifies provider status %s without exposing raw errors', async (status, expected) => {
-      const provider = {
-        name: 'openai',
-        generateImage: mock(async () => {
-          const cause = Object.assign(new Error('private provider detail'), { status });
-          throw new Error('OpenAI image generation failed', { cause });
-        })
+      const provider = new OpenAIProvider('fixture-key');
+      (provider as any).client = {
+        images: {
+          generate: async () => {
+            throw APIError.generate(
+              Number(status),
+              { error: { message: 'private provider detail' } },
+              undefined,
+              new globalThis.Headers()
+            );
+          }
+        }
       };
       mockRegistry.getImageProvider = mock(() => provider);
       const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
@@ -588,6 +596,32 @@ describe('DrawCommand', () => {
       expect(interaction._getReplies()[0]).toContain(expected);
       expect(JSON.stringify(interaction._getReplies())).not.toContain('private provider detail');
     });
+
+    test.each([
+      [true, 'blocked by safety checks'],
+      [undefined, 'safety checks are temporarily unavailable']
+    ])(
+      'withholds the generated artifact and distinguishes verdict %p',
+      async (flagged, expected) => {
+        const provider = new OpenAIProvider('fixture-key');
+        (provider as any).client = {
+          images: { generate: async () => ({ data: [{ b64_json: 'AQID' }] }) },
+          moderations: {
+            create: async () => {
+              if (flagged === undefined) throw new Error('private moderation detail');
+              return { results: [{ flagged }] };
+            }
+          }
+        };
+        mockRegistry.getImageProvider = mock(() => provider);
+        const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
+        await command.execute(interaction as any);
+        const replies = JSON.stringify(interaction._getReplies());
+        expect(replies).toContain(String(expected));
+        expect(replies).not.toContain('AQID');
+        expect(replies).not.toContain('private moderation detail');
+      }
+    );
 
     test('preserves a credit-settlement warning when the image deadline expires', async () => {
       const deadline = new AbortController();

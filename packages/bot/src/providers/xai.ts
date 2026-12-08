@@ -581,7 +581,7 @@ export class XAIProvider implements TextProvider, ImageProvider, VideoProvider, 
     const citations = (response.output || [])
       .flatMap(item => item.content || [])
       .flatMap(item => item.annotations || [])
-      .filter(annotation => Boolean(annotation.url))
+      .filter(annotation => annotation.type === 'url_citation' && annotation.url)
       .slice(0, options?.maxResults || 5)
       .map(annotation => ({
         url: annotation.url as string,

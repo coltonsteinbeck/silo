@@ -45,7 +45,10 @@ export function assessProviderUsage(
     isTokenCount(promptTokens) &&
     isTokenCount(completionTokens) &&
     isTokenCount(totalTokens) &&
-    totalTokens >= promptTokens + completionTokens &&
+    // OpenAI reports the sum. Other providers may include additional tokens in their total.
+    (provider === 'openai'
+      ? totalTokens === promptTokens + completionTokens
+      : totalTokens >= promptTokens + completionTokens) &&
     optionalCounters.every(key => usage[key] === undefined || isTokenCount(usage[key])) &&
     (visibleCompletionTokens === undefined || visibleCompletionTokens <= completionTokens) &&
     (!hasInclusiveProviderCounters ||

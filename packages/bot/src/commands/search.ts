@@ -13,6 +13,7 @@ import type { PermissionManager } from '../permissions/manager';
 import { createAgentGraphRuntimeConfig } from '../agent/config';
 import { moderateCommandPrompt } from '../security/command-prompt-moderation';
 import { evaluateSafetyDecision } from '../security/safety-decision';
+import { screenExternalUrl, type UrlPolicyOptions } from '../services/url-context';
 import { sanitizeAssistantOutput } from '../security/output-sanitizer';
 import { withLangfuseSpan, withLangfuseGeneration } from '../telemetry/langfuse-client';
 
@@ -20,33 +21,93 @@ const REFUSAL_PREFIX = /^(?:sorry\b|i(?:'m| am) sorry\b|i (?:cannot|can't|couldn
 const RELEASE_NOTES_LIMITATION =
   'Search found overview pages, but no direct release-notes page. Here are the available sources.';
 
-// Only provider-supplied citations qualify an answer for publication.
-export function formatSearchAnswer(
+// The sources section is the only part of a published answer that can create links.
+// A provider Markdown link may refer to an approved structured citation by position.
+function searchProse(content: string, sources: string[]): string {
+  const reference = (destination: string) => {
+    const canonical = URL.parse(destination)?.href;
+    return canonical ? sources.indexOf(canonical) + 1 : 0;
+  };
+  return content
+    .split('\n')
+    .map(line => {
+      const plain = line
+        .normalize('NFKC')
+        .replace(
+          /!?\[([^[\]\n]{1,256})\]\(<?(https?:\/\/[^\s<>()]+)>?\)/gi,
+          (_match, label: string, destination: string) => {
+            const position = reference(destination);
+            return position ? `${label} (source ${position})` : '';
+          }
+        )
+        .replace(/<?(https?:\/\/[^\s<>()[\]]+)>?/gi, (_match, destination: string) => {
+          const target = destination.replace(/[.,;!?]+$/, '');
+          const position = reference(target);
+          return position ? `(source ${position})${destination.slice(target.length)}` : '';
+        })
+        // Keep initialisms readable without making an exception for dotted text.
+        .replace(
+          /(^|\s)((?:[A-Z]\.){2,})(?=\s|$)/g,
+          (_match, space: string, initials: string) => space + initials.replaceAll('.', '')
+        )
+        // Unlinked citation numbers have no verified destination.
+        .replace(/\s*\[\d{1,3}\](?=[.,!?]?(?:\s|$))/g, '')
+        .replace(/[*_~`]/g, '')
+        .trim();
+      // Discard unresolved link syntax and unsolicited bare domains. Keep ordinary
+      // dates, times and version numbers in otherwise publishable prose.
+      if (
+        /[[\]<>\\@]|\/\/|[\p{L}][\w+.-]*:[^\s]|[\p{L}\p{N}][.。｡][\p{L}]|\b(?:\d+\.){3}\d+\b|[\p{Cf}]/iu.test(
+          plain
+        )
+      )
+        return '';
+      return plain;
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+export async function formatSearchAnswer(
   response: WebSearchResponse,
   query = '',
-  maxCharacters = 2000
-): string | null {
+  maxCharacters = 2000,
+  policy?: UrlPolicyOptions,
+  signal?: AbortSignal
+): Promise<string | null> {
+  if (typeof response.content !== 'string' || !Array.isArray(response.citations)) return null;
   let answer = sanitizeAssistantOutput(response.content);
   if (!answer || REFUSAL_PREFIX.test(answer)) return null;
   const urls = new Set<string>();
-  for (const citation of response.citations) {
-    try {
-      const url = new URL(citation.url);
-      if (
-        url.protocol !== 'https:' ||
-        url.username ||
-        url.password ||
-        /%5c/i.test(url.pathname) ||
-        url.href.length > 300
-      )
-        continue;
-      urls.add(url.href);
-      if (urls.size === 3) break;
-    } catch {
-      /* Invalid citations cannot support an answer. */
-    }
+  // Adapters request three results. Bound screening even for a malformed response.
+  for (const citation of response.citations.slice(0, 12)) {
+    signal?.throwIfAborted();
+    if (typeof citation?.url !== 'string' || /[\\<>\p{Cc}\p{Cf}]/u.test(citation.url)) continue;
+    const url = URL.parse(citation.url);
+    if (
+      !url ||
+      url.protocol !== 'https:' ||
+      (!url.hostname.includes('.') && !url.hostname.startsWith('[')) ||
+      url.username ||
+      url.password ||
+      /%5c/i.test(url.pathname) ||
+      url.href.length > 300 ||
+      urls.has(url.href) ||
+      sanitizeAssistantOutput(url.href) !== url.href
+    )
+      continue;
+    const decision = await screenExternalUrl(url.href, {
+      policy,
+      signal,
+      requireSafeBrowsingVerdict: true
+    });
+    signal?.throwIfAborted();
+    if (!decision.allowed) continue;
+    urls.add(url.href);
+    if (urls.size === 3) break;
   }
   if (!urls.size) return null;
+  answer = searchProse(answer, [...urls]) || 'Search returned these sources.';
   if (
     /\brelease[-\s]+notes?\b/i.test(query) &&
     [...urls].every(value => {
@@ -60,12 +121,10 @@ export function formatSearchAnswer(
   ) {
     answer = RELEASE_NOTES_LIMITATION;
   }
-  const sources = `\n\nSources:\n${[...urls].join('\n')}`;
+  const sources = `\n\nSources:\n${[...urls].map(url => `<${url}>`).join('\n')}`;
   const room = maxCharacters - sources.length;
   if (room < 2) return null;
-  return sanitizeAssistantOutput(
-    `${answer.length > room ? answer.slice(0, room - 1) + '…' : answer}${sources}`
-  );
+  return `${answer.length > room ? answer.slice(0, room - 1) + '…' : answer}${sources}`;
 }
 
 function isTransient(error: unknown): boolean {
@@ -113,7 +172,8 @@ export class SearchCommand {
     private permissions: PermissionManager,
     private shutdownSignal?: AbortSignal,
     private readonly limiter = new RateLimiter(1),
-    private readonly logUsage?: (event: Omit<AnalyticsEvent, 'id' | 'createdAt'>) => Promise<void>
+    private readonly logUsage?: (event: Omit<AnalyticsEvent, 'id' | 'createdAt'>) => Promise<void>,
+    private readonly urlPolicy?: UrlPolicyOptions
   ) {}
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -279,7 +339,13 @@ export class SearchCommand {
                     outcome = 'blocked';
                     return null;
                   }
-                  const content = formatSearchAnswer(response, processedQuery);
+                  const content = await formatSearchAnswer(
+                    response,
+                    processedQuery,
+                    2000,
+                    this.urlPolicy,
+                    signal
+                  );
                   sourceLimitDisclosed = Boolean(content?.startsWith(RELEASE_NOTES_LIMITATION));
                   if (content) return content;
                   outcome = 'no_evidence';

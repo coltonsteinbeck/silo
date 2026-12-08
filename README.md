@@ -208,7 +208,12 @@ For rollout and trace details, see [docs/AGENT_GRAPH.md](docs/AGENT_GRAPH.md).
 
 For the standalone Docker command below, set `SILO_VOICE_QUOTA_DIRECTORY` in
 `.env` to `/var/lib/voice-quota/journal` so the journal uses the mounted volume.
-Set `DATABASE_URL` to your PostgreSQL server and configure TLS for that server.
+Set `DATABASE_URL` to your PostgreSQL server. The bot defaults to certificate-verified
+TLS for remote hosts. Unix sockets and OS-reported loopback addresses allow
+plaintext by default. A name mapped exclusively to loopback in the system hosts
+file is pinned to its numeric address for plaintext connections.
+`DB_SSL=true` requires verified TLS for local connections too. The supplied Compose
+configuration explicitly uses `sslmode=disable` for its private database connection.
 
 ```bash
 # Build a release image from a clean, committed checkout

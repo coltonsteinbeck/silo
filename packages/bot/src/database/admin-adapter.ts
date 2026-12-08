@@ -870,8 +870,8 @@ export class AdminAdapter {
     images?: number;
     voiceMinutes?: number;
   }): Promise<number | null> {
-    const provider = params.provider || 'unknown';
-    const model = params.model || 'unknown';
+    const { provider, model } = params;
+    if (!provider?.trim() || !model?.trim()) return null;
     const isFlare =
       provider === 'openai' &&
       (model === defaultModels.openai.image || model === reportedModelIds.openaiImage);

@@ -1,5 +1,5 @@
 -- The existing guild purge removes the registry row after deleting public guild data.
-CREATE FUNCTION app_private.purge_removed_guild_memory() RETURNS trigger
+CREATE OR REPLACE FUNCTION app_private.purge_removed_guild_memory() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 BEGIN
   -- Sources are removed by the channel foreign key.
@@ -9,7 +9,7 @@ BEGIN
 END
 $$;
 REVOKE ALL ON FUNCTION app_private.purge_removed_guild_memory() FROM PUBLIC;
-CREATE TRIGGER purge_removed_guild_memory AFTER DELETE ON public.guild_registry
+CREATE OR REPLACE TRIGGER purge_removed_guild_memory AFTER DELETE ON public.guild_registry
 FOR EACH ROW EXECUTE FUNCTION app_private.purge_removed_guild_memory();
 
 -- DOWN: DROP TRIGGER purge_removed_guild_memory ON public.guild_registry;

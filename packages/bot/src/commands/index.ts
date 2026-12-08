@@ -112,7 +112,8 @@ export function createCommands(
       permissions,
       shutdownSignal,
       searchLimiter,
-      event => adminDb.logEvent(event)
+      event => adminDb.logEvent(event),
+      config.security?.urlPolicy
     );
     commands.set(search.data.name, search);
   }

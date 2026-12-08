@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import type { EventEmitter } from 'node:events';
 import { access } from 'node:fs/promises';
+import type { AnalyticsEvent, TextGenerationResponse } from '@silo/core';
 import type * as Discord from 'discord.js';
 
 export function syntheticDiscordId(sequence: number): string {
@@ -21,6 +22,9 @@ export async function runDiscordRegression({
   deletedTurns,
   previousRows,
   modelInputs,
+  nextTextResponses,
+  analyticsEvents,
+  quotaAccuracy,
   commandWrites,
   searchEnabled,
   disableModeration
@@ -36,6 +40,9 @@ export async function runDiscordRegression({
   deletedTurns: unknown[];
   previousRows: Array<Record<string, unknown>>;
   modelInputs: unknown[];
+  nextTextResponses: TextGenerationResponse[];
+  analyticsEvents: Array<Omit<AnalyticsEvent, 'id' | 'createdAt'>>;
+  quotaAccuracy: unknown[][];
   commandWrites: Array<{ route: string; body: Array<{ name: string; type: number }> }>;
   searchEnabled: boolean;
   disableModeration: () => void;
@@ -439,11 +446,57 @@ export async function runDiscordRegression({
       !JSON.stringify(persisted.at(-1)).includes(originalText),
       'the handoff must not persist a stale copy of the deleted source'
     );
+    const recoveryStart = analyticsEvents.length;
+    const accuracyStart = quotaAccuracy.length;
+    const anomalousUsage = {
+      reason: 'invalid_counters',
+      reportedUsage: { promptTokens: 10, completionTokens: 5, totalTokens: 16 }
+    } as const;
+    nextTextResponses.push(
+      {
+        content: 'Fixture rejected candidate.',
+        provider: 'openai',
+        model: 'fixture-openai-reported',
+        requestedModel: 'fixture-openai-requested',
+        usageAnomaly: anomalousUsage
+      },
+      {
+        content: 'A gear transmits rotational force.',
+        provider: 'xai',
+        model: 'fixture-xai-reported',
+        requestedModel: 'fixture-xai-requested',
+        usage: { promptTokens: 13, completionTokens: 7, totalTokens: 20 }
+      }
+    );
+    sdkIngress.handle({
+      ...packet,
+      id: syntheticDiscordId(26),
+      content: `<@${appId}> Explain how a gear works.`,
+      mentions: [bot]
+    });
+    await Promise.all(pending);
+    assert.equal(responses.at(-1)?.content, 'A gear transmits rotational force.');
+    const [primaryUsage, recoveredUsage] = analyticsEvents.slice(recoveryStart);
+    assert.equal(analyticsEvents.length - recoveryStart, 2);
+    assert.equal(primaryUsage?.eventType, 'provider_usage');
+    assert.equal(primaryUsage?.provider, 'openai');
+    assert.equal(primaryUsage?.model, 'fixture-openai-reported');
+    assert.equal(primaryUsage?.metadata?.requestedModel, 'fixture-openai-requested');
+    assert.deepEqual(primaryUsage?.metadata?.usageAnomaly, anomalousUsage);
+    assert.equal(primaryUsage?.tokensUsed, undefined);
+    assert.equal(recoveredUsage?.eventType, 'message_response');
+    assert.equal(recoveredUsage?.provider, 'xai');
+    assert.equal(recoveredUsage?.model, 'fixture-xai-reported');
+    assert.equal(recoveredUsage?.metadata?.requestedModel, 'fixture-xai-requested');
+    assert.equal(recoveredUsage?.metadata?.usageAnomaly, undefined);
+    assert.equal(recoveredUsage?.tokensUsed, 20);
+    assert.equal(quotaAccuracy.length, accuracyStart, 'partial usage cannot describe the turn');
+
     disableModeration();
     sdkIngress.handle({ ...packet, id: syntheticDiscordId(10) });
     await Promise.all(pending);
-    assert.equal(modelInputs.length, 4, 'safety outage must prevent generation');
-    assert.equal(responses.length, 5, 'safety outage must return one controlled reply');
+    assert.equal(modelInputs.length, 6, 'safety outage must prevent generation');
+    assert.equal(responses.length, 6, 'safety outage must return one controlled reply');
     const outageResponse = responses.at(-1);
     assert(outageResponse);
     assert.notEqual(outageResponse.content, 'The chain transfers power.');

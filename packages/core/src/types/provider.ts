@@ -69,6 +69,7 @@ export interface ImageGenerationResponse {
   revisedPrompt?: string;
   model?: string;
   moderationPassed?: boolean;
+  moderationFailure?: 'denied' | 'unavailable';
   imageUsage?: {
     inputTokens: number;
     imageInputTokens: number;

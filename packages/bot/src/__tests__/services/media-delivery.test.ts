@@ -32,6 +32,34 @@ describe('media delivery', () => {
     }
   });
 
+  test.each([
+    [200, 'image/png', '4', 'media exceeds size limit'],
+    [200, 'image/png', null, 'media exceeds size limit'],
+    [403, 'image/png', '4', 'media download failed'],
+    [200, 'text/plain', '4', 'media download failed']
+  ] as const)('classifies HTTPS response %d %s length %p', async (status, type, length, reason) => {
+    const payload = await buildMediaReplyPayload(
+      {
+        kind: 'image',
+        moderationPassed: true,
+        url: 'https://example.com/image.png',
+        prompt: 'scene'
+      },
+      {
+        maxBytes: 3,
+        fetchImpl: mock(
+          async () =>
+            new Response(new Uint8Array(4), {
+              status,
+              headers: { 'content-type': type, ...(length && { 'content-length': length }) }
+            })
+        ) as unknown as typeof fetch
+      }
+    );
+    expect(payload.failureReason).toBe(reason);
+    expect(payload.files).toEqual([]);
+  });
+
   test('reports decoded oversize data separately from empty content', async () => {
     const payload = await buildMediaReplyPayload(
       {
