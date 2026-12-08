@@ -1471,14 +1471,17 @@ export async function startBot(): Promise<void> {
       message.channel.type === ChannelType.GuildText &&
       message.content.length <= 2000 &&
       !message.attachments.size &&
-      captures.canStart(message.id) &&
-      captureAdmission.allowMessage(`${message.guildId}:${message.author.id}`, message.guildId)
+      captures.canStart(message.id)
     ) {
       void captures
         .run(message.id, async () => {
           if (await admitted)
-            await captureCommunityMessage(communityMemory, message, false, () =>
-              acceptsCommunityEvent(message.guildId)
+            await captureCommunityMessage(
+              communityMemory,
+              message,
+              false,
+              () => acceptsCommunityEvent(message.guildId),
+              (guild, author) => captureAdmission.allowMessage(`${guild}:${author}`, guild)
             );
         })
         .catch(logCommunityEventError);

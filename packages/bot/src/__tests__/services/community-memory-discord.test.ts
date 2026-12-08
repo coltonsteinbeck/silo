@@ -218,6 +218,27 @@ test.each([
   expect(capture).toHaveBeenCalledTimes(eligible ? 1 : 0);
 });
 
+test('unselected messages spend no capture allowance', async () => {
+  const { message, guild } = fixture();
+  const source = {
+    ...message,
+    guild,
+    inGuild: () => true,
+    partial: false,
+    id: '1'.repeat(18),
+    createdAt: new Date(),
+    editedAt: null
+  } as unknown as Message;
+  const captureMode = mock(async (): Promise<'automatic' | null> => null);
+  const store = { captureMode } as unknown as CommunityMemoryStore;
+  const admit = mock(() => false);
+  await captureCommunityMessage(store, source, false, () => true, admit);
+  expect(admit).not.toHaveBeenCalled();
+  captureMode.mockResolvedValue('automatic');
+  await captureCommunityMessage(store, source, false, () => true, admit);
+  expect(admit).toHaveBeenCalledTimes(1);
+});
+
 test('automatic capture stops when all slots are busy and resumes after completion', async () => {
   const queue = new CommunityCaptureQueue();
   let release!: () => void;

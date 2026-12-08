@@ -673,3 +673,16 @@ test('verified search keeps plain link labels and matches complete parenthesized
   expect(content).toContain('Avoid old docs.');
   expect(content?.match(/https:\/\//g)).toHaveLength(1);
 });
+
+test('an approved bare URL ending in punctuation keeps its own source number', async () => {
+  const plain = 'https://example.org/article';
+  const exact = plain + ')';
+  const content = await formatVerified({
+    ...answer,
+    content: `Read ${exact}\nThen ${exact}.\nSee ${plain}`,
+    citations: [{ url: plain }, { url: exact }]
+  });
+  expect(content).toContain('Read (source 2)');
+  expect(content).toContain('Then (source 2).');
+  expect(content).toContain('See (source 1)');
+});

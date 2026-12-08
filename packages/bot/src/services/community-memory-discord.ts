@@ -161,14 +161,15 @@ export async function captureCommunityMessage(
   store: CommunityMemoryStore,
   message: Message | PartialMessage,
   editing: boolean,
-  accepting: () => boolean
+  accepting: () => boolean,
+  admit?: (guildId: string, authorId: string) => boolean
 ) {
   if (!message.inGuild() || message.author?.bot || !accepting()) return;
   if (message.partial && !(await store.channelEnabled(message.guildId, message.channelId))) return;
   const complete = message.partial ? await message.fetch() : message;
   const key = sourceKey(complete);
   const mode = await store.captureMode(key, complete.author.id, editing);
-  if (!mode) return;
+  if (!mode || (admit && !admit(key.guildId, complete.author.id))) return;
   const channel = await accessibleChannel(complete.guild, complete.channelId, complete.author.id);
   const fresh = await channel?.messages.fetch({ message: complete.id, force: true, cache: false });
   if (!accepting()) return;
