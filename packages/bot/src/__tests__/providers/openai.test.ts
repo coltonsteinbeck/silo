@@ -353,6 +353,38 @@ describe('OpenAIProvider image editing', () => {
     expect(edit.mock.calls[0]?.[0]).toMatchObject({ prompt: 'make blue', n: 1 });
     expect(edit.mock.calls[0]?.[1]).toMatchObject({ maxRetries: 0 });
   });
+  test('keeps the image preparation deadline when the caller supplies a signal', async () => {
+    const caller = new AbortController();
+    const deadline = new AbortController();
+    const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    const provider = new OpenAIProvider('sk-test');
+    const moderationSignals: AbortSignal[] = [];
+    const edit = mock(async () => ({ data: [{ b64_json: 'BAUG' }] }));
+    (provider as any).client = {
+      images: { edit },
+      moderations: {
+        create: async (_body: unknown, options?: { signal?: AbortSignal }) => {
+          if (options?.signal) moderationSignals.push(options.signal);
+          return { results: [{ flagged: false }] };
+        }
+      }
+    };
+    try {
+      await provider.generateImage('make blue', {
+        referenceImages: ['data:image/png;base64,aGVsbG8='],
+        signal: caller.signal
+      });
+      const referenceSignal = moderationSignals[0];
+      expect(timeout.mock.calls.filter(call => call[0] === 180_000)).toHaveLength(2);
+      expect(referenceSignal).toBeDefined();
+      expect(referenceSignal).not.toBe(caller.signal);
+      deadline.abort();
+      expect(referenceSignal?.aborted).toBe(true);
+      expect(caller.signal.aborted).toBe(false);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
   test.each(['gpt-image-1', 'gpt-image-1.5', 'gpt-image-2', 'gpt-image-2.5-flare'])(
     'rejects unsupported input fidelity before any edit call: %s',
     async model => {
