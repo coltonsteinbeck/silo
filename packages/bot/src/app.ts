@@ -83,7 +83,7 @@ import {
 } from './security';
 import { resolveConversationTurnDisposition } from './services/conversation-turn-disposition';
 import { evaluateExactFinalDeliveryText } from './services/final-delivery-safety';
-import { deliverAssistantReply } from './services/assistant-delivery';
+import { deliverAssistantReply, discordDenied, replyDenied } from './services/assistant-delivery';
 import { hashPrompt } from './security/prompt-policy';
 import { sanitizeAssistantOutput, sanitizeDiscordMassMentions } from './security/output-sanitizer';
 import { IMAGE_QUOTA_SETTLEMENT_PENDING, QuotaMiddleware } from './middleware/quota';
@@ -1488,6 +1488,7 @@ export async function startBot(): Promise<void> {
     if (!(await shouldHandleAssistantMessage(message, botUserId)) || !admitsEvent(message.guildId))
       return;
 
+    if (replyDenied(message)) return;
     try {
       const admitted = await db.claimAssistantMessage({
         messageId: message.id,
@@ -1555,6 +1556,7 @@ export async function startBot(): Promise<void> {
           });
         }
       } catch (error) {
+        if (discordDenied(error)) return;
         logCommunityEventError(error);
         if (acceptsCommunityEvent(guildId)) {
           await message
@@ -2961,6 +2963,9 @@ export async function startBot(): Promise<void> {
                     tool => tool.name === 'image_generation' || tool.name === 'video_generation'
                   )
                 ) {
+                  if (replyDenied(message, true)) {
+                    throw Object.assign(new Error('Attachment permission denied'), { code: 50013 });
+                  }
                   // Media keeps its existing longer allowance, bounded from turn ingress.
                   textRoute.options.signal?.throwIfAborted();
                   const mediaBudgetMs = requestedTools.some(
@@ -3981,6 +3986,7 @@ export async function startBot(): Promise<void> {
             assistantIncidentWasQualityOnly
           });
 
+          if (replyDenied(message, replyFiles.length > 0)) return;
           const deliveredReply = await deliverAssistantReply(
             message,
             responseContent,
@@ -4217,6 +4223,7 @@ export async function startBot(): Promise<void> {
             logger.error('Failed to complete post-response writes:', err);
           });
         } catch (error) {
+          if (discordDenied(error)) return;
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
           messageTrace?.update({
             level: 'ERROR',
