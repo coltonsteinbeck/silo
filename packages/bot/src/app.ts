@@ -1545,6 +1545,7 @@ export async function startBot(): Promise<void> {
     )
       return;
     recordGuildActivity(guildId);
+    let recallReply: string | undefined;
     if (recall && message.inGuild()) {
       try {
         const links = await findCommunitySourceLinks(
@@ -1554,27 +1555,14 @@ export async function startBot(): Promise<void> {
           message.author.id,
           recall
         );
-        if (acceptsCommunityEvent(guildId)) {
-          await message.reply({
-            content: links.length
-              ? links.map(link => `<${link}>`).join('\n')
-              : 'No accessible community sources matched.',
-            allowedMentions: { repliedUser: false, parse: [] }
-          });
-        }
+        recallReply = links.length
+          ? links.map(link => `<${link}>`).join('\n')
+          : 'No accessible community sources matched.';
       } catch (error) {
         if (discordDenied(error)) return;
         logCommunityEventError(error);
-        if (acceptsCommunityEvent(guildId)) {
-          await message
-            .reply({
-              content: 'Community memory is temporarily unavailable. Please try again later.',
-              allowedMentions: { repliedUser: false, parse: [] }
-            })
-            .catch(() => {});
-        }
+        recallReply = 'Community memory is temporarily unavailable. Please try again later.';
       }
-      return;
     }
 
     let requestQuota: AuxiliaryQuota | undefined;
@@ -1584,18 +1572,20 @@ export async function startBot(): Promise<void> {
         () => withLangfuseRootTrace(options, fn)
       );
     await withMentionTrace(
-      {
-        name: 'discord.message.mention',
-        traceName: 'discord.message.mention',
-        userId: hashDiscordUserId(message.author.id),
-        sessionId: `${guildId}:${message.channelId}`,
-        metadata: {
-          ...buildLangfuseTraceMetadata(rootTraceMetadataInput),
-          attachmentCount: message.attachments.size,
-          mentionCount: message.mentions.users.size
-        },
-        tags: buildLangfuseTags(rootTraceMetadataInput)
-      },
+      recallReply !== undefined
+        ? { name: 'discord.message.mention' }
+        : {
+            name: 'discord.message.mention',
+            traceName: 'discord.message.mention',
+            userId: hashDiscordUserId(message.author.id),
+            sessionId: `${guildId}:${message.channelId}`,
+            metadata: {
+              ...buildLangfuseTraceMetadata(rootTraceMetadataInput),
+              attachmentCount: message.attachments.size,
+              mentionCount: message.mentions.users.size
+            },
+            tags: buildLangfuseTags(rootTraceMetadataInput)
+          },
       async (messageTrace, langfuseTraceId) => {
         const report = exportReply(langfuseTraceId);
         let deliveryStarted = false;
@@ -1616,6 +1606,10 @@ export async function startBot(): Promise<void> {
         };
         let imageRejectionSettlementPending = false;
         try {
+          if (recallReply !== undefined) {
+            if (acceptsCommunityEvent(guildId)) await sendReply(recallReply);
+            return;
+          }
           const requestStart = Date.now();
           const requestMonotonicStart = performance.now();
           void message.channel.sendTyping().catch(error => {

@@ -183,6 +183,17 @@ describe('bounded graph Langfuse e2e trace', () => {
         })
       ).rejects.toBe(failure);
       await observeReply('delivery', report, null);
+      const cancelled = AbortSignal.abort();
+      await expect(
+        observeReply(
+          'delivery',
+          report,
+          async () => {
+            throw new Error('unexpected dispatch');
+          },
+          cancelled
+        )
+      ).rejects.toBe(cancelled.reason);
       for (const error of [
         failure,
         Object.assign(new Error('private text'), { name: 'AbortError' }),
@@ -202,8 +213,9 @@ describe('bounded graph Langfuse e2e trace', () => {
       { outcome: 'delivered' },
       { outcome: 'failed', category: 'storage' },
       { outcome: 'denied' },
+      { outcome: 'skipped', category: 'cancelled' },
       { outcome: 'denied' },
-      { outcome: 'skipped' },
+      { outcome: 'unknown', category: 'transport' },
       { outcome: 'unknown' }
     ]);
     for (const stage of stages)

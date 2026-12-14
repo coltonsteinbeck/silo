@@ -66,7 +66,6 @@ export async function observeReply<T>(
   } catch (error) {
     if (stage === 'persistence') record('failed', 'storage');
     else if (discordDenied(error)) record('denied', 'permission', 0);
-    else if (error instanceof Error && error.name === 'AbortError') record('skipped', 'cancelled');
     else if (
       error instanceof Error &&
       'status' in error &&
