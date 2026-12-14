@@ -75,7 +75,7 @@ test('a deadline before dispatch skips delivery but a transport timeout is ambig
     events.push(event);
   };
   const send = mock(async () => {
-    throw new DOMException('transport', 'TimeoutError');
+    throw new globalThis.DOMException('transport', 'TimeoutError');
   });
   await expect(observeReply('delivery', report, send, createTimedAbortSignal(0))).rejects.toThrow();
   expect(send).not.toHaveBeenCalled();
