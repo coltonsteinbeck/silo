@@ -175,6 +175,14 @@ Notes:
 - The app uses `LANGFUSE_BASE_URL`. If you use the Langfuse CLI separately, you may also want `LANGFUSE_HOST` set to the same value.
 - When the bounded agent graph is enabled, the same Langfuse wrapper records graph node spans, safety guardrails, model generations, tool budgets, and graph outcomes. No separate Langfuse callback stack is required.
 
+### Verify Langfuse coverage offline
+
+Run `bun --no-env-file test packages/bot/src/__tests__/agent/langfuse-graph.e2e.test.ts packages/bot/src/__tests__/telemetry/langfuse-usage.test.ts`. The fake exporter needs no account or credentials. Match each generation’s reported model and the `input` and `output` token units. The fixture uses illustrative rates of $1 and $4 per million tokens. For 1,000 input and 500 output tokens, `fixture-priced` costs $0.003. The same usage with `fixture-free` costs $0 because both rates are explicitly zero. The unmatched retry has unknown cost. Missing or incomplete counters leave usage unknown.
+
+Count each attempt once. The provider’s `total`, cached input and reasoning details overlap the other counters. Never add them again. Pricing coverage has no effect on reply admission or quotas.
+
+Delivery and persistence outcomes appear separately under the message trace. Set `LANGFUSE_DELIVERY_SCORES` to `true` with tracing enabled to score confirmed sends and definitive rejections. Cancellations, preflight denials and uncertain delivery remain unscored.
+
 ### Bounded Agent Graph
 
 Discord message responses run through the bounded LangGraph orchestration layer by default. Keep the off/shadow switches available only for emergency rollback and debugging.

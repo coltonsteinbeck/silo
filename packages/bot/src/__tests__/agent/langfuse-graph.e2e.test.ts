@@ -230,6 +230,56 @@ describe('bounded graph Langfuse e2e trace', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  test('exports usage once per attempt and distinguishes free, unmatched and missing usage', async () => {
+    const { generationDetails } = await import('../../telemetry/langfuse-usage');
+    observations.length = 0;
+    const usage = {
+      promptTokens: 1000,
+      completionTokens: 500,
+      totalTokens: 1500,
+      cacheReadTokens: 750,
+      reasoningTokens: 250
+    };
+    const attempts = [
+      { model: 'fixture-priced', usage },
+      { model: 'fixture-retry', usage },
+      { model: 'fixture-free', usage },
+      { model: 'fixture-priced' }
+    ];
+    await telemetry.withLangfuseRootTrace({ name: 'message' }, async () => {
+      for (const attempt of attempts) {
+        await telemetry.withLangfuseGeneration(
+          { name: 'attempt', model: 'requested' },
+          async generation => {
+            generation?.update(
+              generationDetails({ ...attempt, content: 'private fixture' }, 'test', 'requested')
+            );
+          }
+        );
+      }
+    });
+    const records = observations.filter(o => o.type === 'generation');
+    expect(records).toHaveLength(4);
+    const rates = new Map([
+      ['fixture-priced', { input: 1, output: 4 }],
+      ['fixture-free', { input: 0, output: 0 }]
+    ]);
+    const costs = records.map(record => {
+      const update = record.updates.at(-1)!;
+      const counts = update.usageDetails as
+        { input: number; output: number; total: number } | undefined;
+      if (!counts) return 'missing usage';
+      expect(counts).toEqual({ input: 1000, output: 500, total: 1500 });
+      const rate = rates.get(String(update.model));
+      return rate
+        ? (counts.input * rate.input + counts.output * rate.output) / 1_000_000
+        : 'unmatched';
+    });
+    expect(costs).toEqual([0.003, 'unmatched', 0, 'missing usage']);
+    expect(observations.flatMap(o => o.updates).filter(u => u.usageDetails)).toHaveLength(3);
+    expect(JSON.stringify(records)).not.toContain('private fixture');
+  });
+
   test('records root trace and graph node observations for a searched Discord turn', async () => {
     observations.length = 0;
 

@@ -5,7 +5,7 @@ import {
   type AuxiliaryQuota
 } from './middleware/auxiliary-quota';
 import { performance } from 'node:perf_hooks';
-import { toLangfuseUsage } from './telemetry/langfuse-usage';
+import { generationDetails } from './telemetry/langfuse-usage';
 import {
   Client,
   ChannelType,
@@ -2961,11 +2961,6 @@ export async function startBot(): Promise<void> {
                 webSearchEnabled: agentGraphConfig.searchEnabled
               });
               let providerResponse: Awaited<ReturnType<typeof textProvider.generateText>>;
-              const generationAttribution = (response: TextGenerationResponse) => ({
-                provider: response.provider || textProvider.name,
-                requestedModel: response.requestedModel ?? requestedTextModel
-              });
-
               if (graphActive) {
                 if (
                   requestedTools.some(
@@ -3272,17 +3267,9 @@ export async function startBot(): Promise<void> {
                       maxTokens: maxTextResponseTokens,
                       temperature: 0.6
                     });
-                    directGeneration?.update({
-                      model: candidate.model || requestedTextModel || textProvider.name,
-                      metadata: generationAttribution(candidate),
-                      usageDetails: toLangfuseUsage(candidate.usage),
-                      output: {
-                        outputCharacters: candidate.content.length,
-                        hasContent: Boolean(candidate.content.trim()),
-                        finishReason: candidate.finishReason || null,
-                        providerFinishReason: candidate.providerFinishReason || null
-                      }
-                    });
+                    directGeneration?.update(
+                      generationDetails(candidate, textProvider.name, requestedTextModel)
+                    );
                     return candidate;
                   }
                 );
@@ -3367,17 +3354,9 @@ export async function startBot(): Promise<void> {
                           maxTokens: maxTextResponseTokens,
                           temperature: 0.2
                         });
-                        retryGeneration?.update({
-                          model: candidate.model || requestedTextModel || textProvider.name,
-                          metadata: generationAttribution(candidate),
-                          usageDetails: toLangfuseUsage(candidate.usage),
-                          output: {
-                            outputCharacters: candidate.content.length,
-                            hasContent: Boolean(candidate.content.trim()),
-                            finishReason: candidate.finishReason || null,
-                            providerFinishReason: candidate.providerFinishReason || null
-                          }
-                        });
+                        retryGeneration?.update(
+                          generationDetails(candidate, textProvider.name, requestedTextModel)
+                        );
                         return candidate;
                       }
                     );
@@ -3421,17 +3400,9 @@ export async function startBot(): Promise<void> {
                                 maxTokens: maxTextResponseTokens,
                                 temperature: 0.2
                               });
-                              retryGeneration?.update({
-                                model: candidate.model || requestedTextModel || textProvider.name,
-                                metadata: generationAttribution(candidate),
-                                usageDetails: toLangfuseUsage(candidate.usage),
-                                output: {
-                                  outputCharacters: candidate.content.length,
-                                  hasContent: Boolean(candidate.content.trim()),
-                                  finishReason: candidate.finishReason || null,
-                                  providerFinishReason: candidate.providerFinishReason || null
-                                }
-                              });
+                              retryGeneration?.update(
+                                generationDetails(candidate, textProvider.name, requestedTextModel)
+                              );
                               return candidate;
                             }
                           );
@@ -3473,17 +3444,9 @@ export async function startBot(): Promise<void> {
                                 maxTokens: maxTextResponseTokens,
                                 temperature: 0.2
                               });
-                              retryGeneration?.update({
-                                model: candidate.model || requestedTextModel || textProvider.name,
-                                metadata: generationAttribution(candidate),
-                                usageDetails: toLangfuseUsage(candidate.usage),
-                                output: {
-                                  outputCharacters: candidate.content.length,
-                                  hasContent: Boolean(candidate.content.trim()),
-                                  finishReason: candidate.finishReason || null,
-                                  providerFinishReason: candidate.providerFinishReason || null
-                                }
-                              });
+                              retryGeneration?.update(
+                                generationDetails(candidate, textProvider.name, requestedTextModel)
+                              );
                               return candidate;
                             }
                           );
