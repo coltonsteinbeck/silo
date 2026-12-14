@@ -1,5 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import type { Config } from '@silo/core';
+import { throwIfDispatchExpired } from '../runtime/abort-signals';
 import { discordDenied } from '../services/assistant-delivery';
 import { createLangfuseApiClient, withLangfuseSpan } from './langfuse-client';
 
@@ -37,7 +38,8 @@ export function replyExporter(config: Config, createClient = createLangfuseApiCl
 export async function observeReply<T>(
   stage: Stage,
   report: Export,
-  operation: (() => Promise<T>) | null
+  operation: (() => Promise<T>) | null,
+  signal?: AbortSignal
 ): Promise<T | undefined> {
   const start = performance.now();
   function record(outcome: Outcome, category: Category, score?: 0 | 1) {
@@ -49,6 +51,12 @@ export async function observeReply<T>(
   if (!operation) {
     record('denied', 'permission');
     return;
+  }
+  try {
+    throwIfDispatchExpired(signal);
+  } catch (error) {
+    record('skipped', 'cancelled');
+    throw error;
   }
   try {
     const result = await operation();

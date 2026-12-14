@@ -66,3 +66,23 @@ test('only definite destination denials block replies', () => {
   expect(discordDenied(Object.assign(new Error(), { code: 50013 }))).toBe(true);
   expect(discordDenied(new Error('unknown'))).toBe(false);
 });
+
+test('a deadline before dispatch skips delivery but a transport timeout is ambiguous', async () => {
+  const { observeReply } = await import('../../telemetry/reply-outcome');
+  const { createTimedAbortSignal } = await import('../../runtime/abort-signals');
+  const events: unknown[] = [];
+  const report = async (event: unknown) => {
+    events.push(event);
+  };
+  const send = mock(async () => {
+    throw new DOMException('transport', 'TimeoutError');
+  });
+  await expect(observeReply('delivery', report, send, createTimedAbortSignal(0))).rejects.toThrow();
+  expect(send).not.toHaveBeenCalled();
+  await expect(observeReply('delivery', report, send)).rejects.toThrow();
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(events).toMatchObject([
+    { outcome: 'skipped', category: 'cancelled' },
+    { outcome: 'unknown', category: 'transport' }
+  ]);
+});

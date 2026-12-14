@@ -1599,6 +1599,21 @@ export async function startBot(): Promise<void> {
       async (messageTrace, langfuseTraceId) => {
         const report = exportReply(langfuseTraceId);
         let deliveryStarted = false;
+        const sendReply = (
+          content: string,
+          files: AttachmentBuilder[] = [],
+          signal = commandShutdown.signal
+        ) => {
+          deliveryStarted = true;
+          return observeReply(
+            'delivery',
+            report,
+            replyDenied(message, files.length > 0)
+              ? null
+              : () => deliverAssistantReply(message, content, files),
+            signal
+          );
+        };
         let imageRejectionSettlementPending = false;
         try {
           const requestStart = Date.now();
@@ -1676,10 +1691,7 @@ export async function startBot(): Promise<void> {
                 message.author.id,
                 message.channelId
               );
-              await message.reply({
-                content: 'Your request could not be admitted. Check your quota privately.',
-                allowedMentions: { parse: [], repliedUser: false }
-              });
+              await sendReply('Your request could not be admitted. Check your quota privately.');
               return;
             }
           }
@@ -1837,15 +1849,14 @@ export async function startBot(): Promise<void> {
               }
             }
 
-            await message.reply({
-              content: inputSafetyDecision
+            await sendReply(
+              inputSafetyDecision
                 ? buildSafetyDecisionMessage(inputSafetyDecision)
                 : buildUserMessageForBlockedInput({
                     action: moderation.action,
                     flaggedCategories: moderation.flaggedCategories
-                  }),
-              allowedMentions: { repliedUser: false, parse: [] }
-            });
+                  })
+            );
             return;
           }
 
@@ -1951,10 +1962,7 @@ export async function startBot(): Promise<void> {
                 message.author.id,
                 message.channelId
               );
-              await message.reply({
-                content: `⚠️ ${visionQuotaCheck.reason}`,
-                allowedMentions: { repliedUser: false, parse: [] }
-              });
+              await sendReply(`⚠️ ${visionQuotaCheck.reason}`, [], textRoute.options.signal);
               return;
             }
           } else if (!deterministicRangeRequest && !deterministicDateRequest) {
@@ -1972,10 +1980,11 @@ export async function startBot(): Promise<void> {
                 message.author.id,
                 message.channelId
               );
-              await message.reply({
-                content: `⚠️ ${quotaStatus.reason || 'You have no text token quota remaining. Resets at midnight ET.'}`,
-                allowedMentions: { repliedUser: false, parse: [] }
-              });
+              await sendReply(
+                `⚠️ ${quotaStatus.reason || 'You have no text token quota remaining. Resets at midnight ET.'}`,
+                [],
+                textRoute.options.signal
+              );
               return;
             }
 
@@ -3959,19 +3968,10 @@ export async function startBot(): Promise<void> {
             assistantIncidentWasQualityOnly
           });
 
-          deliveryStarted = true;
-          const deliveredReply = await observeReply(
-            'delivery',
-            report,
-            replyDenied(message, replyFiles.length > 0)
-              ? null
-              : () =>
-                  deliverAssistantReply(
-                    message,
-                    responseContent,
-                    replyFiles,
-                    textRoute.options.signal
-                  )
+          const deliveredReply = await sendReply(
+            responseContent,
+            replyFiles,
+            textRoute.options.signal
           );
           if (!deliveredReply) return;
 
@@ -4220,12 +4220,11 @@ export async function startBot(): Promise<void> {
           });
           logger.error('Error handling message:', error);
           if (commandShutdown.signal.aborted) return;
-          await message.reply({
-            content: imageRejectionSettlementPending
+          await sendReply(
+            imageRejectionSettlementPending
               ? IMAGE_QUOTA_SETTLEMENT_PENDING
-              : 'Sorry, I encountered an error processing your request.',
-            allowedMentions: { repliedUser: false, parse: [] }
-          });
+              : 'Sorry, I encountered an error processing your request.'
+          ).catch(() => logger.warn('Error reply failed'));
         }
       }
     );
