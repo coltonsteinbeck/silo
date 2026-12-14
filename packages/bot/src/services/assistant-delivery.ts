@@ -4,7 +4,8 @@ import { PermissionFlagsBits as Bits, type AttachmentBuilder, type Message } fro
 export function replyDenied(message: Pick<Message, 'channel' | 'guild'>, files = false): boolean {
   const me = message.guild?.members.me;
   const channel = message.channel;
-  if (!me || !('permissionsFor' in channel)) return false;
+  if (!me || !channel || !('permissionsFor' in channel) || typeof channel.isThread !== 'function')
+    return false;
   const permissions = channel.permissionsFor(me);
   return (
     permissions?.has([

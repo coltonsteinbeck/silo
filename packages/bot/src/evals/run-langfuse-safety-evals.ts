@@ -1,4 +1,5 @@
-import { LangfuseAPIClient, NotFoundError } from '@langfuse/core';
+import { createLangfuseApiClient } from '../telemetry/langfuse-client';
+import { type LangfuseAPIClient, NotFoundError } from '@langfuse/core';
 import { ConfigLoader, logger, type Config } from '@silo/core';
 import {
   contentSanitizer,
@@ -92,21 +93,6 @@ function filterCases(args: CliArgs): SafetyEvalCase[] {
     }
 
     return true;
-  });
-}
-
-function createLangfuseApiClient(config: Config): LangfuseAPIClient | null {
-  if (!config.langfuse.publicKey || !config.langfuse.secretKey) {
-    return null;
-  }
-
-  return new LangfuseAPIClient({
-    environment: () => config.langfuse.environment,
-    baseUrl: () => config.langfuse.baseUrl,
-    username: () => config.langfuse.publicKey,
-    password: () => config.langfuse.secretKey,
-    xLangfuseSdkName: () => 'silo-safety-evals',
-    xLangfuseSdkVersion: () => '1'
   });
 }
 

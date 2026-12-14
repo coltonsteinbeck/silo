@@ -83,6 +83,7 @@ import {
 } from './security';
 import { resolveConversationTurnDisposition } from './services/conversation-turn-disposition';
 import { evaluateExactFinalDeliveryText } from './services/final-delivery-safety';
+import { observeReply, replyExporter } from './telemetry/reply-outcome';
 import { deliverAssistantReply, discordDenied, replyDenied } from './services/assistant-delivery';
 import { hashPrompt } from './security/prompt-policy';
 import { sanitizeAssistantOutput, sanitizeDiscordMassMentions } from './security/output-sanitizer';
@@ -622,6 +623,7 @@ export async function startBot(): Promise<void> {
     userHashSalt: config.langfuse.userHashSalt
   });
   initializeLangfuseTracing(config);
+  const exportReply = replyExporter(config);
   logger.info('Configuration loaded successfully');
 
   // Initialize database
@@ -1488,7 +1490,12 @@ export async function startBot(): Promise<void> {
     if (!(await shouldHandleAssistantMessage(message, botUserId)) || !admitsEvent(message.guildId))
       return;
 
-    if (replyDenied(message)) return;
+    if (replyDenied(message)) {
+      await withLangfuseRootTrace({ name: 'discord.message.mention' }, async (_, traceId) =>
+        observeReply('delivery', exportReply(traceId), null)
+      );
+      return;
+    }
     try {
       const admitted = await db.claimAssistantMessage({
         messageId: message.id,
@@ -1590,6 +1597,8 @@ export async function startBot(): Promise<void> {
         tags: buildLangfuseTags(rootTraceMetadataInput)
       },
       async (messageTrace, langfuseTraceId) => {
+        const report = exportReply(langfuseTraceId);
+        let deliveryStarted = false;
         let imageRejectionSettlementPending = false;
         try {
           const requestStart = Date.now();
@@ -2964,6 +2973,7 @@ export async function startBot(): Promise<void> {
                   )
                 ) {
                   if (replyDenied(message, true)) {
+                    await observeReply('delivery', report, null);
                     throw Object.assign(new Error('Attachment permission denied'), { code: 50013 });
                   }
                   // Media keeps its existing longer allowance, bounded from turn ingress.
@@ -3986,13 +3996,21 @@ export async function startBot(): Promise<void> {
             assistantIncidentWasQualityOnly
           });
 
-          if (replyDenied(message, replyFiles.length > 0)) return;
-          const deliveredReply = await deliverAssistantReply(
-            message,
-            responseContent,
-            replyFiles,
-            textRoute.options.signal
+          deliveryStarted = true;
+          const deliveredReply = await observeReply(
+            'delivery',
+            report,
+            replyDenied(message, replyFiles.length > 0)
+              ? null
+              : () =>
+                  deliverAssistantReply(
+                    message,
+                    responseContent,
+                    replyFiles,
+                    textRoute.options.signal
+                  )
           );
+          if (!deliveredReply) return;
 
           const outputWasReplaced =
             responseContent !== response.content ||
@@ -4162,68 +4180,72 @@ export async function startBot(): Promise<void> {
             ![processedContent, conversationContext.referencedContent, responseContent].some(
               content => content && containsTurnLocalUserLabel(content, localLabels)
             );
-          const conversationWrite = canStoreConversation
-            ? db.storeConversationTurn({
-                sourceCreatedAt: message.createdAt,
-                turnId: randomUUID(),
-                requesterUserId: message.author.id,
-                promptEligible: finalPersistenceEligible,
+          void observeReply('persistence', report, async () => {
+            const conversationWrite = canStoreConversation
+              ? db.storeConversationTurn({
+                  sourceCreatedAt: message.createdAt,
+                  turnId: randomUUID(),
+                  requesterUserId: message.author.id,
+                  promptEligible: finalPersistenceEligible,
+                  safetyState: finalSafetyState,
+                  safetyCategories: finalSafetyCategories,
+                  userMessage: {
+                    guildId,
+                    channelId: message.channelId,
+                    userId: message.author.id,
+                    discordMessageId: message.id,
+                    promptHash,
+                    role: 'user',
+                    content: processedContent,
+                    replyToMessageId: conversationContext.directReplyMessageId,
+                    replyToUserId: conversationContext.directReplyUserId,
+                    referencedContent: conversationContext.referencedContent || null,
+                    imageSummary: imageSummaryBlock || null
+                  },
+                  assistantMessage: {
+                    guildId,
+                    channelId: message.channelId,
+                    userId: assistantUserId,
+                    discordMessageId: deliveredReply.id,
+                    promptHash,
+                    role: 'assistant',
+                    content:
+                      responseContent ||
+                      (mediaResult ? `[${mediaResult.kind} delivered]` : '[empty response]'),
+                    replyToMessageId: message.id,
+                    replyToUserId: message.author.id,
+                    referencedContent: null,
+                    imageSummary: null
+                  }
+                })
+              : Promise.resolve();
+            if (canStoreConversation && !finalPersistenceEligible) {
+              logger.info('Stored conversation turn as ineligible for future prompt context', {
+                guildId,
+                channelId: message.channelId,
+                userId: message.author.id,
                 safetyState: finalSafetyState,
-                safetyCategories: finalSafetyCategories,
-                userMessage: {
-                  guildId,
-                  channelId: message.channelId,
-                  userId: message.author.id,
-                  discordMessageId: message.id,
-                  promptHash,
-                  role: 'user',
-                  content: processedContent,
-                  replyToMessageId: conversationContext.directReplyMessageId,
-                  replyToUserId: conversationContext.directReplyUserId,
-                  referencedContent: conversationContext.referencedContent || null,
-                  imageSummary: imageSummaryBlock || null
-                },
-                assistantMessage: {
-                  guildId,
-                  channelId: message.channelId,
-                  userId: assistantUserId,
-                  discordMessageId: deliveredReply.id,
-                  promptHash,
-                  role: 'assistant',
-                  content:
-                    responseContent ||
-                    (mediaResult ? `[${mediaResult.kind} delivered]` : '[empty response]'),
-                  replyToMessageId: message.id,
-                  replyToUserId: message.author.id,
-                  referencedContent: null,
-                  imageSummary: null
-                }
-              })
-            : Promise.resolve();
-          if (canStoreConversation && !finalPersistenceEligible) {
-            logger.info('Stored conversation turn as ineligible for future prompt context', {
-              guildId,
-              channelId: message.channelId,
-              userId: message.author.id,
-              safetyState: finalSafetyState,
-              categories: finalSafetyCategories
+                categories: finalSafetyCategories
+              });
+            }
+            const analyticsWrite = recordAttempt(response, true, {
+              ...(outputRetryCount > 0 && { recoveryAttempt: outputRetryCount }),
+              sentiment: { applied: sentimentApplied, source: promptSentiment?.source || null },
+              safetyFlags: {
+                managedPersonaId: managedPersona?.personaId || null,
+                customPromptsDisabled: managedCustomPromptsDisabled
+              },
+              moderationAction: assistantModeration.action,
+              usedVision
             });
-          }
-          const analyticsWrite = recordAttempt(response, true, {
-            ...(outputRetryCount > 0 && { recoveryAttempt: outputRetryCount }),
-            sentiment: { applied: sentimentApplied, source: promptSentiment?.source || null },
-            safetyFlags: {
-              managedPersonaId: managedPersona?.personaId || null,
-              customPromptsDisabled: managedCustomPromptsDisabled
-            },
-            moderationAction: assistantModeration.action,
-            usedVision
-          });
-          Promise.all([conversationWrite, analyticsWrite]).catch(err => {
-            logger.error('Failed to complete post-response writes:', err);
-          });
+            await Promise.all([conversationWrite, analyticsWrite]);
+          }).catch(() => logger.error('Failed to complete post-response writes'));
         } catch (error) {
           if (discordDenied(error)) return;
+          if (deliveryStarted) {
+            logger.warn('Reply or follow-up failed after delivery began');
+            return;
+          }
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
           messageTrace?.update({
             level: 'ERROR',

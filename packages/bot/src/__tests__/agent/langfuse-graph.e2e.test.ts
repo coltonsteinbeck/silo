@@ -157,6 +157,79 @@ describe('bounded graph Langfuse e2e trace', () => {
     await telemetry.shutdownLangfuseTracing();
   });
 
+  test('delivery scores survive later write failures and exclude ambiguous or skipped sends', async () => {
+    observations.length = 0;
+    const { observeReply, replyExporter } = await import('../../telemetry/reply-outcome');
+    const settings = createLangfuseEnabledConfig();
+    const scores: unknown[] = [];
+    const create = () =>
+      ({
+        scores: { create: async (batch: unknown[]) => scores.push(...batch) }
+      }) as unknown as ReturnType<typeof telemetry.createLangfuseApiClient>;
+    const unscored = replyExporter(settings, create);
+    settings.langfuse.deliveryScores = true;
+    const exporter = replyExporter(settings, create);
+    const failure = Object.assign(new Error('private text'), {
+      code: 50013,
+      headers: { cookie: 'private header' }
+    });
+    await telemetry.withLangfuseRootTrace({ name: 'message' }, async (_, id) => {
+      const report = exporter(id);
+      await observeReply('delivery', unscored(id), async () => ({ id: 'private id' }));
+      await observeReply('delivery', report, async () => ({ id: 'private id' }));
+      await expect(
+        observeReply('persistence', report, async () => {
+          throw failure;
+        })
+      ).rejects.toBe(failure);
+      await observeReply('delivery', report, null);
+      for (const error of [
+        failure,
+        Object.assign(new Error('private text'), { name: 'AbortError' }),
+        new Error('private transport')
+      ]) {
+        await expect(
+          observeReply('delivery', report, async () => {
+            throw error;
+          })
+        ).rejects.toBe(error);
+      }
+    });
+    await Bun.sleep(0);
+    const stages = observations.filter(o => o.name.startsWith('discord.reply.'));
+    expect(stages.map(o => o.updates[0]?.metadata)).toMatchObject([
+      { outcome: 'delivered' },
+      { outcome: 'delivered' },
+      { outcome: 'failed', category: 'storage' },
+      { outcome: 'denied' },
+      { outcome: 'denied' },
+      { outcome: 'skipped' },
+      { outcome: 'unknown' }
+    ]);
+    for (const stage of stages)
+      expect(stage.updates[0]?.metadata).toMatchObject({ durationMs: expect.any(Number) });
+    expect(scores).toMatchObject([
+      { value: 1, traceId: 'trace-e2e' },
+      { value: 0, traceId: 'trace-e2e' }
+    ]);
+    expect(JSON.stringify({ stages, scores })).not.toContain('private');
+  });
+
+  test('a failed exporter never retries the operation or changes the result', async () => {
+    const { observeReply } = await import('../../telemetry/reply-outcome');
+    const send = mock(async () => 42);
+    expect(
+      await observeReply(
+        'delivery',
+        async () => {
+          throw Error('offline');
+        },
+        send
+      )
+    ).toBe(42);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   test('records root trace and graph node observations for a searched Discord turn', async () => {
     observations.length = 0;
 
