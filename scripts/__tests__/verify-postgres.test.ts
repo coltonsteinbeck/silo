@@ -12,3 +12,30 @@ test('requires a complete four-suite PostgreSQL result', () => {
   expect(run(' 86 pass\n 0 fail', 3).complete).toBe(false);
   expect(summarize(' 86 pass\n 0 fail').complete).toBe(false);
 });
+
+test('the CLI rejects missing Git identity through a symlink and emits only a receipt', async () => {
+  const { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(tmpdir() + '/db-identity-');
+  try {
+    mkdirSync(dir + '/scripts');
+    copyFileSync(
+      new URL('../verify-postgres.mjs', import.meta.url),
+      dir + '/scripts/verify-postgres.mjs'
+    );
+    symlinkSync(dir + '/scripts/verify-postgres.mjs', dir + '/cli.mjs');
+    const { exitCode, stdout } = Bun.spawnSync(['node', dir + '/cli.mjs'], {
+      env: { PATH: process.env.PATH, DATABASE_URL: 'private-canary' }
+    });
+    expect(exitCode).toBe(1);
+    expect(JSON.parse(stdout.toString())).toMatchObject({
+      status: 'failed',
+      stage: 'identity',
+      head: null,
+      tree: null
+    });
+    expect(stdout.toString()).not.toContain('private-canary');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
