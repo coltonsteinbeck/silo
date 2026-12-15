@@ -294,6 +294,7 @@ export async function runDiscordRegression({
     );
     const sdkIngress = Reflect.get(sdk, 'actions').MessageCreate;
     const responses: Replies = [];
+    let loseAck = false;
     const events: Discord.Message[] = [];
     const pending: Promise<unknown>[] = [];
     sdk.on(discord.Events.MessageCreate, message => {
@@ -301,6 +302,7 @@ export async function runDiscordRegression({
       Object.defineProperty(message, 'reply', {
         value: async (reply: Replies[number]) => {
           responses.push(reply);
+          if (loseAck) throw new Error('Acknowledgement lost after acceptance');
           return { id: 'fixture-reply', createdTimestamp: message.createdTimestamp };
         }
       });
@@ -327,6 +329,39 @@ export async function runDiscordRegression({
       tts: false,
       mention_everyone: false
     };
+    if (process.argv[2] === 'regression-delivery') {
+      Reflect.get(guild.members, '_add').call(guild.members, { user: bot, roles: [] });
+      const channel = sdk.channels.cache.get(channelId);
+      assert(channel);
+      const permissions = new discord.PermissionsBitField([
+        discord.PermissionFlagsBits.ViewChannel,
+        discord.PermissionFlagsBits.SendMessages,
+        discord.PermissionFlagsBits.ReadMessageHistory
+      ]);
+      Object.defineProperty(channel, 'permissionsFor', { value: () => permissions });
+      sdkIngress.handle(packet);
+      await Promise.all(pending);
+      loseAck = true;
+      sdkIngress.handle({
+        ...packet,
+        id: syntheticDiscordId(8),
+        content: `<@${appId}> Draw an image of a bicycle.`
+      });
+      await Promise.all(pending);
+      loseAck = false;
+      permissions.remove(discord.PermissionFlagsBits.SendMessages);
+      sdkIngress.handle({ ...packet, id: syntheticDiscordId(9) });
+      await Promise.all(pending);
+      assert.deepEqual(
+        responses.map(r => r.content),
+        [
+          'Sorry, I encountered an error processing your request.',
+          'I need permission to attach files in this channel.'
+        ]
+      );
+      assert.equal(modelInputs.length, 0);
+      return;
+    }
     sdkIngress.handle(packet);
     sdkIngress.handle(packet);
     await Promise.all(pending);
@@ -598,5 +633,4 @@ export async function runDiscordRegression({
   } finally {
     await sdk.destroy();
   }
-  process.stdout.write('offline-discord-regression-passed\n');
 }

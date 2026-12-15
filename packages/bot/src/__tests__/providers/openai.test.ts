@@ -353,6 +353,31 @@ describe('OpenAIProvider image editing', () => {
     expect(edit.mock.calls[0]?.[0]).toMatchObject({ prompt: 'make blue', n: 1 });
     expect(edit.mock.calls[0]?.[1]).toMatchObject({ maxRetries: 0 });
   });
+  test('caller cancellation during reference moderation prevents image dispatch', async () => {
+    const caller = new AbortController();
+    const provider = new OpenAIProvider('sk-test');
+    const edit = mock();
+    let observed: AbortSignal | undefined;
+    (provider as any).client = {
+      images: { edit },
+      moderations: {
+        create: async (_: unknown, { signal }: { signal: AbortSignal }) => {
+          observed = signal;
+          caller.abort();
+          signal.throwIfAborted();
+          return { results: [{ flagged: false }] };
+        }
+      }
+    };
+    await expect(
+      provider.generateImage('make blue', {
+        referenceImages: ['data:image/png;base64,aGVsbG8='],
+        signal: caller.signal
+      })
+    ).rejects.toThrow();
+    expect(observed?.aborted).toBe(true);
+    expect(edit).not.toHaveBeenCalled();
+  });
   test('keeps the image preparation deadline when the caller supplies a signal', async () => {
     const caller = new AbortController();
     const deadline = new AbortController();

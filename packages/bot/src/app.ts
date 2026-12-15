@@ -1594,13 +1594,15 @@ export async function startBot(): Promise<void> {
           files: AttachmentBuilder[] = [],
           signal = commandShutdown.signal
         ) => {
-          deliveryStarted = true;
           return observeReply(
             'delivery',
             report,
             replyDenied(message, files.length > 0)
               ? null
-              : () => deliverAssistantReply(message, content, files),
+              : () => {
+                  deliveryStarted = true;
+                  return deliverAssistantReply(message, content, files);
+                },
             signal
           );
         };
@@ -2717,7 +2719,7 @@ export async function startBot(): Promise<void> {
               }
             }
           }
-          const response = await withLangfuseSpan<TextGenerationResponse>(
+          const response = await withLangfuseSpan<TextGenerationResponse | undefined>(
             {
               name: 'generate-assistant-response',
               tags: buildLangfuseTags(generationMetadataInput),
@@ -2971,8 +2973,8 @@ export async function startBot(): Promise<void> {
                   )
                 ) {
                   if (replyDenied(message, true)) {
-                    await observeReply('delivery', report, null);
-                    throw Object.assign(new Error('Attachment permission denied'), { code: 50013 });
+                    await sendReply('I need permission to attach files in this channel.');
+                    return;
                   }
                   // Media keeps its existing longer allowance, bounded from turn ingress.
                   textRoute.options.signal?.throwIfAborted();
@@ -3534,6 +3536,7 @@ export async function startBot(): Promise<void> {
               return providerResponse;
             }
           );
+          if (!response) return;
 
           logger.info(
             `[Perf] LLM responded in ${Date.now() - llmStart}ms (model: ${response.model || 'unknown'}${usedVision ? ', vision' : ''})`
