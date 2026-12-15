@@ -56,6 +56,7 @@ describe('FeedbackCommand', () => {
   describe('handleModalSubmit', () => {
     test('processes feedback submission', async () => {
       const mockModalInteraction = {
+        id: 'interaction-bug',
         customId: 'feedback_modal_bug',
         user: { id: '123456', username: 'testuser' },
         guildId: 'guild123',
@@ -80,6 +81,7 @@ describe('FeedbackCommand', () => {
 
     test('handles DM feedback', async () => {
       const mockModalInteraction = {
+        id: 'interaction-feature',
         customId: 'feedback_modal_feature',
         user: { id: '123456', username: 'testuser' },
         guildId: null,
@@ -101,4 +103,28 @@ describe('FeedbackCommand', () => {
       expect(mockAdminDb.submitFeedback).toHaveBeenCalled();
     });
   });
+});
+
+test('feedback uses the Discord interaction identity and reports uncertain writes without inviting retries', async () => {
+  const submitFeedback = mock(async () => {
+    throw new Error('connection lost');
+  });
+  const command = new FeedbackCommand({ submitFeedback } as never);
+  const editReply = mock(async () => {});
+  await command.handleModalSubmit({
+    id: 'interaction-1',
+    customId: 'feedback_modal_bug',
+    guildId: 'guild-a',
+    user: { id: 'user-a', username: 'fixture' },
+    fields: { getTextInputValue: () => 'synthetic feedback' },
+    deferReply: mock(async () => {}),
+    editReply
+  } as never);
+  expect(submitFeedback).toHaveBeenCalledWith(
+    expect.objectContaining({ interactionId: 'interaction-1' })
+  );
+  expect(editReply).toHaveBeenCalledWith(
+    expect.objectContaining({ content: expect.stringContaining('could not confirm') })
+  );
+  expect(JSON.stringify(editReply.mock.calls)).not.toContain('try again');
 });

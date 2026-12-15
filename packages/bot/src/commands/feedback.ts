@@ -73,6 +73,7 @@ export class FeedbackCommand implements Command {
    * Handle modal submission (called from interaction handler)
    */
   async handleModalSubmit(interaction: {
+    id: string;
     customId: string;
     guildId: string | null;
     user: { id: string; username: string };
@@ -89,6 +90,7 @@ export class FeedbackCommand implements Command {
     try {
       // Store feedback in database
       await this.adminDb.submitFeedback({
+        interactionId: interaction.id,
         guildId: interaction.guildId || 'dm',
         userId: interaction.user.id,
         username: interaction.user.username,
@@ -99,7 +101,8 @@ export class FeedbackCommand implements Command {
     } catch (error) {
       logger.error('[FeedbackCommand] Error saving feedback:', error);
       await interaction.editReply({
-        content: 'There was an error submitting your feedback. Please try again later.'
+        content:
+          'We could not confirm whether your feedback was saved. Please check with a server admin before submitting it again.'
       });
       return;
     }

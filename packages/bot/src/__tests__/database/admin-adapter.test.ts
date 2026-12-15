@@ -75,6 +75,7 @@ describe('AdminAdapter cost helpers', () => {
 
   test('feedback preserves message and optional context in the existing schema', async () => {
     await adapter.submitFeedback({
+      interactionId: 'interaction-a',
       guildId: 'guild-a',
       userId: 'user-a',
       username: 'tester',
@@ -90,7 +91,11 @@ describe('AdminAdapter cost helpers', () => {
       'user-a',
       'general',
       "A user's feedback; SELECT 1;",
-      JSON.stringify({ username: 'tester', context: 'Additional context' })
+      JSON.stringify({
+        username: 'tester',
+        context: 'Additional context',
+        interactionId: 'interaction-a'
+      })
     ]);
   });
 

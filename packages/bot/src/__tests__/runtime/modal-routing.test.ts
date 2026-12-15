@@ -11,6 +11,7 @@ describe('runtime feedback modal routing', () => {
       const deferReply = mock(async () => {});
       const editReply = mock(async () => {});
       const interaction = {
+        id: `interaction-${feedbackType}`,
         customId: `feedback_modal_${feedbackType}`,
         guildId: 'guild-a',
         user: { id: 'user-a', username: 'tester' },
@@ -25,6 +26,7 @@ describe('runtime feedback modal routing', () => {
       await handleModalSubmit(interaction, { submitFeedback } as unknown as AdminAdapter);
       expect(submitFeedback).toHaveBeenCalledTimes(1);
       expect(submitFeedback).toHaveBeenCalledWith({
+        interactionId: `interaction-${feedbackType}`,
         guildId: 'guild-a',
         userId: 'user-a',
         username: 'tester',
@@ -121,6 +123,7 @@ test('acknowledges before a slow feedback save and confirms only after it comple
   const deferReply = mock(async () => {});
   const editReply = mock(async () => {});
   const interaction = {
+    id: 'interaction-bug',
     customId: 'feedback_modal_bug',
     guildId: 'guild-a',
     user: { id: 'user-a', username: 'tester' },
@@ -150,6 +153,7 @@ test('does not send a false save failure if the success acknowledgment expires',
     throw new Error('expired interaction');
   });
   const interaction = {
+    id: 'interaction-bug',
     customId: 'feedback_modal_bug',
     guildId: 'guild-a',
     user: { id: 'user-a', username: 'tester' },

@@ -974,6 +974,7 @@ test.skipIf(!databaseUrl)(
         expect(result.rows[0].count).toBe(1);
       });
       await new FeedbackCommand(adminDb).handleModalSubmit({
+        id: 'fixture-interaction-' + guildId,
         customId: 'feedback_modal_bug',
         guildId,
         user: { id: member.id, username: 'fixture' },
@@ -982,6 +983,33 @@ test.skipIf(!databaseUrl)(
         editReply
       });
       expect(editReply).toHaveBeenCalledTimes(1);
+      await Promise.all([
+        adminDb.submitFeedback({
+          interactionId: 'fixture-interaction-' + guildId,
+          guildId,
+          userId: member.id,
+          username: 'fixture',
+          feedbackType: 'bug',
+          content: 'Synthetic feedback',
+          context: 'Synthetic feedback'
+        }),
+        adminDb.submitFeedback({
+          interactionId: 'fixture-interaction-' + guildId,
+          guildId,
+          userId: member.id,
+          username: 'fixture',
+          feedbackType: 'bug',
+          content: 'Synthetic feedback',
+          context: 'Synthetic feedback'
+        })
+      ]);
+      expect(
+        (
+          await pool.query('SELECT count(*)::int AS count FROM user_feedback WHERE guild_id=$1', [
+            guildId
+          ])
+        ).rows[0].count
+      ).toBe(1);
       for (const partial of [true, false, false]) {
         const reaction = { partial, fetch: mock(async () => {}), message, emoji: { name: '👍' } };
         await handleReactionFeedback({

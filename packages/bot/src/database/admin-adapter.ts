@@ -1019,6 +1019,7 @@ export class AdminAdapter {
 
   // User Feedback (from /feedback command)
   async submitFeedback(feedback: {
+    interactionId: string;
     guildId: string;
     userId: string;
     username: string;
@@ -1028,13 +1029,18 @@ export class AdminAdapter {
   }): Promise<void> {
     await this.pool.query(
       `INSERT INTO user_feedback (guild_id, user_id, feedback_type, message, metadata)
-       VALUES ($1, $2, $3, $4, $5::jsonb)`,
+       VALUES ($1, $2, $3, $4, $5::jsonb)
+       ON CONFLICT ((metadata->>'interactionId')) WHERE metadata ? 'interactionId' DO NOTHING`,
       [
         feedback.guildId,
         feedback.userId,
         feedback.feedbackType,
         feedback.content,
-        JSON.stringify({ username: feedback.username, context: feedback.context })
+        JSON.stringify({
+          username: feedback.username,
+          context: feedback.context,
+          interactionId: feedback.interactionId
+        })
       ]
     );
   }
