@@ -115,6 +115,7 @@ export const SecurityConfigSchema = z.object({
 
 export const LangfuseConfigSchema = z
   .object({
+    deliveryScores: z.boolean().optional(),
     enabled: z.boolean().default(false),
     publicKey: z.string().min(1).optional(),
     secretKey: z.string().min(1).optional(),

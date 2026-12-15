@@ -22,6 +22,16 @@ describe('Langfuse usage normalization', () => {
     expect(toLangfuseUsage(undefined)).toBeUndefined();
   });
 
+  test('partial or invalid counters never become a zero usage report', () => {
+    for (const totalTokens of [undefined, -1, NaN, Infinity, 1.5]) {
+      expect(
+        toLangfuseUsage({ promptTokens: 1, completionTokens: 2, totalTokens } as Parameters<
+          typeof toLangfuseUsage
+        >[0])
+      ).toBeUndefined();
+    }
+  });
+
   test('preserves known zero counts', () => {
     expect(toLangfuseUsage({ promptTokens: 0, completionTokens: 0, totalTokens: 0 })).toEqual({
       input: 0,

@@ -288,7 +288,10 @@ export class OpenAIProvider implements TextProvider, ImageProvider, WebSearchPro
         'This resolved OpenAI image model does not support the requested input fidelity.'
       );
     }
-    const prepareSignal = options?.signal ?? AbortSignal.timeout(180_000);
+    const prepareSignal = AbortSignal.any([
+      AbortSignal.timeout(180_000),
+      ...(options?.signal ? [options.signal] : [])
+    ]);
     await localMediaSafety.ready('output-image', prepareSignal);
     let remaining = 20 << 20;
     const images: Awaited<ReturnType<typeof toFile>>[] = [];

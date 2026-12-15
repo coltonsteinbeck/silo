@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { fileURLToPath } from 'node:url';
 
-test.each(['regression', 'regression-search', 'regression-edited'])(
+test.each(['regression', 'regression-search', 'regression-edited', 'regression-delivery'])(
   'dispatches simulated Discord events with the real app handlers (%s)',
   mode => {
     const fixture = fileURLToPath(new URL('./offline-startup-smoke.fixture.ts', import.meta.url));

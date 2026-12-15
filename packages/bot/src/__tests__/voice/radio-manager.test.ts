@@ -2,6 +2,8 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { AudioPlayerStatus, VoiceConnectionStatus } from '@discordjs/voice';
 import { describe, expect, mock, test } from 'bun:test';
+import { ChannelType } from 'discord.js';
+import { RadioCommand } from '../../commands/radio';
 import { GuildVoiceCoordinator } from '../../voice/guild-voice-coordinator';
 import { RadioManager } from '../../voice/radio/manager';
 import type {
@@ -173,6 +175,44 @@ function createHarness({
 }
 
 describe('RadioManager', () => {
+  test('/radio rejects an empty room and recovers across speech and radio handoffs', async () => {
+    const h = createHarness();
+    const command = new RadioCommand(h.manager);
+    const channel = { ...h.channel, type: ChannelType.GuildVoice };
+    const play = () =>
+      command.execute({
+        ...h.makeInteraction(),
+        options: { getString: () => 'first', getChannel: () => channel },
+        guild: { channels: { fetch: async () => channel } },
+        user: { id: 'listener' }
+      } as never);
+    const active = () => h.coordinator.getActiveActivity('guild')?.type;
+    h.setHumans(false);
+    await play();
+    expect(h.runtime.joinVoice).not.toHaveBeenCalled();
+    expect(active()).toBeUndefined();
+
+    h.setHumans(true);
+    for (let cycle = 0; cycle < 2; cycle++) {
+      h.connection.state.status = VoiceConnectionStatus.Ready;
+      await play();
+      expect(active()).toBe('radio');
+      expect(h.coordinator.reserveExclusive('guild', 'speech', 'voice').acquired).toBe(false);
+      await command.handleButtonInteraction(h.makeButton('radio:stop') as never);
+      expect(active()).toBeUndefined();
+      expect(h.connection.destroy).toHaveBeenCalledTimes(cycle + 1);
+
+      const speech = h.coordinator.reserveExclusive('guild', 'speech', 'voice');
+      if (!speech.acquired) throw new Error('speech reservation failed');
+      expect(h.coordinator.commit('guild', speech.token, {})).toBe(true);
+      await play();
+      expect(active()).toBe('speech');
+      expect(h.coordinator.release('guild', speech.token)).toBe(true);
+    }
+    expect(h.runtime.joinVoice).toHaveBeenCalledTimes(2);
+    expect(active()).toBeUndefined();
+  });
+
   test('rejects a command in another room and controls from an unauthorized listener', async () => {
     const harness = createHarness();
     await harness.manager.play(

@@ -1,4 +1,5 @@
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { LangfuseAPIClient } from '@langfuse/core';
 import { LangfuseSpanProcessor } from '@langfuse/otel';
 import {
   getActiveTraceId,
@@ -13,6 +14,21 @@ import {
 } from '@langfuse/tracing';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { logger, type Config } from '@silo/core';
+
+export function createLangfuseApiClient(config: Config): LangfuseAPIClient | null {
+  if (!config.langfuse.publicKey || !config.langfuse.secretKey) {
+    return null;
+  }
+
+  return new LangfuseAPIClient({
+    environment: () => config.langfuse.environment,
+    baseUrl: () => config.langfuse.baseUrl,
+    username: () => config.langfuse.publicKey,
+    password: () => config.langfuse.secretKey,
+    xLangfuseSdkName: () => 'silo',
+    xLangfuseSdkVersion: () => '1'
+  });
+}
 
 const REDACTED_VALUE = '[redacted]';
 const MAX_TRACE_TEXT_LENGTH = 4000;
