@@ -808,7 +808,7 @@ export async function startBot(): Promise<void> {
       GatewayIntentBits.GuildVoiceStates,
       GatewayIntentBits.GuildMessageReactions
     ],
-    partials: [Partials.Message]
+    partials: [Partials.Message, Partials.Reaction]
   });
 
   // Initialize health server

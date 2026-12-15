@@ -66,7 +66,8 @@ describe('FeedbackCommand', () => {
             return '';
           }
         },
-        reply: mock(async () => {})
+        deferReply: mock(async () => {}),
+        editReply: mock(async () => {})
       };
 
       mockAdminDb.submitFeedback = mock(async () => {});
@@ -74,7 +75,7 @@ describe('FeedbackCommand', () => {
       await command.handleModalSubmit(mockModalInteraction as any);
 
       expect(mockAdminDb.submitFeedback).toHaveBeenCalled();
-      expect(mockModalInteraction.reply).toHaveBeenCalled();
+      expect(mockModalInteraction.editReply).toHaveBeenCalled();
     });
 
     test('handles DM feedback', async () => {
@@ -89,7 +90,8 @@ describe('FeedbackCommand', () => {
             return '';
           }
         },
-        reply: mock(async () => {})
+        deferReply: mock(async () => {}),
+        editReply: mock(async () => {})
       };
 
       mockAdminDb.submitFeedback = mock(async () => {});

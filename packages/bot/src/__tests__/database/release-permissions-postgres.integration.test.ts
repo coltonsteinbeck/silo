@@ -1,4 +1,6 @@
-import { expect, spyOn, test } from 'bun:test';
+import { expect, mock, spyOn, test } from 'bun:test';
+import { handleReactionFeedback } from '../../runtime/reaction-feedback';
+import { FeedbackCommand } from '../../commands/feedback';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,7 +11,7 @@ import {
 } from '../../runtime/discord-deletion-recovery';
 import { networkInterfaces } from 'node:os';
 import { Pool } from 'pg';
-import { SnowflakeUtil, type Client, type Guild } from 'discord.js';
+import { Client, GatewayIntentBits, Partials, SnowflakeUtil, type Guild } from 'discord.js';
 import { guildManager } from '../../security/guild-manager';
 import { deploymentDetector } from '../../security/deployment';
 import { inactivityScheduler } from '../../security/inactivity-scheduler';
@@ -938,6 +940,160 @@ test.skipIf(!databaseUrl)(
       ]);
       await Promise.all([pool.end(), adapter.disconnect()]);
       rmSync(directory, { recursive: true, force: true });
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'feedback handlers persist once, acknowledge after commit and ignore non-Silo authors',
+  async () => {
+    const pool = openPool();
+    const adminDb = new AdminAdapter(pool);
+    const guildId = randomUUID();
+    const messageId = randomUUID();
+    const member = { id: 'fixture-member', bot: false };
+    const log = {
+      error: mock(() => {}),
+      warn: mock(() => {}),
+      info: mock(() => {}),
+      debug: mock(() => {})
+    };
+    const message = {
+      id: messageId,
+      channelId: 'fixture-channel',
+      guildId,
+      author: { id: 'silo' },
+      deletable: false
+    };
+    try {
+      const editReply = mock(async () => {
+        const result = await pool.query(
+          'SELECT count(*)::int AS count FROM user_feedback WHERE guild_id=$1',
+          [guildId]
+        );
+        expect(result.rows[0].count).toBe(1);
+      });
+      await new FeedbackCommand(adminDb).handleModalSubmit({
+        customId: 'feedback_modal_bug',
+        guildId,
+        user: { id: member.id, username: 'fixture' },
+        fields: { getTextInputValue: () => 'Synthetic feedback' },
+        deferReply: mock(async () => {}),
+        editReply
+      });
+      expect(editReply).toHaveBeenCalledTimes(1);
+      for (const partial of [true, false, false]) {
+        const reaction = { partial, fetch: mock(async () => {}), message, emoji: { name: '👍' } };
+        await handleReactionFeedback({
+          reaction: reaction as never,
+          user: member as never,
+          client: { user: { id: 'silo' } } as never,
+          adminDb,
+          permissions: {} as never,
+          log
+        });
+      }
+      await handleReactionFeedback({
+        reaction: {
+          partial: false,
+          message: { ...message, id: randomUUID(), author: { id: 'other' } },
+          emoji: { name: '👍' }
+        } as never,
+        user: member as never,
+        client: { user: { id: 'silo' } } as never,
+        adminDb,
+        permissions: {} as never,
+        log
+      });
+      await handleReactionFeedback({
+        reaction: { partial: false, message, emoji: { name: '👍' } } as never,
+        user: { ...member, bot: true } as never,
+        client: { user: { id: 'silo' } } as never,
+        adminDb,
+        permissions: {} as never,
+        log
+      });
+      const result = await pool.query(
+        'SELECT count(*)::int AS count FROM response_feedback WHERE guild_id=$1',
+        [guildId]
+      );
+      expect(result.rows[0].count).toBe(1);
+      expect(log.error).not.toHaveBeenCalled();
+    } finally {
+      await pool.query('DELETE FROM user_feedback WHERE guild_id=$1', [guildId]);
+      await pool.query('DELETE FROM response_feedback WHERE guild_id=$1', [guildId]);
+      await pool.end();
+    }
+  }
+);
+
+test.skipIf(!databaseUrl)(
+  'Discord reaction events for cold and warm messages reach durable feedback once',
+  async () => {
+    const pool = openPool();
+    const adminDb = new AdminAdapter(pool);
+    const guildId = randomUUID();
+    const log = {
+      error: mock(() => {}),
+      warn: mock(() => {}),
+      info: mock(() => {}),
+      debug: mock(() => {})
+    };
+    const client = new Client({
+      intents: [GatewayIntentBits.GuildMessageReactions],
+      partials: [Partials.Message, Partials.Reaction]
+    });
+    Object.defineProperty(client, 'user', { value: { id: 'silo' } });
+    const action = (client as unknown as { actions: { MessageReactionAdd: any } }).actions
+      .MessageReactionAdd;
+    const member = { id: 'member', bot: false };
+    action.getUserFromMember = () => member;
+    action.getChannel = () => ({ isTextBased: () => true });
+    const tasks: Promise<void>[] = [];
+    client.on('messageReactionAdd', (reaction, user) => {
+      tasks.push(
+        handleReactionFeedback({ reaction, user, client, adminDb, permissions: {} as never, log })
+      );
+    });
+    try {
+      for (const partial of [true, false]) {
+        const messageId = randomUUID();
+        const message = {
+          id: messageId,
+          guildId,
+          channelId: 'fixture-channel',
+          author: { id: 'silo' },
+          deletable: false,
+          partial
+        };
+        const reaction = {
+          partial,
+          message,
+          emoji: { name: '👍' },
+          fetch: mock(async () => {}),
+          _add: mock(() => {})
+        };
+        action.getMessage = () => ({ ...message, reactions: { _add: () => reaction } });
+        for (let replay = 0; replay < 2; replay++)
+          action.handle({
+            emoji: { name: '👍' },
+            user_id: member.id,
+            guild_id: guildId,
+            channel_id: 'fixture-channel',
+            message_id: messageId
+          });
+        await Promise.all(tasks.splice(0));
+        const result = await pool.query(
+          'SELECT count(*)::int AS count FROM response_feedback WHERE guild_id=$1 AND message_id=$2',
+          [guildId, messageId]
+        );
+        expect(result.rows[0].count).toBe(1);
+      }
+      expect(log.error).not.toHaveBeenCalled();
+    } finally {
+      await pool.query('DELETE FROM response_feedback WHERE guild_id=$1', [guildId]);
+      await pool.end();
+      client.destroy();
     }
   }
 );

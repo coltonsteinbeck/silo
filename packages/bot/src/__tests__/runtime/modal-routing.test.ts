@@ -8,6 +8,8 @@ describe('runtime feedback modal routing', () => {
     for (const feedbackType of ['bug', 'feature', 'general', 'praise']) {
       const submitFeedback = mock(async () => {});
       const reply = mock(async () => {});
+      const deferReply = mock(async () => {});
+      const editReply = mock(async () => {});
       const interaction = {
         customId: `feedback_modal_${feedbackType}`,
         guildId: 'guild-a',
@@ -16,7 +18,9 @@ describe('runtime feedback modal routing', () => {
           getTextInputValue: (id: string) =>
             id === 'feedback_content' ? 'Synthetic feedback content.' : ''
         },
-        reply
+        reply,
+        deferReply,
+        editReply
       } as unknown as ModalSubmitInteraction;
       await handleModalSubmit(interaction, { submitFeedback } as unknown as AdminAdapter);
       expect(submitFeedback).toHaveBeenCalledTimes(1);
@@ -28,12 +32,9 @@ describe('runtime feedback modal routing', () => {
         content: 'Synthetic feedback content.',
         context: null
       });
-      expect(reply).toHaveBeenCalledTimes(1);
-      expect(reply).toHaveBeenCalledWith(
-        expect.objectContaining({
-          content: expect.stringContaining('Thank you'),
-          ephemeral: true
-        })
+      expect(deferReply).toHaveBeenCalledTimes(1);
+      expect(editReply).toHaveBeenCalledWith(
+        expect.objectContaining({ content: expect.stringContaining('Thank you') })
       );
     }
   });
@@ -110,3 +111,57 @@ test.each(['permission revoked', 'member left', 'runtime stopped'])(
       );
   }
 );
+
+test('acknowledges before a slow feedback save and confirms only after it completes', async () => {
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => {
+    finish = resolve;
+  });
+  const submitFeedback = mock(() => pending);
+  const deferReply = mock(async () => {});
+  const editReply = mock(async () => {});
+  const interaction = {
+    customId: 'feedback_modal_bug',
+    guildId: 'guild-a',
+    user: { id: 'user-a', username: 'tester' },
+    fields: { getTextInputValue: () => 'Synthetic feedback' },
+    deferReply,
+    editReply,
+    reply: mock(async () => {})
+  } as unknown as ModalSubmitInteraction;
+  const task = handleModalSubmit(interaction, { submitFeedback } as unknown as AdminAdapter);
+  await Bun.sleep(0);
+  expect(deferReply).toHaveBeenCalledTimes(1);
+  expect(editReply).not.toHaveBeenCalled();
+  finish();
+  await task;
+  expect(submitFeedback).toHaveBeenCalledTimes(1);
+  expect(editReply).toHaveBeenCalledWith(
+    expect.objectContaining({ content: expect.stringContaining('Thank you') })
+  );
+});
+
+test('does not send a false save failure if the success acknowledgment expires', async () => {
+  const submitFeedback = mock(async () => {});
+  const reply = mock(async () => {
+    throw new Error('expired interaction');
+  });
+  const editReply = mock(async () => {
+    throw new Error('expired interaction');
+  });
+  const interaction = {
+    customId: 'feedback_modal_bug',
+    guildId: 'guild-a',
+    user: { id: 'user-a', username: 'tester' },
+    fields: { getTextInputValue: () => 'Synthetic feedback' },
+    deferReply: mock(async () => {}),
+    editReply,
+    reply
+  } as unknown as ModalSubmitInteraction;
+  await handleModalSubmit(interaction, { submitFeedback } as unknown as AdminAdapter).catch(
+    () => {}
+  );
+  expect(submitFeedback).toHaveBeenCalledTimes(1);
+  expect(reply).not.toHaveBeenCalled();
+  expect(editReply).toHaveBeenCalledTimes(1);
+});
