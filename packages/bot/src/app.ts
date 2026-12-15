@@ -305,7 +305,7 @@ async function evaluateCustomPromptGuardrailsWithTrace(params: {
   );
 }
 
-async function resolveRuntimePrompt(
+export async function resolveRuntimePrompt(
   guildId: string,
   systemPrompt: { prompt: string | null; enabled: boolean }
 ) {
