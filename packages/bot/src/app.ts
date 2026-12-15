@@ -5,7 +5,7 @@ import {
   type AuxiliaryQuota
 } from './middleware/auxiliary-quota';
 import { performance } from 'node:perf_hooks';
-import { toLangfuseUsage } from './telemetry/langfuse-usage';
+import { generationDetails } from './telemetry/langfuse-usage';
 import {
   Client,
   ChannelType,
@@ -47,6 +47,7 @@ import {
 import { AdminAdapter } from './database/admin-adapter';
 import { PermissionManager } from './permissions/manager';
 import { createCommands } from './commands';
+import { registeredCommandData } from './commands/help';
 import { DrawCommand } from './commands/draw';
 import { RadioCommand } from './commands/radio';
 import { FeedbackCommand } from './commands/feedback';
@@ -82,7 +83,8 @@ import {
 } from './security';
 import { resolveConversationTurnDisposition } from './services/conversation-turn-disposition';
 import { evaluateExactFinalDeliveryText } from './services/final-delivery-safety';
-import { deliverAssistantReply } from './services/assistant-delivery';
+import { observeReply, replyExporter } from './telemetry/reply-outcome';
+import { deliverAssistantReply, discordDenied, replyDenied } from './services/assistant-delivery';
 import { hashPrompt } from './security/prompt-policy';
 import { sanitizeAssistantOutput, sanitizeDiscordMassMentions } from './security/output-sanitizer';
 import { IMAGE_QUOTA_SETTLEMENT_PENDING, QuotaMiddleware } from './middleware/quota';
@@ -621,6 +623,7 @@ export async function startBot(): Promise<void> {
     userHashSalt: config.langfuse.userHashSalt
   });
   initializeLangfuseTracing(config);
+  const exportReply = replyExporter(config);
   logger.info('Configuration loaded successfully');
 
   // Initialize database
@@ -936,11 +939,7 @@ export async function startBot(): Promise<void> {
     }
 
     // Register slash commands
-    const commandData = [
-      ...Array.from(commands.values(), cmd => cmd.data.toJSON()),
-      communityMemoryCommand.toJSON(),
-      saveCommunitySourceCommand.toJSON()
-    ];
+    const commandData = registeredCommandData(commands.values());
 
     try {
       await syncApplicationCommands({
@@ -1491,6 +1490,12 @@ export async function startBot(): Promise<void> {
     if (!(await shouldHandleAssistantMessage(message, botUserId)) || !admitsEvent(message.guildId))
       return;
 
+    if (replyDenied(message)) {
+      await withLangfuseRootTrace({ name: 'discord.message.mention' }, async (_, traceId) =>
+        observeReply('delivery', exportReply(traceId), null)
+      );
+      return;
+    }
     try {
       const admitted = await db.claimAssistantMessage({
         messageId: message.id,
@@ -1540,6 +1545,7 @@ export async function startBot(): Promise<void> {
     )
       return;
     recordGuildActivity(guildId);
+    let recallReply: string | undefined;
     if (recall && message.inGuild()) {
       try {
         const links = await findCommunitySourceLinks(
@@ -1549,26 +1555,14 @@ export async function startBot(): Promise<void> {
           message.author.id,
           recall
         );
-        if (acceptsCommunityEvent(guildId)) {
-          await message.reply({
-            content: links.length
-              ? links.map(link => `<${link}>`).join('\n')
-              : 'No accessible community sources matched.',
-            allowedMentions: { repliedUser: false, parse: [] }
-          });
-        }
+        recallReply = links.length
+          ? links.map(link => `<${link}>`).join('\n')
+          : 'No accessible community sources matched.';
       } catch (error) {
+        if (discordDenied(error)) return;
         logCommunityEventError(error);
-        if (acceptsCommunityEvent(guildId)) {
-          await message
-            .reply({
-              content: 'Community memory is temporarily unavailable. Please try again later.',
-              allowedMentions: { repliedUser: false, parse: [] }
-            })
-            .catch(() => {});
-        }
+        recallReply = 'Community memory is temporarily unavailable. Please try again later.';
       }
-      return;
     }
 
     let requestQuota: AuxiliaryQuota | undefined;
@@ -1578,21 +1572,46 @@ export async function startBot(): Promise<void> {
         () => withLangfuseRootTrace(options, fn)
       );
     await withMentionTrace(
-      {
-        name: 'discord.message.mention',
-        traceName: 'discord.message.mention',
-        userId: hashDiscordUserId(message.author.id),
-        sessionId: `${guildId}:${message.channelId}`,
-        metadata: {
-          ...buildLangfuseTraceMetadata(rootTraceMetadataInput),
-          attachmentCount: message.attachments.size,
-          mentionCount: message.mentions.users.size
-        },
-        tags: buildLangfuseTags(rootTraceMetadataInput)
-      },
+      recallReply !== undefined
+        ? { name: 'discord.message.mention' }
+        : {
+            name: 'discord.message.mention',
+            traceName: 'discord.message.mention',
+            userId: hashDiscordUserId(message.author.id),
+            sessionId: `${guildId}:${message.channelId}`,
+            metadata: {
+              ...buildLangfuseTraceMetadata(rootTraceMetadataInput),
+              attachmentCount: message.attachments.size,
+              mentionCount: message.mentions.users.size
+            },
+            tags: buildLangfuseTags(rootTraceMetadataInput)
+          },
       async (messageTrace, langfuseTraceId) => {
+        const report = exportReply(langfuseTraceId);
+        let deliveryStarted = false;
+        const sendReply = (
+          content: string,
+          files: AttachmentBuilder[] = [],
+          signal = commandShutdown.signal
+        ) => {
+          return observeReply(
+            'delivery',
+            report,
+            replyDenied(message, files.length > 0)
+              ? null
+              : () => {
+                  deliveryStarted = true;
+                  return deliverAssistantReply(message, content, files);
+                },
+            signal
+          );
+        };
         let imageRejectionSettlementPending = false;
         try {
+          if (recallReply !== undefined) {
+            if (acceptsCommunityEvent(guildId)) await sendReply(recallReply);
+            return;
+          }
           const requestStart = Date.now();
           const requestMonotonicStart = performance.now();
           void message.channel.sendTyping().catch(error => {
@@ -1668,10 +1687,7 @@ export async function startBot(): Promise<void> {
                 message.author.id,
                 message.channelId
               );
-              await message.reply({
-                content: 'Your request could not be admitted. Check your quota privately.',
-                allowedMentions: { parse: [], repliedUser: false }
-              });
+              await sendReply('Your request could not be admitted. Check your quota privately.');
               return;
             }
           }
@@ -1829,15 +1845,14 @@ export async function startBot(): Promise<void> {
               }
             }
 
-            await message.reply({
-              content: inputSafetyDecision
+            await sendReply(
+              inputSafetyDecision
                 ? buildSafetyDecisionMessage(inputSafetyDecision)
                 : buildUserMessageForBlockedInput({
                     action: moderation.action,
                     flaggedCategories: moderation.flaggedCategories
-                  }),
-              allowedMentions: { repliedUser: false, parse: [] }
-            });
+                  })
+            );
             return;
           }
 
@@ -1943,10 +1958,7 @@ export async function startBot(): Promise<void> {
                 message.author.id,
                 message.channelId
               );
-              await message.reply({
-                content: `⚠️ ${visionQuotaCheck.reason}`,
-                allowedMentions: { repliedUser: false, parse: [] }
-              });
+              await sendReply(`⚠️ ${visionQuotaCheck.reason}`, [], textRoute.options.signal);
               return;
             }
           } else if (!deterministicRangeRequest && !deterministicDateRequest) {
@@ -1964,10 +1976,11 @@ export async function startBot(): Promise<void> {
                 message.author.id,
                 message.channelId
               );
-              await message.reply({
-                content: `⚠️ ${quotaStatus.reason || 'You have no text token quota remaining. Resets at midnight ET.'}`,
-                allowedMentions: { repliedUser: false, parse: [] }
-              });
+              await sendReply(
+                `⚠️ ${quotaStatus.reason || 'You have no text token quota remaining. Resets at midnight ET.'}`,
+                [],
+                textRoute.options.signal
+              );
               return;
             }
 
@@ -2706,7 +2719,7 @@ export async function startBot(): Promise<void> {
               }
             }
           }
-          const response = await withLangfuseSpan<TextGenerationResponse>(
+          const response = await withLangfuseSpan<TextGenerationResponse | undefined>(
             {
               name: 'generate-assistant-response',
               tags: buildLangfuseTags(generationMetadataInput),
@@ -2953,17 +2966,16 @@ export async function startBot(): Promise<void> {
                 webSearchEnabled: agentGraphConfig.searchEnabled
               });
               let providerResponse: Awaited<ReturnType<typeof textProvider.generateText>>;
-              const generationAttribution = (response: TextGenerationResponse) => ({
-                provider: response.provider || textProvider.name,
-                requestedModel: response.requestedModel ?? requestedTextModel
-              });
-
               if (graphActive) {
                 if (
                   requestedTools.some(
                     tool => tool.name === 'image_generation' || tool.name === 'video_generation'
                   )
                 ) {
+                  if (replyDenied(message, true)) {
+                    await sendReply('I need permission to attach files in this channel.');
+                    return;
+                  }
                   // Media keeps its existing longer allowance, bounded from turn ingress.
                   textRoute.options.signal?.throwIfAborted();
                   const mediaBudgetMs = requestedTools.some(
@@ -3260,17 +3272,9 @@ export async function startBot(): Promise<void> {
                       maxTokens: maxTextResponseTokens,
                       temperature: 0.6
                     });
-                    directGeneration?.update({
-                      model: candidate.model || requestedTextModel || textProvider.name,
-                      metadata: generationAttribution(candidate),
-                      usageDetails: toLangfuseUsage(candidate.usage),
-                      output: {
-                        outputCharacters: candidate.content.length,
-                        hasContent: Boolean(candidate.content.trim()),
-                        finishReason: candidate.finishReason || null,
-                        providerFinishReason: candidate.providerFinishReason || null
-                      }
-                    });
+                    directGeneration?.update(
+                      generationDetails(candidate, textProvider.name, requestedTextModel)
+                    );
                     return candidate;
                   }
                 );
@@ -3355,17 +3359,9 @@ export async function startBot(): Promise<void> {
                           maxTokens: maxTextResponseTokens,
                           temperature: 0.2
                         });
-                        retryGeneration?.update({
-                          model: candidate.model || requestedTextModel || textProvider.name,
-                          metadata: generationAttribution(candidate),
-                          usageDetails: toLangfuseUsage(candidate.usage),
-                          output: {
-                            outputCharacters: candidate.content.length,
-                            hasContent: Boolean(candidate.content.trim()),
-                            finishReason: candidate.finishReason || null,
-                            providerFinishReason: candidate.providerFinishReason || null
-                          }
-                        });
+                        retryGeneration?.update(
+                          generationDetails(candidate, textProvider.name, requestedTextModel)
+                        );
                         return candidate;
                       }
                     );
@@ -3409,17 +3405,9 @@ export async function startBot(): Promise<void> {
                                 maxTokens: maxTextResponseTokens,
                                 temperature: 0.2
                               });
-                              retryGeneration?.update({
-                                model: candidate.model || requestedTextModel || textProvider.name,
-                                metadata: generationAttribution(candidate),
-                                usageDetails: toLangfuseUsage(candidate.usage),
-                                output: {
-                                  outputCharacters: candidate.content.length,
-                                  hasContent: Boolean(candidate.content.trim()),
-                                  finishReason: candidate.finishReason || null,
-                                  providerFinishReason: candidate.providerFinishReason || null
-                                }
-                              });
+                              retryGeneration?.update(
+                                generationDetails(candidate, textProvider.name, requestedTextModel)
+                              );
                               return candidate;
                             }
                           );
@@ -3461,17 +3449,9 @@ export async function startBot(): Promise<void> {
                                 maxTokens: maxTextResponseTokens,
                                 temperature: 0.2
                               });
-                              retryGeneration?.update({
-                                model: candidate.model || requestedTextModel || textProvider.name,
-                                metadata: generationAttribution(candidate),
-                                usageDetails: toLangfuseUsage(candidate.usage),
-                                output: {
-                                  outputCharacters: candidate.content.length,
-                                  hasContent: Boolean(candidate.content.trim()),
-                                  finishReason: candidate.finishReason || null,
-                                  providerFinishReason: candidate.providerFinishReason || null
-                                }
-                              });
+                              retryGeneration?.update(
+                                generationDetails(candidate, textProvider.name, requestedTextModel)
+                              );
                               return candidate;
                             }
                           );
@@ -3556,6 +3536,7 @@ export async function startBot(): Promise<void> {
               return providerResponse;
             }
           );
+          if (!response) return;
 
           logger.info(
             `[Perf] LLM responded in ${Date.now() - llmStart}ms (model: ${response.model || 'unknown'}${usedVision ? ', vision' : ''})`
@@ -3984,12 +3965,12 @@ export async function startBot(): Promise<void> {
             assistantIncidentWasQualityOnly
           });
 
-          const deliveredReply = await deliverAssistantReply(
-            message,
+          const deliveredReply = await sendReply(
             responseContent,
             replyFiles,
             textRoute.options.signal
           );
+          if (!deliveredReply) return;
 
           const outputWasReplaced =
             responseContent !== response.content ||
@@ -4159,67 +4140,72 @@ export async function startBot(): Promise<void> {
             ![processedContent, conversationContext.referencedContent, responseContent].some(
               content => content && containsTurnLocalUserLabel(content, localLabels)
             );
-          const conversationWrite = canStoreConversation
-            ? db.storeConversationTurn({
-                sourceCreatedAt: message.createdAt,
-                turnId: randomUUID(),
-                requesterUserId: message.author.id,
-                promptEligible: finalPersistenceEligible,
+          void observeReply('persistence', report, async () => {
+            const conversationWrite = canStoreConversation
+              ? db.storeConversationTurn({
+                  sourceCreatedAt: message.createdAt,
+                  turnId: randomUUID(),
+                  requesterUserId: message.author.id,
+                  promptEligible: finalPersistenceEligible,
+                  safetyState: finalSafetyState,
+                  safetyCategories: finalSafetyCategories,
+                  userMessage: {
+                    guildId,
+                    channelId: message.channelId,
+                    userId: message.author.id,
+                    discordMessageId: message.id,
+                    promptHash,
+                    role: 'user',
+                    content: processedContent,
+                    replyToMessageId: conversationContext.directReplyMessageId,
+                    replyToUserId: conversationContext.directReplyUserId,
+                    referencedContent: conversationContext.referencedContent || null,
+                    imageSummary: imageSummaryBlock || null
+                  },
+                  assistantMessage: {
+                    guildId,
+                    channelId: message.channelId,
+                    userId: assistantUserId,
+                    discordMessageId: deliveredReply.id,
+                    promptHash,
+                    role: 'assistant',
+                    content:
+                      responseContent ||
+                      (mediaResult ? `[${mediaResult.kind} delivered]` : '[empty response]'),
+                    replyToMessageId: message.id,
+                    replyToUserId: message.author.id,
+                    referencedContent: null,
+                    imageSummary: null
+                  }
+                })
+              : Promise.resolve();
+            if (canStoreConversation && !finalPersistenceEligible) {
+              logger.info('Stored conversation turn as ineligible for future prompt context', {
+                guildId,
+                channelId: message.channelId,
+                userId: message.author.id,
                 safetyState: finalSafetyState,
-                safetyCategories: finalSafetyCategories,
-                userMessage: {
-                  guildId,
-                  channelId: message.channelId,
-                  userId: message.author.id,
-                  discordMessageId: message.id,
-                  promptHash,
-                  role: 'user',
-                  content: processedContent,
-                  replyToMessageId: conversationContext.directReplyMessageId,
-                  replyToUserId: conversationContext.directReplyUserId,
-                  referencedContent: conversationContext.referencedContent || null,
-                  imageSummary: imageSummaryBlock || null
-                },
-                assistantMessage: {
-                  guildId,
-                  channelId: message.channelId,
-                  userId: assistantUserId,
-                  discordMessageId: deliveredReply.id,
-                  promptHash,
-                  role: 'assistant',
-                  content:
-                    responseContent ||
-                    (mediaResult ? `[${mediaResult.kind} delivered]` : '[empty response]'),
-                  replyToMessageId: message.id,
-                  replyToUserId: message.author.id,
-                  referencedContent: null,
-                  imageSummary: null
-                }
-              })
-            : Promise.resolve();
-          if (canStoreConversation && !finalPersistenceEligible) {
-            logger.info('Stored conversation turn as ineligible for future prompt context', {
-              guildId,
-              channelId: message.channelId,
-              userId: message.author.id,
-              safetyState: finalSafetyState,
-              categories: finalSafetyCategories
+                categories: finalSafetyCategories
+              });
+            }
+            const analyticsWrite = recordAttempt(response, true, {
+              ...(outputRetryCount > 0 && { recoveryAttempt: outputRetryCount }),
+              sentiment: { applied: sentimentApplied, source: promptSentiment?.source || null },
+              safetyFlags: {
+                managedPersonaId: managedPersona?.personaId || null,
+                customPromptsDisabled: managedCustomPromptsDisabled
+              },
+              moderationAction: assistantModeration.action,
+              usedVision
             });
-          }
-          const analyticsWrite = recordAttempt(response, true, {
-            ...(outputRetryCount > 0 && { recoveryAttempt: outputRetryCount }),
-            sentiment: { applied: sentimentApplied, source: promptSentiment?.source || null },
-            safetyFlags: {
-              managedPersonaId: managedPersona?.personaId || null,
-              customPromptsDisabled: managedCustomPromptsDisabled
-            },
-            moderationAction: assistantModeration.action,
-            usedVision
-          });
-          Promise.all([conversationWrite, analyticsWrite]).catch(err => {
-            logger.error('Failed to complete post-response writes:', err);
-          });
+            await Promise.all([conversationWrite, analyticsWrite]);
+          }).catch(() => logger.error('Failed to complete post-response writes'));
         } catch (error) {
+          if (discordDenied(error)) return;
+          if (deliveryStarted) {
+            logger.warn('Reply or follow-up failed after delivery began');
+            return;
+          }
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
           messageTrace?.update({
             level: 'ERROR',
@@ -4231,12 +4217,11 @@ export async function startBot(): Promise<void> {
           });
           logger.error('Error handling message:', error);
           if (commandShutdown.signal.aborted) return;
-          await message.reply({
-            content: imageRejectionSettlementPending
+          await sendReply(
+            imageRejectionSettlementPending
               ? IMAGE_QUOTA_SETTLEMENT_PENDING
-              : 'Sorry, I encountered an error processing your request.',
-            allowedMentions: { repliedUser: false, parse: [] }
-          });
+              : 'Sorry, I encountered an error processing your request.'
+          ).catch(() => logger.warn('Error reply failed'));
         }
       }
     );

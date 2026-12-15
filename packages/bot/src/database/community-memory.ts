@@ -17,7 +17,12 @@ type SourceMessage = SourceKey & {
 export class CommunityMemoryStore {
   constructor(private readonly pool: Pick<Pool, 'query' | 'connect'>) {}
 
-  async setChannel(guildId: string, channelId: string, mode: 'off' | 'manual' | 'automatic') {
+  async setChannel(
+    guildId: string,
+    channelId: string,
+    mode: 'off' | 'manual' | 'automatic',
+    onlyIfNew = false
+  ) {
     if (mode === 'off') {
       await this.pool.query(
         'DELETE FROM app_private.community_memory_channels WHERE guild_id = $1 AND channel_id = $2',
@@ -25,12 +30,13 @@ export class CommunityMemoryStore {
       );
       return;
     }
-    await this.pool.query(
+    const result = await this.pool.query(
       `INSERT INTO app_private.community_memory_channels (guild_id, channel_id, automatic)
        VALUES ($1, $2, $3)
-       ON CONFLICT (guild_id, channel_id) DO UPDATE SET automatic = EXCLUDED.automatic`,
+       ON CONFLICT (guild_id, channel_id) DO ${onlyIfNew ? 'NOTHING' : 'UPDATE SET automatic = EXCLUDED.automatic'}`,
       [guildId, channelId, mode === 'automatic']
     );
+    return result.rowCount === 1;
   }
 
   async setConsent(guildId: string, authorId: string, enabled: boolean) {

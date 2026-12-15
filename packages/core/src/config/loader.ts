@@ -279,6 +279,7 @@ export class ConfigLoader {
         }
       },
       langfuse: {
+        deliveryScores: process.env.LANGFUSE_DELIVERY_SCORES === 'true',
         enabled:
           process.env.LANGFUSE_ENABLED === 'true' ||
           Boolean(process.env.LANGFUSE_PUBLIC_KEY && process.env.LANGFUSE_SECRET_KEY),

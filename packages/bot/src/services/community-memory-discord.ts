@@ -63,6 +63,13 @@ export const communityMemoryCommand = new SlashCommandBuilder()
   )
   .addSubcommand(command =>
     command
+      .setName('enroll-all')
+      .setDescription(
+        'Manage Server: enroll all eligible public text channels in this server in automatic memory.'
+      )
+  )
+  .addSubcommand(command =>
+    command
       .setName('search')
       .setDescription('Privately find saved sources in the current channel.')
       .addStringOption(option =>
@@ -85,6 +92,8 @@ const HISTORY_PERMISSIONS = [
 ];
 const NO_MENTIONS: MessageMentionOptions = { parse: [] };
 
+const enrollingGuilds = new Set<string>();
+
 async function accessibleChannel(
   guild: Guild,
   channelId: string,
@@ -102,6 +111,7 @@ async function accessibleChannel(
     channel?.type !== ChannelType.GuildText ||
     channel.nsfw ||
     !everyone ||
+    (requireNotice && !member.permissions.has(PermissionFlagsBits.ManageGuild)) ||
     !channel.permissionsFor(everyone).has(HISTORY_PERMISSIONS) ||
     !channel.permissionsFor(member).has(HISTORY_PERMISSIONS) ||
     !channel
@@ -243,6 +253,17 @@ export async function findCommunitySourceLinks(
   );
 }
 
+function sendEnrollmentNotice(channel: TextChannel, automatic: boolean) {
+  return channel.send({
+    content:
+      (automatic
+        ? 'Community memory will automatically save eligible messages here.'
+        : 'Members can manually save eligible messages here.') +
+      ' Saved messages expire after 30 days. Use /community-memory consent enabled:false to opt out and remove your saved messages.',
+    allowedMentions: NO_MENTIONS
+  });
+}
+
 export async function handleCommunityMemoryCommand(
   interaction: ChatInputCommandInteraction | MessageContextMenuCommandInteraction,
   store: CommunityMemoryStore,
@@ -304,13 +325,65 @@ export async function handleCommunityMemoryCommand(
       );
       return;
     }
-    if (action === 'channel') {
+    if (action === 'channel' || action === 'enroll-all') {
       const [member] = await Promise.all([
         guild.members.fetch({ user: interaction.user.id, force: true }),
         guild.roles.fetch()
       ]);
       if (!member.permissions.has(PermissionFlagsBits.ManageGuild)) {
         await reply('You need Manage Server permission to change community memory channels.');
+        return;
+      }
+      if (action === 'enroll-all') {
+        if (enrollingGuilds.has(guild.id)) {
+          await reply('Enrollment is already running in this server.');
+          return;
+        }
+        enrollingGuilds.add(guild.id);
+        let enrolled = 0;
+        let existing = 0;
+        let failed = 0;
+        let paused = false;
+        try {
+          const channels = await guild.channels.fetch();
+          for (const candidate of channels.values()) {
+            if (!accepting()) return;
+            // Leave time to deliver the summary before the interaction token expires.
+            if (Date.now() - interaction.createdTimestamp >= 13 * 60_000) {
+              paused = true;
+              break;
+            }
+            if (candidate?.type !== ChannelType.GuildText || candidate.nsfw) continue;
+            try {
+              if (await store.channelEnabled(guild.id, candidate.id)) {
+                existing++;
+                continue;
+              }
+              const channel = await accessibleChannel(
+                guild,
+                candidate.id,
+                interaction.user.id,
+                true
+              );
+              if (!channel || !accepting()) continue;
+              await sendEnrollmentNotice(channel, true);
+              if (!accepting()) return;
+              if (await store.setChannel(guild.id, channel.id, 'automatic', true)) enrolled++;
+              else existing++;
+            } catch (error) {
+              logger.warn('Community memory channel enrollment failed', {
+                errorType: error instanceof Error ? error.name : 'unknown'
+              });
+              failed++;
+            }
+          }
+          await reply(
+            `Enrolled ${enrolled} channels. Already enrolled: ${existing}. Failed: ${failed}.` +
+              (paused || failed ? ' Run the command again to finish enrollment.' : '')
+          );
+        } finally {
+          enrollingGuilds.delete(guild.id);
+        }
         return;
       }
       const selected = interaction.options.getChannel('channel', true);
@@ -325,14 +398,7 @@ export async function handleCommunityMemoryCommand(
           return;
         }
         if (!accepting()) return;
-        await channel.send({
-          content:
-            (automatic
-              ? 'Community memory will automatically save eligible messages here.'
-              : 'Members can manually save eligible messages here.') +
-            ' Saved messages expire after 30 days. Use /community-memory consent enabled:false to opt out and remove your saved messages.',
-          allowedMentions: NO_MENTIONS
-        });
+        await sendEnrollmentNotice(channel, automatic);
       }
       if (!accepting()) return;
       await store.setChannel(

@@ -283,3 +283,62 @@ test('an edit waits for the initial capture of its message only', async () => {
   });
   expect(events.at(-1)).toBe('recovered');
 });
+
+test('bulk enrollment needs a server admin, preserves existing modes and enrolls only after notice', async () => {
+  const { guild, channel } = fixture();
+  const channels = new Map(
+    ['new', 'retry', 'private', 'manual', 'adult', 'thread'].map(id => [
+      id,
+      {
+        ...channel,
+        id,
+        nsfw: id === 'adult',
+        type: id === 'thread' ? ChannelType.PublicThread : ChannelType.GuildText,
+        permissionsFor: id === 'private' ? () => new PermissionsBitField() : channel.permissionsFor,
+        send: mock(async () => {})
+      }
+    ])
+  );
+  const fetchChannels = mock(async (id?: string) => (id ? channels.get(id) : channels));
+  const editReply = mock(async (_result: { content: string }) => {});
+  const interaction = {
+    guild: { ...guild, channels: { fetch: fetchChannels } },
+    user: { id: 'admin' },
+    inCachedGuild: () => true,
+    isMessageContextMenuCommand: () => false,
+    options: { getSubcommand: () => 'enroll-all' },
+    deferReply: async () => {},
+    editReply
+  };
+  const enrolled = new Set(['manual']);
+  const store = {
+    channelEnabled: async (guildId: string, id: string) => {
+      expect(guildId).toBe('guild');
+      return enrolled.has(id);
+    },
+    setChannel: mock(async (guildId: string, id: string, mode: string, onlyIfNew: boolean) => {
+      expect([guildId, mode, onlyIfNew]).toEqual(['guild', 'automatic', true]);
+      expect(channels.get(id)!.send).toHaveBeenCalledWith({
+        content: expect.stringContaining('consent enabled:false'),
+        allowedMentions: { parse: [] }
+      });
+      enrolled.add(id);
+      return true;
+    })
+  };
+  const run = () => handleCommunityMemoryCommand(interaction as never, store as never, () => true);
+  guild.members.fetch.mockResolvedValueOnce({ permissions: new PermissionsBitField() });
+  await run();
+  expect(editReply.mock.calls.at(-1)![0].content).toContain('Manage Server');
+  expect(fetchChannels).not.toHaveBeenCalled();
+  channels.get('retry')!.send.mockRejectedValueOnce(new Error('forbidden'));
+  await run();
+  expect(enrolled).toEqual(new Set(['manual', 'new']));
+  expect(editReply.mock.calls.at(-1)![0].content).toContain('Failed: 1');
+  await run();
+  expect(enrolled).toEqual(new Set(['manual', 'new', 'retry']));
+  expect(channels.get('new')!.send).toHaveBeenCalledTimes(1);
+  expect(channels.get('retry')!.send).toHaveBeenCalledTimes(2);
+  for (const id of ['adult', 'private', 'thread', 'manual'])
+    expect(channels.get(id)!.send).not.toHaveBeenCalled();
+});

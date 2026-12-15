@@ -45,7 +45,8 @@ test.skipIf(!input)(
     };
     try {
       expect(await store.capture(source, 'manual')).toBe(false);
-      await store.setChannel(guildId, channelId, 'manual');
+      expect(await store.setChannel(guildId, channelId, 'manual')).toBe(true);
+      expect(await store.setChannel(guildId, channelId, 'automatic', true)).toBe(false);
       expect(await store.capture(source, 'manual')).toBe(false);
       await pool.query(
         "UPDATE app_private.community_memory_channels SET enabled_at = now() - interval '1 day' WHERE guild_id = $1",

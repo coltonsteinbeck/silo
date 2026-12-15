@@ -90,6 +90,16 @@ The bot holds one PostgreSQL session advisory lock per Discord application befor
 Build with `bun run build` before using the PM2 example, which runs `packages/bot/dist/index.js`.
 This release requires the exact Bun version in `.bun-version` for local, container, and PM2 startup. The bot checks the runtime before connecting to Discord or the database; verify which `bun` the supervisor resolves before restarting it. The application pool retains idle connections for two minutes to reuse the 60-second health heartbeat, and retires them after at most one hour. The runtime leader lease keeps its separate database session.
 
+### Verify PostgreSQL from a clean checkout
+
+The full release command `bun run test:discord-regression` runs the offline tests, PostgreSQL verifier and offline radio check. Its last stdout line is the verified database receipt for the original clean HEAD. The shorter `--pr` mode does not qualify a release.
+
+The pinned suite requires 86 passing cases in four files. When changing database tests, review the exact names and update the manifest in `scripts/verify-postgres.mjs`. Hash the JSON array of sorted suite-path-plus-title strings with SHA-256, including each path's trailing colon and excluding timings. Update consumers together.
+
+Run `node scripts/verify-postgres.mjs` from a clean Git checkout with Node, Bun 1.4.5, Git, tar, Bash, psql and local Docker. Unset database and Docker connection overrides first. The command installs locked dependencies in a temporary archive, runs the full disposable pgvector migration and regression suite, and verifies container removal. Allow access to dependency and image downloads on a cold machine.
+
+Read the single JSON line on stdout. Require exit zero, matching `head` and `tree`, successful bootstrap and teardown, and zero failures or skips. Counts can be null when the suite did not finish. Keep receipt files outside the checkout.
+
 On macOS, `node scripts/tls-memory-repro.mjs /absolute/path/to/bun` runs a synthetic, loopback-only 3,000-connection TLS RSS check. It requires the pinned Bun version, OpenSSL, and `ps`; it does not connect to Discord or a database. This local regression does not replace the post-deployment memory observation.
 
 ```bash
@@ -174,6 +184,14 @@ Notes:
 - Discord user IDs are hashed before they are sent to Langfuse. Set `LANGFUSE_USER_HASH_SALT` to a stable random value per deployment.
 - The app uses `LANGFUSE_BASE_URL`. If you use the Langfuse CLI separately, you may also want `LANGFUSE_HOST` set to the same value.
 - When the bounded agent graph is enabled, the same Langfuse wrapper records graph node spans, safety guardrails, model generations, tool budgets, and graph outcomes. No separate Langfuse callback stack is required.
+
+### Verify Langfuse coverage offline
+
+Run `bun --no-env-file test packages/bot/src/__tests__/agent/langfuse-graph.e2e.test.ts packages/bot/src/__tests__/telemetry/langfuse-usage.test.ts`. The fake exporter needs no account or credentials. Match each generation’s reported model and the `input` and `output` token units. The fixture uses illustrative rates of $1 and $4 per million tokens. For 1,000 input and 500 output tokens, `fixture-priced` costs $0.003. The same usage with `fixture-free` costs $0 because both rates are explicitly zero. The unmatched retry has unknown cost. Missing or incomplete counters leave usage unknown.
+
+Count each attempt once. The provider’s `total`, cached input and reasoning details overlap the other counters. Never add them again. Pricing coverage has no effect on reply admission or quotas.
+
+Delivery and persistence outcomes appear separately under the message trace. Set `LANGFUSE_DELIVERY_SCORES` to `true` with tracing enabled to score confirmed sends and definitive rejections. Cancellations, preflight denials and uncertain delivery remain unscored.
 
 ### Bounded Agent Graph
 
@@ -343,10 +361,15 @@ Migration safety rules:
 
 ### Commands
 
+Use `/help` in Discord for the registered commands, their subcommands, and message actions. Mention Silo to chat, or use `/search` when web search is configured. [Discord features](docs/DISCORD_FEATURES.md)
+
 #### Memory Management
 
 - `/memory-view [type]` - View stored memories
-- `/memory-set <content> <type>` - Store new memory
+- `/user-memory-set` and `/server-memory-set` - Store personal or server memories
+- `/community-memory enroll-all` - With Manage Server, enroll eligible public text channels in this server
+- `/community-memory channel|search|consent` - Select an individual channel, privately search, or opt out and remove your saved messages
+- **Save to community memory** - Save an eligible message from its Apps menu
 - `/memory-clear [id|type]` - Clear memories
 - Optional `scope` on memory commands: `user` (default) or `server`
 
@@ -357,7 +380,8 @@ Memory scope rules:
 
 #### Media Generation
 
-- `/draw <prompt>` - Generate images with gpt-image-2.5-flare
+- `/draw` - Generate or edit an image
+- `/video` - Generate video
 
 #### Voice
 
@@ -415,7 +439,6 @@ Usage limits reset at midnight UTC:
 
 ### Planned Features
 
-- Web search integration
 - Custom user commands (with security sandbox)
 - Enhanced memory: stats, updates, server-wide memories
 - RAG memory with vector search

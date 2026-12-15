@@ -17,3 +17,25 @@ export function toLangfuseUsage(
   // Reasoning/cache detail counts overlap these totals and must not become extra usage buckets.
   return { input: promptTokens, output: completionTokens, total: totalTokens };
 }
+
+/** One update per completed provider attempt, including recovery attempts. */
+export function generationDetails(
+  response: TextGenerationResponse,
+  provider: string,
+  requestedModel?: string
+) {
+  return {
+    model: response.model || requestedModel || provider,
+    metadata: {
+      provider: response.provider || provider,
+      requestedModel: response.requestedModel ?? requestedModel
+    },
+    usageDetails: toLangfuseUsage(response.usage),
+    output: {
+      outputCharacters: response.content.length,
+      hasContent: Boolean(response.content.trim()),
+      finishReason: response.finishReason || null,
+      providerFinishReason: response.providerFinishReason || null
+    }
+  };
+}

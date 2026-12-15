@@ -34,7 +34,14 @@ host="$(bun --no-env-file -e '
 image='pgvector/pgvector@sha256:a36250871de0833b8757561c72f2477ef1ddd1101afa4e617fb552e0de514c6b'
 container="$("${docker_local[@]}" run --rm --detach --name "$name" --publish "$host::5432" \
   --env "POSTGRES_DB=$name" --env "POSTGRES_PASSWORD=$suffix" "$image")"
-trap '"${docker_local[@]}" stop --time 5 "$container" >/dev/null' EXIT
+cleanup() {
+  local remaining
+  "${docker_local[@]}" stop --time 5 "$container" >/dev/null || exit 1
+  remaining=$("${docker_local[@]}" ps -aq --filter "id=$container") || exit 1
+  [[ -z "$remaining" ]] || exit 1
+  echo 'silo:teardown-ok'
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -54,4 +61,5 @@ if [[ "$published" != "$host:"* || ! "${published##*:}" =~ ^[0-9]+$ ]]; then
 fi
 url="postgresql://postgres:$suffix@$published/$name"
 env -i PATH="$PATH" MIGRATE_ENV_FILE=/dev/null DATABASE_URL="$url"   bash scripts/migrate.sh --target local
+echo 'silo:bootstrap-ok'
 SILO_REGRESSION_DATABASE_URL="$url" bun --no-env-file scripts/test-regression-postgres.ts "$@"

@@ -119,7 +119,7 @@ export function createCommands(
   }
 
   // Help command
-  const help = new HelpCommand(commands.has('search'));
+  const help = new HelpCommand(() => commands.values());
   commands.set(help.data.name, help);
 
   return commands;

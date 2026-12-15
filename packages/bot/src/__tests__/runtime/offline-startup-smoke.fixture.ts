@@ -22,7 +22,9 @@ globalThis.fetch = (() => {
 const startupMembershipChange = process.argv[2];
 const searchEnabled = startupMembershipChange === 'regression-search';
 const editedHandoff = startupMembershipChange === 'regression-edited';
-const regression = startupMembershipChange === 'regression' || searchEnabled || editedHandoff;
+const delivery = startupMembershipChange === 'regression-delivery';
+const regression =
+  delivery || startupMembershipChange === 'regression' || searchEnabled || editedHandoff;
 const changingMembership =
   startupMembershipChange === 'join' || startupMembershipChange === 'leave';
 const scoped = changingMembership || regression;
@@ -205,7 +207,8 @@ if (regression) {
     OPENAI_API_KEY: 'synthetic-key',
     OPENAI_MODERATION_ENABLED: 'true',
     OPENAI_GUARDRAILS_ENABLED: 'false',
-    AGENT_GRAPH_MODE: 'off'
+    AGENT_GRAPH_MODE: delivery ? 'active' : 'off',
+    AGENT_MEDIA_NL_ENABLED: String(delivery)
   });
   const registry = await import(source('providers/registry.ts'));
   const promptSafety = await import(source('security/prompt-safety.ts'));
@@ -242,7 +245,14 @@ if (regression) {
       }
       getTextRoute() {
         return {
-          options: { model: 'fixture-text', maxTokens: 100 },
+          options: {
+            model: 'fixture-text',
+            maxTokens: 100,
+            signal:
+              delivery && claims.size === 1
+                ? AbortSignal.abort(new globalThis.DOMException('Expired', 'TimeoutError'))
+                : undefined
+          },
           provider: {
             name: 'openai',
             capabilities: { vision: false },
@@ -291,7 +301,10 @@ if (regression) {
   const { QuotaMiddleware } = await import(source('middleware/quota.ts'));
   mock.module(source('middleware/quota.ts'), () => ({
     QuotaMiddleware: class extends QuotaMiddleware {
-      async checkQuota() {
+      async markForResetNotification() {}
+      async checkQuota(...args: unknown[]) {
+        if (delivery && claims.size === 1 && args.at(-1) === 0)
+          return { allowed: false, remaining: 0, max: 10000 };
         return { allowed: true, remaining: 10000, max: 10000 };
       }
       async estimateResponseTokensWithCap() {
@@ -398,6 +411,7 @@ try {
         moderationUnavailable = true;
       }
     });
+    process.stdout.write('offline-discord-regression-passed\n');
     assert.equal(unexpectedFetchCount, 0, 'a network request was attempted');
   }
   assert(!changingMembership, 'Startup continued after guild membership changed');
