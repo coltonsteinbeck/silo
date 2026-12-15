@@ -1,3 +1,4 @@
+import { managedPolicyFixture } from '../fixtures/guild-policy';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mock } from 'bun:test';
@@ -20,11 +21,24 @@ globalThis.fetch = (() => {
 }) as unknown as typeof fetch;
 
 const startupMembershipChange = process.argv[2];
+const managedMode =
+  startupMembershipChange === 'regression-managed-on' ||
+  startupMembershipChange === 'regression-managed-off';
 const searchEnabled = startupMembershipChange === 'regression-search';
 const editedHandoff = startupMembershipChange === 'regression-edited';
 const delivery = startupMembershipChange === 'regression-delivery';
+const syntheticManagedPolicy = {
+  ...managedPolicyFixture,
+  textModel: 'fixture-text',
+  prompt: 'SYNTHETIC_MANAGED_ON',
+  promptWithoutContentSafeguards: 'SYNTHETIC_MANAGED_OFF'
+};
 const regression =
-  delivery || startupMembershipChange === 'regression' || searchEnabled || editedHandoff;
+  delivery ||
+  startupMembershipChange === 'regression' ||
+  searchEnabled ||
+  editedHandoff ||
+  managedMode;
 const changingMembership =
   startupMembershipChange === 'join' || startupMembershipChange === 'leave';
 const scoped = changingMembership || regression;
@@ -284,7 +298,13 @@ if (regression) {
         return 'fixture-database-identity';
       }
       async getServerRuntimeConfig() {
-        return { systemPrompt: { prompt: null, enabled: false }, retainMessagesDays: 7 };
+        return {
+          systemPrompt: {
+            prompt: managedMode ? 'SYNTHETIC_CUSTOM_OVERRIDE' : null,
+            enabled: managedMode
+          },
+          retainMessagesDays: 7
+        };
       }
       async getUserRole() {
         return null;
@@ -330,6 +350,9 @@ const sanitizer = security.contentSanitizer;
 if (regression) sanitizer.prewarmRuntime = async () => {};
 mock.module(source('security/index.ts'), () => ({
   ...security,
+  resolveManagedGuildPersonaPolicy: (id: string) =>
+    managedMode && id === guildId ? syntheticManagedPolicy : null,
+  areGuildSafeguardsEnabled: async () => startupMembershipChange !== 'regression-managed-off',
   guildManager: {
     admitsGuild: async (id: string) => id === guildId,
     acceptWaitlistPromotion: async () => false,
@@ -388,6 +411,17 @@ try {
   }
   await Bun.sleep(25);
   assert(FixtureClient.latest, 'fixture client not created');
+  if (managedMode) {
+    const { initializeGuildSafeguards } = await import(source('security/guild-safeguards.ts'));
+    initializeGuildSafeguards(
+      {
+        query: async () => ({
+          rows: [{ enabled: startupMembershipChange === 'regression-managed-on' }]
+        })
+      } as never,
+      [guildId]
+    );
+  }
   if (regression) {
     await runDiscordRegression({
       discord,
@@ -407,6 +441,7 @@ try {
       commandWrites,
       editedHandoff,
       searchEnabled,
+      managedMode,
       disableModeration: () => {
         moderationUnavailable = true;
       }
