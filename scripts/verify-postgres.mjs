@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,15 +22,68 @@ function identity() {
   return { head, tree };
 }
 
+// Pinned Bun release manifest: sorted suite paths (including ':') plus case titles.
+const expected = 86;
+const manifest = '3690d0fbdd366c5d7ee95f4ab628181c5eaefb3d9fc6db22bc5fc12f8199878b';
+
 export function summarize(log) {
-  const count = label => Number(log.match(new RegExp('^ +(\\d+) ' + label + '$', 'm'))?.[1]);
-  const pass = count('pass');
-  const fail = count('fail');
-  const summary = log.match(/^Ran (\d+) tests across 4 files\./m);
-  const skip = summary ? count('skip') || 0 : null;
+  const rows = [];
+  const suites = new Set();
+  const totals = new Map();
+  let suite, summary;
+  let consistent = true;
+  for (const line of log.split('\n')) {
+    if (line.endsWith('.test.ts:')) {
+      if (suites.has(line) || totals.size || summary) consistent = false;
+      suite = line;
+      suites.add(line);
+    } else if (line.startsWith('(pass) ')) {
+      if (!suite || totals.size || summary) consistent = false;
+      rows.push(suite + line.slice(7).replace(/ \[[\d.]+ms\]$/, ''));
+    } else if (/^\((fail|skip|todo)\)/.test(line)) {
+      consistent = false;
+    } else if (/^\s*\d+ (pass|fail|skip|todo)\b/.test(line)) {
+      const match = line.match(/^\s*(\d+) (pass|fail|skip)$/);
+      if (!match || totals.has(match[2]) || summary) consistent = false;
+      else totals.set(match[2], Number(match[1]));
+    } else if (line.startsWith('Ran ')) {
+      if (summary) consistent = false;
+      summary = line.match(/^Ran (\d+) tests across 4 files\.(?: \[[\d.]+s\])?$/);
+      if (!summary) consistent = false;
+    }
+  }
+  const pass = totals.get('pass') ?? null;
+  const fail = totals.get('fail') ?? null;
+  const skip = totals.get('skip') ?? (summary ? 0 : null);
   const complete =
-    Number(summary?.[1]) === pass + fail + skip && pass > 0 && fail === 0 && skip === 0;
+    consistent &&
+    pass === expected &&
+    fail === 0 &&
+    skip === 0 &&
+    Number(summary?.[1]) === expected &&
+    suites.size === 4 &&
+    rows.length === expected &&
+    createHash('sha256').update(JSON.stringify(rows.sort())).digest('hex') === manifest;
   return { pass, fail, skip, complete };
+}
+
+export function validReceipt(input, { head, tree }) {
+  return (
+    input ===
+    JSON.stringify({
+      schema_version: 1,
+      suite: 'postgres',
+      head,
+      tree,
+      status: 'passed',
+      stage: 'complete',
+      pass: expected,
+      fail: 0,
+      skip: 0,
+      bootstrap: true,
+      teardown: true
+    })
+  );
 }
 
 function verify() {
@@ -74,9 +128,9 @@ function verify() {
       encoding: 'utf8',
       maxBuffer: 16 * 1024 * 1024
     });
-    const markers = result.stdout?.split('\n') ?? [];
-    receipt.bootstrap = markers.includes('silo:bootstrap-ok');
-    receipt.teardown = markers.includes('silo:teardown-ok');
+    const markers = result.stdout?.split('\n').filter(line => line.startsWith('silo:')) ?? [];
+    receipt.bootstrap = markers[0] === 'silo:bootstrap-ok';
+    receipt.teardown = markers.length === 2 && markers[1] === 'silo:teardown-ok';
     const { complete, ...counts } = summarize(result.stderr ?? '');
     Object.assign(receipt, counts);
     if (!receipt.teardown) receipt.stage = 'teardown';
@@ -103,6 +157,16 @@ function verify() {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv[2] === '--check') {
+    try {
+      const pin = identity();
+      const input = readFileSync(0, 'utf8');
+      if (pin.head === process.argv[3] && validReceipt(input, pin)) process.exit(0);
+    } catch {
+      // Missing identity or unreadable input cannot qualify a release.
+    }
+    process.exit(1);
+  }
   const receipt = verify();
   process.stdout.write(JSON.stringify(receipt) + '\n');
   process.exitCode = receipt.status === 'passed' ? 0 : 1;

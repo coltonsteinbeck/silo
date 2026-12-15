@@ -92,6 +92,10 @@ This release requires the exact Bun version in `.bun-version` for local, contain
 
 ### Verify PostgreSQL from a clean checkout
 
+The full release command `bun run test:discord-regression` runs the offline tests, PostgreSQL verifier and offline radio check. Its last stdout line is the verified database receipt for the original clean HEAD. The shorter `--pr` mode does not qualify a release.
+
+The pinned suite requires 86 passing cases in four files. When changing database tests, review the exact names and update the manifest in `scripts/verify-postgres.mjs`. Hash the JSON array of sorted suite-path-plus-title strings with SHA-256, including each path's trailing colon and excluding timings. Update consumers together.
+
 Run `node scripts/verify-postgres.mjs` from a clean Git checkout with Node, Bun 1.4.5, Git, tar, Bash, psql and local Docker. Unset database and Docker connection overrides first. The command installs locked dependencies in a temporary archive, runs the full disposable pgvector migration and regression suite, and verifies container removal. Allow access to dependency and image downloads on a cold machine.
 
 Read the single JSON line on stdout. Require exit zero, matching `head` and `tree`, successful bootstrap and teardown, and zero failures or skips. Counts can be null when the suite did not finish. Keep receipt files outside the checkout.
