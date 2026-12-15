@@ -90,6 +90,12 @@ The bot holds one PostgreSQL session advisory lock per Discord application befor
 Build with `bun run build` before using the PM2 example, which runs `packages/bot/dist/index.js`.
 This release requires the exact Bun version in `.bun-version` for local, container, and PM2 startup. The bot checks the runtime before connecting to Discord or the database; verify which `bun` the supervisor resolves before restarting it. The application pool retains idle connections for two minutes to reuse the 60-second health heartbeat, and retires them after at most one hour. The runtime leader lease keeps its separate database session.
 
+### Verify PostgreSQL from a clean checkout
+
+Run `node scripts/verify-postgres.mjs` from a clean Git checkout with Node, Bun 1.4.5, Git, tar, Bash, psql and local Docker. Unset database and Docker connection overrides first. The command installs locked dependencies in a temporary archive, runs the full disposable pgvector migration and regression suite, and verifies container removal. Allow access to dependency and image downloads on a cold machine.
+
+Read the single JSON line on stdout. Require exit zero, matching `head` and `tree`, successful bootstrap and teardown, and zero failures or skips. Counts can be null when the suite did not finish. Keep receipt files outside the checkout.
+
 On macOS, `node scripts/tls-memory-repro.mjs /absolute/path/to/bun` runs a synthetic, loopback-only 3,000-connection TLS RSS check. It requires the pinned Bun version, OpenSSL, and `ps`; it does not connect to Discord or a database. This local regression does not replace the post-deployment memory observation.
 
 ```bash
