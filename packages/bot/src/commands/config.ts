@@ -1,5 +1,10 @@
 import { sanitizeDiscordMassMentions } from '../security/output-sanitizer';
-import { promptModalId, promptLock, promptStatus } from './prompt-controls';
+import {
+  promptModalId,
+  promptLock,
+  promptStatus,
+  usesManagedTextApproval
+} from './prompt-controls';
 import { performance } from 'node:perf_hooks';
 import {
   ButtonInteraction,
@@ -410,7 +415,11 @@ export class ConfigCommand implements Command {
                 return;
               }
 
-              const status = promptStatus(prompt, enabled);
+              const status = promptStatus(
+                prompt,
+                enabled,
+                await usesManagedTextApproval(guildId, forVoice)
+              );
               const truncatedPrompt =
                 prompt.length > 1500 ? prompt.substring(0, 1500) + '...\n*(truncated)*' : prompt;
 
@@ -475,7 +484,7 @@ export class ConfigCommand implements Command {
             }
             const { prompt, enabled } = await this.adminDb.getSavedSystemPrompt(guildId, voice);
             return prompt
-              ? promptStatus(prompt, enabled)
+              ? promptStatus(prompt, enabled, await usesManagedTextApproval(guildId, voice))
               : voice
                 ? 'No override · text fallback when eligible'
                 : 'No override · default policy';
