@@ -15,7 +15,7 @@ function harness(acquired = true) {
     query: mock(async (_query: unknown) => ({ rows: [{ acquired, held: true }] })),
     end: mock(async () => {})
   });
-  const onLost = mock(() => {});
+  const onLost = mock((_loss: { reason: string; confirmation_age_ms: number }) => {});
   const acquire = async (identity = 'application-one') => {
     const lease = await RuntimeLeaderLease.acquire(client as never, identity, onLost);
     leases.push(lease);
@@ -147,6 +147,8 @@ describe('runtime leader lease', () => {
     expect(await lease.verify()).toBe(false);
     expect(lease.isHeld()).toBe(false);
     expect(onLost).toHaveBeenCalledTimes(1);
+    expect(onLost.mock.calls[0]![0].reason).toBe('heartbeat_expired');
+    expect(onLost.mock.calls[0]![0].confirmation_age_ms).toBeGreaterThanOrEqual(10_000);
   });
 
   test('keys are stable per application and isolate distinct applications', async () => {
@@ -170,23 +172,32 @@ describe('runtime leader lease', () => {
     expect(lease.isHeld()).toBe(false);
     expect(await lease.verify()).toBe(false);
     expect(onLost).toHaveBeenCalledTimes(1);
+    expect(onLost).toHaveBeenCalledWith({
+      reason: 'session_' + event,
+      confirmation_age_ms: expect.any(Number)
+    });
     await lease.release();
     expect(client.end).toHaveBeenCalledTimes(1);
   });
 
-  test('query timeout or missing lock revokes ownership rather than reconnecting', async () => {
-    for (const fail of [true, false]) {
-      const { client, acquire, onLost } = harness();
-      const lease = await acquire();
-      client.query.mockImplementationOnce(async () => {
-        if (fail) throw new Error('query timeout');
-        return { rows: [{ acquired: false, held: false }] };
-      });
-      expect(await lease.verify()).toBe(false);
-      expect(lease.isHeld()).toBe(false);
-      expect(onLost).toHaveBeenCalledTimes(1);
-      expect(client.connect).toHaveBeenCalledTimes(1);
-    }
+  test.each([
+    ['query_timeout', new Error('Query read timeout')],
+    ['verification_failed', new Error('private connection details')],
+    ['verification_failed', undefined],
+    ['lock_missing', false]
+  ] as const)('revokes ownership once on %s without reconnecting', async (reason, result) => {
+    const { client, acquire, onLost } = harness();
+    const lease = await acquire();
+    client.query.mockImplementationOnce(async () => {
+      if (result instanceof Error) throw result;
+      return { rows: result === undefined ? [] : [{ acquired: false, held: result }] };
+    });
+    expect(await lease.verify()).toBe(false);
+    client.emit('end');
+    expect(lease.isHeld()).toBe(false);
+    expect(onLost).toHaveBeenCalledTimes(1);
+    expect(onLost).toHaveBeenCalledWith({ reason, confirmation_age_ms: expect.any(Number) });
+    expect(client.connect).toHaveBeenCalledTimes(1);
   });
 
   test('concurrent admissions await the same ownership check', async () => {
