@@ -40,7 +40,7 @@ export const ManagedGuildPolicySchema = z
     promptVersion: z.string().trim().min(1).max(80),
     prompt: z.string().trim().min(1).max(16000),
     promptWithoutContentSafeguards: z.string().trim().min(1).max(16000).optional(),
-    customPromptsDisabled: z.literal(true),
+    customPromptsDisabled: z.boolean(),
     assistantOutputBlockedMessage: z.string().trim().min(1).max(200),
     allowMildAssistantProfanity: z.boolean(),
     safeguardsEnabled: z.boolean().default(true),

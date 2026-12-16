@@ -105,7 +105,7 @@ describe('ConfigCommand', () => {
           rateLimitMultiplier: 1.5
         }));
         mockAdminDb.getAlertsChannel = mock(async () => '123456789');
-        mockAdminDb.getSystemPrompt = mock(async () => ({ prompt: null, enabled: false }));
+        mockAdminDb.getSavedSystemPrompt = mock(async () => ({ prompt: null, enabled: false }));
 
         const mockMember = {
           id: '111222333',
@@ -123,9 +123,31 @@ describe('ConfigCommand', () => {
 
         await command.execute(interaction as any);
 
-        expect(interaction._getReplies().length).toBeGreaterThan(0);
+        const settings = interaction._getReplies()[0] as {
+          content: string;
+          components: Array<{ toJSON: () => { components: Array<{ custom_id: string }> } }>;
+        };
+        expect(settings.content).toContain('No override');
+        expect(settings.components[0]!.toJSON().components.map(button => button.custom_id)).toEqual(
+          ['text', 'voice'].map(
+            kind => `prompt_edit:${kind}:${interaction.guildId}:${interaction.user.id}`
+          )
+        );
       });
     });
+
+    test.each(['prompt_edit:text:guild:other', 'prompt_edit:text:other:owner'])(
+      'rejects foreign settings button %s',
+      async customId => {
+        const reply = mock(async () => {});
+        await command.openPromptEditor(
+          { guildId: 'guild', guild: {}, customId, user: { id: 'owner' }, reply } as never,
+          false
+        );
+        expect(reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+        expect(mockPermissions.isAdmin).not.toHaveBeenCalled();
+      }
+    );
 
     describe('provider subcommand', () => {
       test('rejects stale provider controls without changing configuration', async () => {
@@ -203,7 +225,7 @@ describe('ConfigCommand', () => {
       test.each(['edit', 'clear', 'enable', 'disable'])(
         'requires Discord Administrator to %s the prompt',
         async action => {
-          mockAdminDb.getSystemPrompt = mock();
+          mockAdminDb.getSavedSystemPrompt = mock();
           mockAdminDb.setSystemPrompt = mock();
           mockAdminDb.toggleSystemPrompt = mock();
           const interaction = createMockInteraction({
@@ -226,7 +248,7 @@ describe('ConfigCommand', () => {
             expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
             expect(interaction.reply).not.toHaveBeenCalled();
           }
-          expect(mockAdminDb.getSystemPrompt).not.toHaveBeenCalled();
+          expect(mockAdminDb.getSavedSystemPrompt).not.toHaveBeenCalled();
           expect(mockAdminDb.setSystemPrompt).not.toHaveBeenCalled();
           expect(mockAdminDb.toggleSystemPrompt).not.toHaveBeenCalled();
           expect(interaction.showModal).not.toHaveBeenCalled();
@@ -282,7 +304,7 @@ describe('ConfigCommand', () => {
         const member = Object.create(GuildMember.prototype, {
           permissions: { value: { has: () => allowed } }
         });
-        mockAdminDb.getSystemPrompt = mock(async () => {
+        mockAdminDb.getSavedSystemPrompt = mock(async () => {
           allowed = false;
           return { prompt: 'Fixture instructions' };
         });
@@ -294,7 +316,7 @@ describe('ConfigCommand', () => {
 
         await command.execute(interaction as never);
 
-        expect(mockAdminDb.getSystemPrompt).toHaveBeenCalled();
+        expect(mockAdminDb.getSavedSystemPrompt).toHaveBeenCalled();
         expect(interaction.showModal).not.toHaveBeenCalled();
         expect(interaction._getReplies()).toEqual([
           {
@@ -323,7 +345,7 @@ describe('ConfigCommand', () => {
           } else {
             mockPermissions.isAdmin = mock(() => new Promise(() => {}));
           }
-          mockAdminDb.getSystemPrompt = mock();
+          mockAdminDb.getSavedSystemPrompt = mock();
 
           await Promise.race([
             command.execute(interaction as never),
@@ -335,7 +357,7 @@ describe('ConfigCommand', () => {
           expect(interaction.deferReply).not.toHaveBeenCalled();
           expect(interaction.showModal).not.toHaveBeenCalled();
           expect(interaction.reply).toHaveBeenCalledTimes(1);
-          expect(mockAdminDb.getSystemPrompt).not.toHaveBeenCalled();
+          expect(mockAdminDb.getSavedSystemPrompt).not.toHaveBeenCalled();
         }
       );
 
@@ -351,7 +373,7 @@ describe('ConfigCommand', () => {
           { createdTimestamp: Date.now() - 2260 }
         );
         installPromptGuild(interaction);
-        mockAdminDb.getSystemPrompt = mock(() => new Promise(() => {}));
+        mockAdminDb.getSavedSystemPrompt = mock(() => new Promise(() => {}));
 
         await Promise.race([
           command.execute(interaction as never),
@@ -360,14 +382,14 @@ describe('ConfigCommand', () => {
           })
         ]);
 
-        expect(mockAdminDb.getSystemPrompt).toHaveBeenCalledTimes(1);
+        expect(mockAdminDb.getSavedSystemPrompt).toHaveBeenCalledTimes(1);
         expect(interaction.deferReply).not.toHaveBeenCalled();
         expect(interaction.showModal).toHaveBeenCalledTimes(1);
         expect(interaction.reply).not.toHaveBeenCalled();
       });
 
       test('shows edit modal even when prompt preload fails', async () => {
-        mockAdminDb.getSystemPrompt = mock(async () => {
+        mockAdminDb.getSavedSystemPrompt = mock(async () => {
           throw new Error('prompt preload timeout');
         });
 
@@ -385,8 +407,29 @@ describe('ConfigCommand', () => {
 
         await command.execute(interaction as any);
 
-        expect(interaction.showModal).toHaveBeenCalled();
+        expect(interaction.showModal).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({
+              custom_id: `system_prompt_modal_text:${interaction.guildId}:${interaction.user.id}`
+            })
+          })
+        );
       });
     });
   });
+});
+
+test('prompt status separates storage, switch and effective eligibility', async () => {
+  const { promptStatus } = await import('../../commands/prompt-controls');
+  const { hashPrompt } = await import('../../security/prompt-policy');
+  const previous = process.env.SAFETY_ALLOWED_PROMPT_HASHES;
+  try {
+    process.env.SAFETY_ALLOWED_PROMPT_HASHES = hashPrompt('Approved');
+    expect(promptStatus('Approved', false)).toContain('Disabled');
+    expect(promptStatus('Approved', true)).toContain('runtime safety');
+    expect(promptStatus('Other', true)).toContain('Inactive');
+  } finally {
+    if (previous === undefined) delete process.env.SAFETY_ALLOWED_PROMPT_HASHES;
+    else process.env.SAFETY_ALLOWED_PROMPT_HASHES = previous;
+  }
 });
