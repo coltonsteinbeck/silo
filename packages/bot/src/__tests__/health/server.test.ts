@@ -1,3 +1,7 @@
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { TextChannel } from 'discord.js';
 import { PostgresAdapter } from '../../database/postgres';
 import { networkInterfaces } from 'node:os';
@@ -441,4 +445,134 @@ test('a timed-out health pool checkout is returned without ever issuing a late q
   await Promise.resolve();
   expect(late.query).not.toHaveBeenCalled();
   expect(late.release).toHaveBeenCalledTimes(1);
+});
+
+describe('Discord recovery delivery', () => {
+  function fixture() {
+    const directory = mkdtempSync(join(tmpdir(), 'silo-health-'));
+    const sent: string[] = [];
+    const state = { ready: true, started: true, held: true, db: true, fail: '' };
+    const channels = new Map([
+      ['one', 'a'],
+      ['two', 'b'],
+      ['unset', null]
+    ]);
+    const guild = {
+      channels: {
+        fetch: async (id: string) =>
+          Object.assign(Object.create(TextChannel.prototype), {
+            send: async ({ embeds }: { embeds: { title: string }[] }) => {
+              if (state.fail === id) throw new Error('Delivery denied');
+              sent.push(id + ':' + embeds[0]!.title.split(': ')[1]);
+            }
+          })
+      }
+    };
+    const start = (app = 'app', scope?: string) => {
+      const client = Object.assign(new EventEmitter(), {
+        user: { id: app },
+        isReady: () => state.ready,
+        ws: { ping: 12 },
+        guilds: { cache: new Map([...channels.keys()].map(id => [id, guild])) }
+      });
+      const db = {
+        healthCheck: async () => state.db,
+        pool: {
+          query: async (_: string, [id]: string[]) => ({
+            rows: [{ warning_channel_id: channels.get(id!) }]
+          })
+        }
+      };
+      const server = new HealthServer(
+        client as never,
+        db as never,
+        0,
+        () => state.held,
+        () => state.started,
+        true,
+        scope,
+        undefined,
+        directory
+      );
+
+      return { client, server };
+    };
+    return {
+      start,
+      sent,
+      state,
+      channels,
+      [Symbol.dispose]() {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    };
+  }
+
+  test('pairs delivered shutdown across restart only after readiness and only for unchanged destinations', async () => {
+    using f = fixture();
+    await f.start().server.notifyShutdown(AbortSignal.timeout(2000));
+    expect(f.sent.sort()).toEqual(['a:Shutting Down', 'b:Shutting Down']);
+    await runDiscordCheck(f.start('other').server);
+    await runDiscordCheck(f.start('app', 'one').server);
+    f.channels.set('two', 'replacement');
+    const { server } = f.start();
+    for (const key of ['started', 'ready', 'held', 'db'] as const) {
+      f.state[key] = false;
+      await runDiscordCheck(server);
+      f.state[key] = true;
+    }
+    expect(f.sent).toHaveLength(2);
+    await Promise.all([server.watchDiscordRecovery(), runDiscordCheck(server)]);
+    f.channels.set('two', 'b');
+    await runDiscordCheck(f.start().server);
+    expect(f.sent.slice(2)).toEqual(['a:Back online']);
+  });
+
+  test('failed down sends do not arm recovery and failed recovery retries only the missing channel', async () => {
+    using f = fixture();
+    f.state.fail = 'b';
+    await f.start().server.notifyShutdown(AbortSignal.timeout(2000));
+    f.state.fail = 'a';
+    const { server } = f.start();
+    await runDiscordCheck(server);
+    expect(f.sent).toEqual(['a:Shutting Down']);
+    f.state.fail = '';
+    await runDiscordCheck(server);
+    await runDiscordCheck(server);
+    expect(f.sent).toEqual(['a:Shutting Down', 'a:Back online']);
+  });
+
+  test('retries partial recovery without repeating successful notices', async () => {
+    using f = fixture();
+    await f.start().server.notifyShutdown(AbortSignal.timeout(2000));
+    f.state.fail = 'b';
+    await f.start().server.watchDiscordRecovery();
+    expect(f.sent.slice(2)).toEqual(['a:Back online']);
+    f.state.fail = '';
+    await f.start().server.watchDiscordRecovery();
+    expect(f.sent.slice(2)).toEqual(['a:Back online', 'b:Back online']);
+  });
+
+  test('only a genuine reconnect or sustained outage triggers a scoped recovery', async () => {
+    using f = fixture();
+    const { server, client } = f.start('app', 'one');
+    await server.watchDiscordRecovery();
+    client.emit('shardResume');
+    await Bun.sleep(0);
+    expect(f.sent).toEqual([]);
+    client.emit('shardReconnecting');
+    await runDiscordCheck(server);
+    expect(f.sent).toEqual([]);
+    client.emit('shardResume');
+    client.emit('shardResume');
+    await Bun.sleep(0);
+    expect(f.sent).toEqual(['a:Back online']);
+    Object.assign(server, { startTime: Date.now() - 300000 });
+    f.state.db = false;
+    for (let i = 0; i < 4; i++) await runDiscordCheck(server);
+    f.state.db = true;
+    await runDiscordCheck(server);
+    await runDiscordCheck(server);
+    expect(f.sent).toEqual(['a:Back online', 'a:Unhealthy', 'a:Back online']);
+  });
 });

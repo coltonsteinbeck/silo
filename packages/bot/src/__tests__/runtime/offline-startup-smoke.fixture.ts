@@ -207,6 +207,7 @@ mock.module(source('health/server.ts'), () => ({
     }
     async stop() {}
     async notifyShutdown() {}
+    async watchDiscordRecovery() {}
   }
 }));
 mock.module(source('services/cost-aggregator.ts'), () => ({

@@ -954,6 +954,7 @@ export async function startBot(): Promise<void> {
       });
       if (commandShutdown.signal.aborted) return;
       scopedReady = true;
+      void healthServer.watchDiscordRecovery();
       logger.info('Discord slash command startup mode completed', { mode: commandSyncMode });
     } catch (error) {
       if (commandShutdown.signal.aborted) return;
