@@ -516,6 +516,30 @@ describe('Discord recovery delivery', () => {
     };
   }
 
+  test('a clean start without a shutdown record stays silent across healthy polls', async () => {
+    using f = fixture();
+    const { server } = f.start();
+    await server.watchDiscordRecovery();
+    await runDiscordCheck(server);
+    expect(f.sent).toEqual([]);
+  });
+
+  test('rechecks database readiness between recoveries and preserves the deferred destination', async () => {
+    using f = fixture();
+    await f.start().server.notifyShutdown(AbortSignal.timeout(2000));
+    f.acknowledge.mockImplementationOnce(async () => {
+      f.state.db = false;
+    });
+    await f.start().server.watchDiscordRecovery();
+    expect(f.sent.slice(2)).toEqual(['a:Back online']);
+
+    f.state.db = true;
+    const { server } = f.start();
+    await server.watchDiscordRecovery();
+    await runDiscordCheck(server);
+    expect(f.sent.slice(2)).toEqual(['a:Back online', 'b:Back online']);
+  });
+
   test('pairs delivered shutdown across restart only after readiness and only for unchanged destinations', async () => {
     using f = fixture();
     await f.start().server.notifyShutdown(AbortSignal.timeout(2000));

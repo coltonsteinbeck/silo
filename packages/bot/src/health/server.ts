@@ -527,7 +527,7 @@ export class HealthServer {
       }
       this.reconnect = null;
     }
-    let health: Promise<HealthStatus> | undefined;
+    let downHealth: Promise<HealthStatus> | undefined;
     let next = 0;
     const notify = async () => {
       while (!signal?.aborted && next < guilds.length) {
@@ -553,7 +553,11 @@ export class HealthServer {
           if (signal?.aborted) return;
           if (!channel || !(channel instanceof TextChannel)) continue;
 
-          const current = await (health ??= this.getHealthStatus(signal));
+          // Recovery must still be healthy after earlier Discord sends finish.
+          const current =
+            status === 'healthy'
+              ? await this.getHealthStatus(signal)
+              : await (downHealth ??= this.getHealthStatus(signal));
           if (signal?.aborted) return;
           if (
             status === 'healthy' &&
