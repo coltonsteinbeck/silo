@@ -403,14 +403,17 @@ export async function runDiscordRegression({
     assert.equal(persisted.length, 2);
 
     if (managedMode) {
-      const variant =
-        process.argv[2] === 'regression-managed-on'
-          ? 'SYNTHETIC_MANAGED_ON'
-          : 'SYNTHETIC_MANAGED_OFF';
-      const wrong =
-        process.argv[2] === 'regression-managed-on'
-          ? 'SYNTHETIC_MANAGED_OFF'
-          : 'SYNTHETIC_MANAGED_ON';
+      const variants = [
+        'SYNTHETIC_CUSTOM_OVERRIDE',
+        'SYNTHETIC_MANAGED_ON',
+        'SYNTHETIC_MANAGED_OFF'
+      ];
+      const expected =
+        process.argv[2] === 'regression-managed-custom'
+          ? variants[0]
+          : process.argv[2] === 'regression-managed-on'
+            ? variants[1]
+            : variants[2];
       const threadId = syntheticDiscordId(10);
       Reflect.get(sdk.channels, '_add').call(
         sdk.channels,
@@ -435,11 +438,9 @@ export async function runDiscordRegression({
       assert.equal(modelInputs.length, 3);
       for (const input of [modelInputs[0], modelInputs[2]]) {
         const request = JSON.stringify(input);
-        assert(request.includes(variant), 'managed variant must reach provider');
-        assert(!request.includes(wrong), 'opposite variant must fail selection');
-        assert(
-          !request.includes('SYNTHETIC_CUSTOM_OVERRIDE'),
-          'custom override must not reach provider'
+        assert.deepEqual(
+          variants.filter(value => request.includes(value)),
+          [expected]
         );
       }
       assert(JSON.stringify(modelInputs[2]).includes('literal topic gremlins'));

@@ -21,7 +21,9 @@ globalThis.fetch = (() => {
 }) as unknown as typeof fetch;
 
 const startupMembershipChange = process.argv[2];
+const customMode = startupMembershipChange === 'regression-managed-custom';
 const managedMode =
+  customMode ||
   startupMembershipChange === 'regression-managed-on' ||
   startupMembershipChange === 'regression-managed-off';
 const searchEnabled = startupMembershipChange === 'regression-search';
@@ -29,6 +31,7 @@ const editedHandoff = startupMembershipChange === 'regression-edited';
 const delivery = startupMembershipChange === 'regression-delivery';
 const syntheticManagedPolicy = {
   ...managedPolicyFixture,
+  customPromptsDisabled: !customMode,
   textModel: 'fixture-text',
   prompt: 'SYNTHETIC_MANAGED_ON',
   promptWithoutContentSafeguards: 'SYNTHETIC_MANAGED_OFF'
@@ -421,7 +424,7 @@ try {
     initializeGuildSafeguards(
       {
         query: async () => ({
-          rows: [{ enabled: startupMembershipChange === 'regression-managed-on' }]
+          rows: [{ enabled: startupMembershipChange !== 'regression-managed-off' }]
         })
       } as never,
       [guildId]
