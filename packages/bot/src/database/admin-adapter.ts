@@ -358,6 +358,16 @@ export class AdminAdapter {
   }
 
   // System Prompts
+  // The editor must not copy an inherited text prompt into a voice override.
+  async getSavedSystemPrompt(guildId: string, forVoice: boolean) {
+    if (isManagedGuildCustomPromptDisabled(guildId)) return { prompt: null, enabled: false };
+    const state = await this.getStoredSystemPromptState(guildId);
+    return {
+      prompt: forVoice ? state.voiceSystemPrompt : state.systemPrompt,
+      enabled: state.enabled
+    };
+  }
+
   /**
    * Get the system prompt for a guild
    * @param guildId - The guild ID
