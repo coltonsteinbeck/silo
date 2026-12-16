@@ -73,19 +73,24 @@ export class FeedbackCommand implements Command {
    * Handle modal submission (called from interaction handler)
    */
   async handleModalSubmit(interaction: {
+    id: string;
     customId: string;
     guildId: string | null;
     user: { id: string; username: string };
     fields: { getTextInputValue: (id: string) => string };
-    reply: (options: { content: string; ephemeral: boolean }) => Promise<unknown>;
+    deferReply: (options: { ephemeral: boolean }) => Promise<unknown>;
+    editReply: (options: { content: string }) => Promise<unknown>;
   }): Promise<void> {
     const feedbackType = interaction.customId.replace('feedback_modal_', '');
     const content = interaction.fields.getTextInputValue('feedback_content');
     const context = interaction.fields.getTextInputValue('feedback_context') || null;
 
+    await interaction.deferReply({ ephemeral: true });
+
     try {
       // Store feedback in database
       await this.adminDb.submitFeedback({
+        interactionId: interaction.id,
         guildId: interaction.guildId || 'dm',
         userId: interaction.user.id,
         username: interaction.user.username,
@@ -93,23 +98,28 @@ export class FeedbackCommand implements Command {
         content,
         context
       });
-
-      const typeLabels: Record<string, string> = {
-        bug: 'Bug Report',
-        feature: 'Feature Request',
-        general: 'General Feedback',
-        praise: 'Praise'
-      };
-
-      await interaction.reply({
-        content: `Thank you for your ${typeLabels[feedbackType] || 'feedback'}! Your input helps improve Silo.`,
-        ephemeral: true
-      });
     } catch (error) {
       logger.error('[FeedbackCommand] Error saving feedback:', error);
-      await interaction.reply({
-        content: 'There was an error submitting your feedback. Please try again later.',
-        ephemeral: true
+      await interaction.editReply({
+        content:
+          'We could not confirm whether your feedback was saved. Please check with a server admin before submitting it again.'
+      });
+      return;
+    }
+
+    const typeLabels: Record<string, string> = {
+      bug: 'Bug Report',
+      feature: 'Feature Request',
+      general: 'General Feedback',
+      praise: 'Praise'
+    };
+    try {
+      await interaction.editReply({
+        content: `Thank you for your ${typeLabels[feedbackType] || 'feedback'}! Your input helps improve Silo.`
+      });
+    } catch (error) {
+      logger.warn('[FeedbackCommand] Feedback saved but acknowledgment failed', {
+        errorType: error instanceof Error ? error.name : 'unknown'
       });
     }
   }

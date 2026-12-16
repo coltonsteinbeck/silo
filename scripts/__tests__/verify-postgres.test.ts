@@ -51,7 +51,7 @@ test('release needs one fresh complete receipt for the pinned head and tree', ()
     ...pin,
     status: 'passed',
     stage: 'complete',
-    pass: 86,
+    pass: 88,
     fail: 0,
     skip: 0,
     bootstrap: true,

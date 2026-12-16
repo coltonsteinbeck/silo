@@ -4,12 +4,18 @@
  * Lightweight HTTP server for Docker healthchecks and healthchecks.io integration
  */
 
+import { randomBytes } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
-import { Client, TextChannel } from 'discord.js';
+import { localJournalPath, openLocalQuotaJournal } from '../database/local-quota-journal';
+import { Client, Events, TextChannel } from 'discord.js';
 import { PostgresAdapter } from '../database/postgres';
 import { AdminAdapter } from '../database/admin-adapter';
 import { logger } from '@silo/core';
 import { withLangfuseRootTrace } from '../telemetry/langfuse-client';
+
+function recovery(channel: string) {
+  return { channel, nonce: randomBytes(12).toString('hex') };
+}
 
 interface HealthStatus {
   status: 'healthy' | 'unhealthy';
@@ -41,6 +47,10 @@ export class HealthServer {
   private consecutiveUnhealthyChecks = 0;
   private discordConsecutiveUnhealthyChecks = 0;
   private discordOutageAlerted = false;
+  private readonly pendingRecovery = new Map<string, ReturnType<typeof recovery> | null>();
+  private restored = false;
+  private reconnect: 'offline' | 'resumed' | null = null;
+  private checkingDiscord = false;
   private hasObservedHealthyCheck = false;
   private readonly healthchecksPingIntervalMs = 60_000;
   private readonly healthchecksStartupGraceMs = 3 * 60_000;
@@ -56,7 +66,8 @@ export class HealthServer {
     private readonly hasCompletedStartup: () => boolean = () => true,
     private readonly discordNotificationsEnabled = true,
     private readonly alertGuildId?: string,
-    private readonly shutdownSignal?: AbortSignal
+    private readonly shutdownSignal?: AbortSignal,
+    private readonly journalDirectory?: string
   ) {
     // Support both HEALTHCHECKS_URL and HEALTH_CHECK_SECRET for healthcheck.io URL
     this.healthchecksUrl = process.env.HEALTHCHECKS_URL || process.env.HEALTH_CHECK_SECRET || null;
@@ -379,7 +390,90 @@ export class HealthServer {
     return { suppress: false };
   }
 
+  // The gateway can resume without emitting another ClientReady event.
+  async watchDiscordRecovery(): Promise<void> {
+    if (!this.discordNotificationsEnabled) return;
+    const check = () =>
+      this.runDiscordHealthNotificationCheck().catch(error => {
+        logger.error('Failed to check Discord recovery:', error);
+      });
+    this.client.on(Events.ShardReconnecting, () => {
+      this.reconnect = 'offline';
+    });
+    const resume = () => {
+      if (this.reconnect !== 'offline') return;
+      this.reconnect = 'resumed';
+      void check();
+    };
+    this.client.on(Events.ShardResume, resume);
+    this.client.on(Events.ShardReady, resume);
+    await check();
+  }
+
+  // Separate from quota records. Store only destinations with an acknowledged down notice.
+  private journalRecovery(guildId?: string, channelId?: string, acknowledgedNonce?: string): void {
+    // A newer shutdown can finish while Discord is acknowledging an earlier recovery.
+    if (
+      guildId &&
+      acknowledgedNonce &&
+      this.pendingRecovery.get(guildId)?.nonce !== acknowledgedNonce
+    )
+      return;
+    const notice = channelId && recovery(channelId);
+    if (guildId) {
+      if (notice) this.pendingRecovery.set(guildId, notice);
+      else this.pendingRecovery.delete(guildId);
+    }
+    const app = this.client.user?.id;
+    if (!app) return;
+    const scope = JSON.stringify([process.env.APP_ENV, this.alertGuildId]);
+    try {
+      const db = openLocalQuotaJournal(
+        localJournalPath(app, scope, 'health-', this.journalDirectory)
+      );
+      try {
+        db.exec(
+          'CREATE TABLE IF NOT EXISTS pending (guild TEXT PRIMARY KEY, channel TEXT NOT NULL, nonce TEXT)'
+        );
+        if (!db.query("SELECT 1 FROM pragma_table_info('pending') WHERE name='nonce'").get())
+          db.exec('ALTER TABLE pending ADD COLUMN nonce TEXT');
+        if (!guildId) {
+          db.exec('UPDATE pending SET nonce = lower(hex(randomblob(12))) WHERE nonce IS NULL');
+          const rows = db
+            .query<{ guild: string; channel: string; nonce: string }, []>(
+              'SELECT guild,channel,nonce FROM pending'
+            )
+            .all();
+          for (const row of rows) this.pendingRecovery.set(row.guild, row);
+          this.restored = true;
+        } else if (notice)
+          db.run('INSERT OR REPLACE INTO pending (guild,channel,nonce) VALUES (?,?,?)', [
+            guildId,
+            notice.channel,
+            notice.nonce
+          ]);
+        else if (acknowledgedNonce)
+          db.run('DELETE FROM pending WHERE guild = ? AND nonce = ?', [guildId, acknowledgedNonce]);
+        else db.run('DELETE FROM pending WHERE guild = ?', [guildId]);
+      } finally {
+        db.close();
+      }
+    } catch (error) {
+      logger.error('Discord health journal unavailable:', error);
+    }
+  }
+
   private async runDiscordHealthNotificationCheck(): Promise<void> {
+    if (this.checkingDiscord) return;
+    this.checkingDiscord = true;
+    try {
+      await this.checkDiscordHealth();
+    } finally {
+      this.checkingDiscord = false;
+    }
+  }
+
+  private async checkDiscordHealth(): Promise<void> {
     const signal = this.shutdownSignal;
     if (signal?.aborted) return;
     const health = await this.getHealthStatus();
@@ -388,7 +482,9 @@ export class HealthServer {
     if (health.status === 'healthy') {
       this.discordConsecutiveUnhealthyChecks = 0;
 
-      if (this.discordOutageAlerted) {
+      if (this.reconnect === 'offline') return;
+      if (!this.restored) this.journalRecovery();
+      if (this.discordOutageAlerted || this.reconnect === 'resumed' || this.pendingRecovery.size) {
         await this.notifyDiscordChannels('healthy', signal);
         this.discordOutageAlerted = false;
       }
@@ -424,25 +520,58 @@ export class HealthServer {
     const guilds = [...this.client.guilds.cache].filter(
       ([guildId]) => !this.alertGuildId || guildId === this.alertGuildId
     );
+    if (status === 'healthy' && this.reconnect === 'resumed') {
+      // Reserve each lookup before awaiting Discord or the database. Null means unresolved.
+      for (const [id] of guilds) {
+        if (!this.pendingRecovery.has(id)) this.pendingRecovery.set(id, null);
+      }
+      this.reconnect = null;
+    }
     let health: Promise<HealthStatus> | undefined;
     let next = 0;
     const notify = async () => {
       while (!signal?.aborted && next < guilds.length) {
         const [guildId, guild] = guilds[next++]!;
         try {
+          let pending = this.pendingRecovery.get(guildId);
+          if (status === 'healthy' && pending === undefined) continue;
           const alertChannelId = await adminDb.getAlertsChannel(guildId);
           if (signal?.aborted) return;
-          if (!alertChannelId) continue;
-
+          if (pending && pending.channel !== alertChannelId) {
+            this.journalRecovery(guildId);
+            if (status === 'healthy') continue;
+          }
+          if (!alertChannelId) {
+            this.pendingRecovery.delete(guildId);
+            continue;
+          }
+          if (pending === null) {
+            pending = recovery(alertChannelId);
+            this.pendingRecovery.set(guildId, pending);
+          }
           const channel = await guild.channels.fetch(alertChannelId);
           if (signal?.aborted) return;
           if (!channel || !(channel instanceof TextChannel)) continue;
 
           const current = await (health ??= this.getHealthStatus(signal));
           if (signal?.aborted) return;
+          if (
+            status === 'healthy' &&
+            (current.status !== 'healthy' ||
+              !this.hasLeaderLease() ||
+              !this.hasCompletedStartup() ||
+              !this.client.isReady() ||
+              this.reconnect === 'offline')
+          )
+            return;
           const embed = this.createHealthEmbed(status, current);
 
-          await channel.send({ embeds: [embed] });
+          await channel.send({
+            embeds: [embed],
+            ...(status === 'healthy' && pending && { nonce: pending.nonce, enforceNonce: true })
+          });
+          if (status === 'healthy') this.journalRecovery(guildId, undefined, pending?.nonce);
+          else this.journalRecovery(guildId, alertChannelId);
           logger.debug(`Sent health notification to ${guild.name}`);
         } catch (error) {
           logger.error(`Failed to send health notification to guild ${guildId}:`, error);
@@ -461,7 +590,7 @@ export class HealthServer {
     const statusColor =
       status === 'healthy' ? 0x00ff00 : status === 'unhealthy' ? 0xffaa00 : 0xff0000;
     const statusText =
-      status === 'shutdown' ? 'Shutting Down' : status === 'healthy' ? 'Healthy' : 'Unhealthy';
+      status === 'shutdown' ? 'Shutting Down' : status === 'healthy' ? 'Back online' : 'Unhealthy';
 
     return {
       title: `${statusEmoji} Bot Health Status: ${statusText}`,

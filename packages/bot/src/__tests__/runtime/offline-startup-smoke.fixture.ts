@@ -1,3 +1,4 @@
+import { managedPolicyFixture } from '../fixtures/guild-policy';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mock } from 'bun:test';
@@ -20,14 +21,28 @@ globalThis.fetch = (() => {
 }) as unknown as typeof fetch;
 
 const startupMembershipChange = process.argv[2];
+const managedMode =
+  startupMembershipChange === 'regression-managed-on' ||
+  startupMembershipChange === 'regression-managed-off';
 const searchEnabled = startupMembershipChange === 'regression-search';
 const editedHandoff = startupMembershipChange === 'regression-edited';
 const delivery = startupMembershipChange === 'regression-delivery';
+const syntheticManagedPolicy = {
+  ...managedPolicyFixture,
+  textModel: 'fixture-text',
+  prompt: 'SYNTHETIC_MANAGED_ON',
+  promptWithoutContentSafeguards: 'SYNTHETIC_MANAGED_OFF'
+};
 const regression =
-  delivery || startupMembershipChange === 'regression' || searchEnabled || editedHandoff;
+  delivery ||
+  startupMembershipChange === 'regression' ||
+  searchEnabled ||
+  editedHandoff ||
+  managedMode;
 const changingMembership =
   startupMembershipChange === 'join' || startupMembershipChange === 'leave';
 const scoped = changingMembership || regression;
+const legacyFailure = startupMembershipChange === 'legacy-failure';
 const appId = syntheticDiscordId(1);
 const guildId = syntheticDiscordId(2);
 const databaseUrl = 'postgresql://fixture:fixture@fixture.invalid/isolated_fixture';
@@ -35,7 +50,7 @@ const token = 'synthetic-token-'.repeat(5);
 Object.assign(process.env, {
   APP_ENV: 'development',
   NODE_ENV: 'development',
-  DISCORD_COMMAND_SYNC_MODE: scoped ? 'guild-only' : 'none',
+  DISCORD_COMMAND_SYNC_MODE: legacyFailure ? 'legacy' : scoped ? 'guild-only' : 'none',
   DISCORD_CLIENT_ID: appId,
   DISCORD_GUILD_ID: guildId,
   DISCORD_TOKEN: token,
@@ -92,7 +107,7 @@ class FixtureClient extends EventEmitter {
 }
 class FixtureRest {
   constructor() {
-    if (!scoped) throw new Error('Discord REST must not be constructed');
+    if (!scoped && !legacyFailure) throw new Error('Discord REST must not be constructed');
   }
   setToken(value: string) {
     assert.equal(value, token);
@@ -100,6 +115,7 @@ class FixtureRest {
   }
   async put(route: string, { body }: { body: Array<{ name: string; type: number }> }) {
     commandWrites.push({ route, body });
+    if (legacyFailure) throw new Error('Synthetic command sync failure');
   }
 }
 mock.module('discord.js', () => ({ ...discord, Client: FixtureClient, REST: FixtureRest }));
@@ -193,6 +209,9 @@ mock.module(source('health/server.ts'), () => ({
     }
     async stop() {}
     async notifyShutdown() {}
+    async watchDiscordRecovery() {
+      calls.push('watch-recovery');
+    }
   }
 }));
 mock.module(source('services/cost-aggregator.ts'), () => ({
@@ -284,7 +303,13 @@ if (regression) {
         return 'fixture-database-identity';
       }
       async getServerRuntimeConfig() {
-        return { systemPrompt: { prompt: null, enabled: false }, retainMessagesDays: 7 };
+        return {
+          systemPrompt: {
+            prompt: managedMode ? 'SYNTHETIC_CUSTOM_OVERRIDE' : null,
+            enabled: managedMode
+          },
+          retainMessagesDays: 7
+        };
       }
       async getUserRole() {
         return null;
@@ -330,6 +355,9 @@ const sanitizer = security.contentSanitizer;
 if (regression) sanitizer.prewarmRuntime = async () => {};
 mock.module(source('security/index.ts'), () => ({
   ...security,
+  resolveManagedGuildPersonaPolicy: (id: string) =>
+    managedMode && id === guildId ? syntheticManagedPolicy : null,
+  areGuildSafeguardsEnabled: async () => startupMembershipChange !== 'regression-managed-off',
   guildManager: {
     admitsGuild: async (id: string) => id === guildId,
     acceptWaitlistPromotion: async () => false,
@@ -388,6 +416,17 @@ try {
   }
   await Bun.sleep(25);
   assert(FixtureClient.latest, 'fixture client not created');
+  if (managedMode) {
+    const { initializeGuildSafeguards } = await import(source('security/guild-safeguards.ts'));
+    initializeGuildSafeguards(
+      {
+        query: async () => ({
+          rows: [{ enabled: startupMembershipChange === 'regression-managed-on' }]
+        })
+      } as never,
+      [guildId]
+    );
+  }
   if (regression) {
     await runDiscordRegression({
       discord,
@@ -407,6 +446,7 @@ try {
       commandWrites,
       editedHandoff,
       searchEnabled,
+      managedMode,
       disableModeration: () => {
         moderationUnavailable = true;
       }
@@ -426,7 +466,15 @@ try {
     'client-login'
   ])
     assert(calls.includes(required), `missing startup step: ${required}`);
-  if (!regression) {
+  if (legacyFailure) {
+    assert.equal(commandWrites.length, 1);
+    assert.equal(
+      calls.filter(call => call === 'watch-recovery').length,
+      1,
+      'missing recovery watcher'
+    );
+    assert.equal(unexpectedFetchCount, 0);
+  } else if (!regression) {
     for (const forbidden of [
       'cost-start-mocked',
       'guild-manager-client-mocked',
@@ -437,8 +485,8 @@ try {
     ])
       assert(!calls.includes(forbidden), `passive startup unexpectedly ran: ${forbidden}`);
   }
-  assert(!calls.includes('scheduler-init-mocked'), 'scoped startup initialized guild eviction');
-  assert(!calls.includes('scheduler-start-mocked'), 'scoped startup started guild eviction');
+  assert.equal(calls.includes('scheduler-init-mocked'), legacyFailure);
+  assert.equal(calls.includes('scheduler-start-mocked'), legacyFailure);
   assert(!calls.includes('client-destroy'));
   process.stdout.write(JSON.stringify({ status: 'offline-startup-passed', steps: calls }) + '\n');
 } finally {

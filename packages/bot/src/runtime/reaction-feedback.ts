@@ -49,6 +49,11 @@ export async function handleReactionFeedback({
     return;
   }
 
+  const feedbackType = mapFeedbackEmoji(reaction.emoji.name);
+  if (!feedbackType) {
+    return;
+  }
+
   if (reaction.partial) {
     try {
       await reaction.fetch();
@@ -60,11 +65,6 @@ export async function handleReactionFeedback({
 
   const message = reaction.message;
   if (!message.guildId || message.author?.id !== client.user?.id) {
-    return;
-  }
-
-  const feedbackType = mapFeedbackEmoji(reaction.emoji.name);
-  if (!feedbackType) {
     return;
   }
 

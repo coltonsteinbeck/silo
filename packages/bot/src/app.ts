@@ -187,7 +187,7 @@ import { combineAbortSignals, createTimedAbortSignal } from './runtime/abort-sig
 import { ProviderQuotaJournal } from './middleware/provider-quota-journal';
 import { shutdownApplication } from './runtime/shutdown';
 import { Client as PostgresClient } from 'pg';
-import { RuntimeLeaderLease } from './runtime/leader-lease';
+import { RuntimeLeaderLease, type LeaseLoss } from './runtime/leader-lease';
 import { retryDatabaseStartup } from './runtime/startup-database-retry';
 import { executeCommandWithAnalytics } from './runtime/command-execution';
 import { handleReactionFeedback } from './runtime/reaction-feedback';
@@ -305,7 +305,7 @@ async function evaluateCustomPromptGuardrailsWithTrace(params: {
   );
 }
 
-async function resolveRuntimePrompt(
+export async function resolveRuntimePrompt(
   guildId: string,
   systemPrompt: { prompt: string | null; enabled: boolean }
 ) {
@@ -638,9 +638,9 @@ export async function startBot(): Promise<void> {
   commandShutdown.signal.addEventListener('abort', () => voiceSessionManager.shutdown(), {
     once: true
   });
-  const onLeaderLost = (leaseClient: PostgresClient) => {
+  const onLeaderLost = (leaseClient: PostgresClient, loss: LeaseLoss) => {
     commandShutdown.abort();
-    logger.error('Runtime leader lease lost; terminating to prevent duplicate bot activity');
+    logger.error('Runtime leader lease lost; terminating to prevent duplicate bot activity', loss);
     try {
       const providerOutcomes = providerQuotaJournal?.finishOnLeaseLoss() ?? [];
       let voiceMeasurements: [string, number][] = [];
@@ -676,8 +676,8 @@ export async function startBot(): Promise<void> {
       application_name: 'silo-runtime-leader'
     });
     assertSessionLeaseTarget(leaseClient);
-    return RuntimeLeaderLease.acquire(leaseClient, config.discord.clientId, () =>
-      onLeaderLost(leaseClient)
+    return RuntimeLeaderLease.acquire(leaseClient, config.discord.clientId, loss =>
+      onLeaderLost(leaseClient, loss)
     );
   }, logDatabaseRetry);
   logger.info('Runtime leader lease acquired');
@@ -808,7 +808,7 @@ export async function startBot(): Promise<void> {
       GatewayIntentBits.GuildVoiceStates,
       GatewayIntentBits.GuildMessageReactions
     ],
-    partials: [Partials.Message]
+    partials: [Partials.Message, Partials.Reaction]
   });
 
   // Initialize health server
@@ -963,6 +963,8 @@ export async function startBot(): Promise<void> {
         process.exit(1);
       }
     }
+
+    if (scopedReady && !commandShutdown.signal.aborted) void healthServer.watchDiscordRecovery();
 
     if (commandSyncMode !== 'none') {
       quotaReconciler?.start(commandShutdown.signal);

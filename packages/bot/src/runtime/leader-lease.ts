@@ -5,6 +5,17 @@ import type { Client } from 'pg';
 const HEARTBEAT_MS = 5000;
 const QUERY_TIMEOUT_MS = 5000;
 
+export type LeaseLoss = {
+  reason:
+    | 'session_error'
+    | 'session_end'
+    | 'heartbeat_expired'
+    | 'query_timeout'
+    | 'lock_missing'
+    | 'verification_failed';
+  confirmation_age_ms: number;
+};
+
 // Session ownership requires a direct connection or a session-mode pooler.
 export class RuntimeLeaderLease {
   private held = false;
@@ -18,21 +29,21 @@ export class RuntimeLeaderLease {
   private constructor(
     private readonly client: Client,
     applicationId: string,
-    private readonly onLost: () => void
+    private readonly onLost: (loss: LeaseLoss) => void
   ) {
     this.key = createHash('sha256')
       .update(`silo:runtime:${applicationId}`)
       .digest()
       .readBigInt64BE()
       .toString();
-    client.on('error', this.lose);
-    client.on('end', this.lose);
+    client.on('error', () => this.lose('session_error'));
+    client.on('end', () => this.lose('session_end'));
   }
 
   static async acquire(
     client: Client,
     applicationId: string,
-    onLost: () => void
+    onLost: (loss: LeaseLoss) => void
   ): Promise<RuntimeLeaderLease> {
     if (!applicationId.trim()) throw new Error('Runtime leader lease requires an application ID');
     const lease = new RuntimeLeaderLease(client, applicationId, onLost);
@@ -55,10 +66,7 @@ export class RuntimeLeaderLease {
       }
       lease.lastConfirmed = performance.now();
       lease.held = true;
-      lease.heartbeat = setInterval(() => {
-        if (!lease.isHeld()) lease.lose();
-        else void lease.verify();
-      }, HEARTBEAT_MS);
+      lease.heartbeat = setInterval(() => void lease.verify(), HEARTBEAT_MS);
       lease.heartbeat.unref();
       return lease;
     } catch (error) {
@@ -73,7 +81,7 @@ export class RuntimeLeaderLease {
 
   async verify(): Promise<boolean> {
     if (!this.isHeld()) {
-      this.lose();
+      this.lose('heartbeat_expired');
       return false;
     }
     if (this.verification) return this.verification;
@@ -98,25 +106,38 @@ export class RuntimeLeaderLease {
         query_timeout: QUERY_TIMEOUT_MS
       };
       const result = await this.client.query<{ held: boolean }>(query);
-      if (!this.isHeld() || result.rows[0]?.held !== true) {
-        this.lose();
+      if (!this.isHeld()) {
+        this.lose('heartbeat_expired');
+        return false;
+      }
+      const held = result.rows[0]?.held;
+      if (held !== true) {
+        this.lose(held === false ? 'lock_missing' : 'verification_failed');
         return false;
       }
       this.lastConfirmed = performance.now();
       return true;
-    } catch {
-      this.lose();
+    } catch (error) {
+      this.lose(
+        error instanceof Error && error.message === 'Query read timeout'
+          ? 'query_timeout'
+          : 'verification_failed'
+      );
       return false;
     }
   }
 
-  private lose = (): void => {
+  private lose(reason: LeaseLoss['reason']): void {
     const wasHeld = this.held;
     this.held = false;
     this.closed = true;
     clearInterval(this.heartbeat);
-    if (wasHeld) this.onLost();
-  };
+    if (wasHeld)
+      this.onLost({
+        reason,
+        confirmation_age_ms: Math.floor(performance.now() - this.lastConfirmed)
+      });
+  }
 
   async release(): Promise<void> {
     this.held = false;

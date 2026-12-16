@@ -29,6 +29,7 @@ export async function runDiscordRegression({
   commandWrites,
   editedHandoff,
   searchEnabled,
+  managedMode,
   disableModeration
 }: {
   discord: typeof Discord;
@@ -48,6 +49,7 @@ export async function runDiscordRegression({
   commandWrites: Array<{ route: string; body: Array<{ name: string; type: number }> }>;
   editedHandoff: boolean;
   searchEnabled: boolean;
+  managedMode: boolean;
   disableModeration: () => void;
 }) {
   const suites = {
@@ -400,6 +402,49 @@ export async function runDiscordRegression({
     assert.equal(responses.length, 2);
     assert.equal(persisted.length, 2);
 
+    if (managedMode) {
+      const variant =
+        process.argv[2] === 'regression-managed-on'
+          ? 'SYNTHETIC_MANAGED_ON'
+          : 'SYNTHETIC_MANAGED_OFF';
+      const wrong =
+        process.argv[2] === 'regression-managed-on'
+          ? 'SYNTHETIC_MANAGED_OFF'
+          : 'SYNTHETIC_MANAGED_ON';
+      const threadId = syntheticDiscordId(10);
+      Reflect.get(sdk.channels, '_add').call(
+        sdk.channels,
+        {
+          id: threadId,
+          guild_id: guildId,
+          parent_id: channelId,
+          name: 'fixture-thread',
+          type: discord.ChannelType.PublicThread,
+          thread_metadata: { archived: false, auto_archive_duration: 60 }
+        },
+        guild
+      );
+      sdkIngress.handle({
+        ...packet,
+        id: syntheticDiscordId(11),
+        channel_id: threadId,
+        content: `<@${appId}> Explain the literal topic gremlins.`,
+        mentions: [bot]
+      });
+      await Promise.all(pending);
+      assert.equal(modelInputs.length, 3);
+      for (const input of [modelInputs[0], modelInputs[2]]) {
+        const request = JSON.stringify(input);
+        assert(request.includes(variant), 'managed variant must reach provider');
+        assert(!request.includes(wrong), 'opposite variant must fail selection');
+        assert(
+          !request.includes('SYNTHETIC_CUSTOM_OVERRIDE'),
+          'custom override must not reach provider'
+        );
+      }
+      assert(JSON.stringify(modelInputs[2]).includes('literal topic gremlins'));
+      return;
+    }
     const [onBulkDelete] = appClient.listeners(discord.Events.MessageBulkDelete);
     assert(onBulkDelete);
     const channel = sdk.channels.cache.get(channelId);
