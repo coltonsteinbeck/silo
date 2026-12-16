@@ -42,7 +42,7 @@ export class HealthServer {
   private consecutiveUnhealthyChecks = 0;
   private discordConsecutiveUnhealthyChecks = 0;
   private discordOutageAlerted = false;
-  private readonly pendingRecovery = new Map<string, string>();
+  private readonly pendingRecovery = new Map<string, string | null>();
   private restored = false;
   private reconnect: 'offline' | 'resumed' | null = null;
   private checkingDiscord = false;
@@ -496,8 +496,13 @@ export class HealthServer {
     const guilds = [...this.client.guilds.cache].filter(
       ([guildId]) => !this.alertGuildId || guildId === this.alertGuildId
     );
-    const resumed = status === 'healthy' && this.reconnect === 'resumed';
-    if (resumed) this.reconnect = null;
+    if (status === 'healthy' && this.reconnect === 'resumed') {
+      // Reserve each lookup before awaiting Discord or the database. Null means unresolved.
+      for (const [id] of guilds) {
+        if (!this.pendingRecovery.has(id)) this.pendingRecovery.set(id, null);
+      }
+      this.reconnect = null;
+    }
     let health: Promise<HealthStatus> | undefined;
     let next = 0;
     const notify = async () => {
@@ -505,13 +510,18 @@ export class HealthServer {
         const [guildId, guild] = guilds[next++]!;
         try {
           const pending = this.pendingRecovery.get(guildId);
-          if (status === 'healthy' && !resumed && !pending) continue;
+          if (status === 'healthy' && pending === undefined) continue;
           const alertChannelId = await adminDb.getAlertsChannel(guildId);
           if (signal?.aborted) return;
-          if (pending && pending !== alertChannelId) this.journalRecovery(guildId);
-          if (!alertChannelId || (status === 'healthy' && !resumed && pending !== alertChannelId))
-            continue;
-          if (resumed) this.pendingRecovery.set(guildId, alertChannelId);
+          if (pending && pending !== alertChannelId) {
+            this.journalRecovery(guildId);
+            if (status === 'healthy') continue;
+          }
+          if (pending === null) {
+            if (alertChannelId) this.pendingRecovery.set(guildId, alertChannelId);
+            else this.pendingRecovery.delete(guildId);
+          }
+          if (!alertChannelId) continue;
           const channel = await guild.channels.fetch(alertChannelId);
           if (signal?.aborted) return;
           if (!channel || !(channel instanceof TextChannel)) continue;

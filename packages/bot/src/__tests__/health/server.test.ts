@@ -553,6 +553,23 @@ describe('Discord recovery delivery', () => {
     expect(f.sent.slice(2)).toEqual(['a:Back online', 'b:Back online']);
   });
 
+  test('retries a failed reconnect lookup without repeating another guild’s recovery', async () => {
+    using f = fixture();
+    const { server, client } = f.start();
+    await server.watchDiscordRecovery();
+    const lookup = spyOn(f.channels, 'get').mockImplementationOnce(() => {
+      throw new Error('Temporary configuration failure');
+    });
+    client.emit('shardReconnecting');
+    client.emit('shardResume');
+    await Bun.sleep(0);
+    expect(f.sent).toEqual(['b:Back online']);
+    await runDiscordCheck(server);
+    await runDiscordCheck(server);
+    expect(f.sent).toEqual(['b:Back online', 'a:Back online']);
+    expect(lookup.mock.calls.flat()).toEqual(['one', 'two', 'unset', 'one']);
+  });
+
   test('only a genuine reconnect or sustained outage triggers a scoped recovery', async () => {
     using f = fixture();
     const { server, client } = f.start('app', 'one');
