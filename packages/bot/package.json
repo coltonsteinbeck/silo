@@ -26,7 +26,7 @@
     "@opentelemetry/context-async-hooks": "3.1.2",
     "@opentelemetry/sdk-trace-node": "2.12.1",
     "@silo/core": "workspace:*",
-    "@snazzah/davey": "0.2.0",
+    "@snazzah/davey": "0.2.1",
     "discord.js": "^14.28.1",
     "ffmpeg-static": "5.3.0",
     "libsodium-wrappers": "0.8.4",
