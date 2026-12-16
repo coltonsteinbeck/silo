@@ -235,6 +235,58 @@ async function lifecycle(
 }
 
 describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgres', () => {
+  test('a guild can share its daily allowance without granting exempt or disabled access', async () => {
+    const pool = await openPool();
+    const target = randomUUID(),
+      other = randomUUID();
+    const limited = { ...generousLimits, textTokens: 2, voiceMinutes: 0 };
+    const request = (
+      guildId: string,
+      userId: string,
+      requested: number,
+      resource = 'text_tokens'
+    ) =>
+      reserve(pool, {
+        key: randomUUID(),
+        guildId,
+        userId,
+        resource,
+        requested,
+        minimum: requested
+      });
+    try {
+      for (const id of [target, other]) await installFixture(pool, id, generousLimits, limited);
+      expect((await request(target, 'one', 3)).allowed).toBe(false);
+      await pool.query(
+        "UPDATE role_tier_quotas SET text_tokens = $2 WHERE guild_id=$1 AND role_tier='member' AND text_tokens>0",
+        [target, generousLimits.textTokens]
+      );
+      const shared = await request(target, 'one', 99);
+      expect(shared).toMatchObject({
+        allowed: true,
+        quota_exempt: false,
+        reserved_amount: 99,
+        remaining: 1
+      });
+      expect((await request(target, 'two', 2)).allowed).toBe(false);
+      expect((await request(target, 'two', 1, 'voice_minutes')).allowed).toBe(false);
+      expect((await request(other, 'one', 3)).allowed).toBe(false);
+      await lifecycle(pool, 'mark_quota_usage_attempted', shared.idempotency_key);
+      await lifecycle(pool, 'commit_quota_usage', shared.idempotency_key, 4);
+      const usage = await pool.query(
+        "SELECT text_tokens_used FROM usage_tracking WHERE guild_id=$1 AND user_id='one'",
+        [target]
+      );
+      expect(Number(usage.rows[0].text_tokens_used)).toBe(4);
+      await installFixture(pool, target, generousLimits, limited);
+      expect((await request(target, 'one', 3)).allowed).toBe(false);
+      expect((await request(target, 'two', 2)).allowed).toBe(true);
+    } finally {
+      await cleanupFixtures(pool, [target, other]);
+      await pool.end();
+    }
+  });
+
   test('concurrent overrides preserve the 24-hour admin cooldown during ordinary quota admission', async () => {
     const pool = await openPool();
     const guildId = 'override-concurrency-' + randomUUID();
