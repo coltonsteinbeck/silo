@@ -4,6 +4,7 @@
  * Lightweight HTTP server for Docker healthchecks and healthchecks.io integration
  */
 
+import { randomBytes } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { localJournalPath, openLocalQuotaJournal } from '../database/local-quota-journal';
 import { Client, Events, TextChannel } from 'discord.js';
@@ -11,6 +12,10 @@ import { PostgresAdapter } from '../database/postgres';
 import { AdminAdapter } from '../database/admin-adapter';
 import { logger } from '@silo/core';
 import { withLangfuseRootTrace } from '../telemetry/langfuse-client';
+
+function recovery(channel: string) {
+  return { channel, nonce: randomBytes(12).toString('hex') };
+}
 
 interface HealthStatus {
   status: 'healthy' | 'unhealthy';
@@ -42,7 +47,7 @@ export class HealthServer {
   private consecutiveUnhealthyChecks = 0;
   private discordConsecutiveUnhealthyChecks = 0;
   private discordOutageAlerted = false;
-  private readonly pendingRecovery = new Map<string, string | null>();
+  private readonly pendingRecovery = new Map<string, ReturnType<typeof recovery> | null>();
   private restored = false;
   private reconnect: 'offline' | 'resumed' | null = null;
   private checkingDiscord = false;
@@ -407,8 +412,9 @@ export class HealthServer {
 
   // Separate from quota records. Store only destinations with an acknowledged down notice.
   private journalRecovery(guildId?: string, channelId?: string): void {
+    const notice = channelId && recovery(channelId);
     if (guildId) {
-      if (channelId) this.pendingRecovery.set(guildId, channelId);
+      if (notice) this.pendingRecovery.set(guildId, notice);
       else this.pendingRecovery.delete(guildId);
     }
     const app = this.client.user?.id;
@@ -420,16 +426,25 @@ export class HealthServer {
       );
       try {
         db.exec(
-          'CREATE TABLE IF NOT EXISTS pending (guild TEXT PRIMARY KEY, channel TEXT NOT NULL)'
+          'CREATE TABLE IF NOT EXISTS pending (guild TEXT PRIMARY KEY, channel TEXT NOT NULL, nonce TEXT)'
         );
+        if (!db.query("SELECT 1 FROM pragma_table_info('pending') WHERE name='nonce'").get())
+          db.exec('ALTER TABLE pending ADD COLUMN nonce TEXT');
         if (!guildId) {
+          db.exec('UPDATE pending SET nonce = lower(hex(randomblob(12))) WHERE nonce IS NULL');
           const rows = db
-            .query<{ guild: string; channel: string }, []>('SELECT guild,channel FROM pending')
+            .query<{ guild: string; channel: string; nonce: string }, []>(
+              'SELECT guild,channel,nonce FROM pending'
+            )
             .all();
-          for (const row of rows) this.pendingRecovery.set(row.guild, row.channel);
+          for (const row of rows) this.pendingRecovery.set(row.guild, row);
           this.restored = true;
-        } else if (channelId)
-          db.run('INSERT OR REPLACE INTO pending VALUES (?,?)', [guildId, channelId]);
+        } else if (notice)
+          db.run('INSERT OR REPLACE INTO pending (guild,channel,nonce) VALUES (?,?,?)', [
+            guildId,
+            notice.channel,
+            notice.nonce
+          ]);
         else db.run('DELETE FROM pending WHERE guild = ?', [guildId]);
       } finally {
         db.close();
@@ -509,19 +524,22 @@ export class HealthServer {
       while (!signal?.aborted && next < guilds.length) {
         const [guildId, guild] = guilds[next++]!;
         try {
-          const pending = this.pendingRecovery.get(guildId);
+          let pending = this.pendingRecovery.get(guildId);
           if (status === 'healthy' && pending === undefined) continue;
           const alertChannelId = await adminDb.getAlertsChannel(guildId);
           if (signal?.aborted) return;
-          if (pending && pending !== alertChannelId) {
+          if (pending && pending.channel !== alertChannelId) {
             this.journalRecovery(guildId);
             if (status === 'healthy') continue;
           }
-          if (pending === null) {
-            if (alertChannelId) this.pendingRecovery.set(guildId, alertChannelId);
-            else this.pendingRecovery.delete(guildId);
+          if (!alertChannelId) {
+            this.pendingRecovery.delete(guildId);
+            continue;
           }
-          if (!alertChannelId) continue;
+          if (pending === null) {
+            pending = recovery(alertChannelId);
+            this.pendingRecovery.set(guildId, pending);
+          }
           const channel = await guild.channels.fetch(alertChannelId);
           if (signal?.aborted) return;
           if (!channel || !(channel instanceof TextChannel)) continue;
@@ -539,7 +557,10 @@ export class HealthServer {
             return;
           const embed = this.createHealthEmbed(status, current);
 
-          await channel.send({ embeds: [embed] });
+          await channel.send({
+            embeds: [embed],
+            ...(status === 'healthy' && pending && { nonce: pending.nonce, enforceNonce: true })
+          });
           this.journalRecovery(guildId, status === 'healthy' ? undefined : alertChannelId);
           logger.debug(`Sent health notification to ${guild.name}`);
         } catch (error) {

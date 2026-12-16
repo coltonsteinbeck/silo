@@ -1,8 +1,9 @@
+import { Database } from 'bun:sqlite';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { TextChannel } from 'discord.js';
+import { MessagePayload, TextChannel, type MessageCreateOptions } from 'discord.js';
 import { PostgresAdapter } from '../../database/postgres';
 import { networkInterfaces } from 'node:os';
 import { describe, expect, mock, spyOn, test } from 'bun:test';
@@ -451,6 +452,7 @@ describe('Discord recovery delivery', () => {
   function fixture() {
     const directory = mkdtempSync(join(tmpdir(), 'silo-health-'));
     const sent: string[] = [];
+    const payloads: MessageCreateOptions[] = [];
     const state = { ready: true, started: true, held: true, db: true, fail: '' };
     const channels = new Map([
       ['one', 'a'],
@@ -461,9 +463,10 @@ describe('Discord recovery delivery', () => {
       channels: {
         fetch: async (id: string) =>
           Object.assign(Object.create(TextChannel.prototype), {
-            send: async ({ embeds }: { embeds: { title: string }[] }) => {
+            send: async (options: MessageCreateOptions) => {
               if (state.fail === id) throw new Error('Delivery denied');
-              sent.push(id + ':' + embeds[0]!.title.split(': ')[1]);
+              payloads.push(options);
+              sent.push(id + ':' + (options.embeds![0] as { title: string }).title.split(': ')[1]);
             }
           })
       }
@@ -499,6 +502,8 @@ describe('Discord recovery delivery', () => {
     };
     return {
       start,
+      directory,
+      payloads,
       sent,
       state,
       channels,
@@ -551,6 +556,45 @@ describe('Discord recovery delivery', () => {
     f.state.fail = '';
     await f.start().server.watchDiscordRecovery();
     expect(f.sent.slice(2)).toEqual(['a:Back online', 'b:Back online']);
+  });
+
+  test('reuses enforced nonces after failed cleanup, unique per destination and episode', async () => {
+    using f = fixture();
+    const down = () => f.start().server.notifyShutdown(AbortSignal.timeout(2000));
+    const up = () => f.start().server.watchDiscordRecovery();
+    await down();
+    const db = new Database(
+      join(
+        f.directory,
+        readdirSync(f.directory).find(n => n.endsWith('.sqlite'))!
+      )
+    );
+    try {
+      db.exec(
+        "CREATE TRIGGER deny BEFORE DELETE ON pending BEGIN SELECT RAISE(ABORT,'failed cleanup'); END"
+      );
+      await up();
+      db.exec('DROP TRIGGER deny');
+    } finally {
+      db.close();
+    }
+    await up();
+    await down();
+    await up();
+    const target = Object.assign(Object.create(TextChannel.prototype), {
+      client: { options: { jsonTransformer: (value: unknown) => value } }
+    });
+    const nonces = f.payloads
+      .filter((_, i) => f.sent[i]?.endsWith(':Back online'))
+      .map(options => {
+        const body = new MessagePayload(target, options).resolveBody().body!;
+        expect(options.nonce).toMatch(/^[a-f0-9]{24}$/);
+        expect(body).toMatchObject({ enforce_nonce: true, nonce: options.nonce });
+        return options.nonce;
+      });
+    expect(nonces).toHaveLength(6);
+    expect(nonces.slice(2, 4)).toEqual(nonces.slice(0, 2));
+    expect(new Set(nonces).size).toBe(4);
   });
 
   test('retries a failed reconnect lookup without repeating another guild’s recovery', async () => {
