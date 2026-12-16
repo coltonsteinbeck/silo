@@ -1453,14 +1453,14 @@ export class AdminAdapter {
     let released = false;
     try {
       params.signal?.throwIfAborted();
-      await client.query({ text: 'BEGIN', ...controlTimeout });
-      transactionStarted = true;
+      // Batch only fixed transaction settings. Discard the client on partial setup.
       await client.query({
-        text: `SELECT set_config('statement_timeout', $1, true),
-                      set_config('idle_in_transaction_session_timeout', $2, true)`,
-        values: [String(QUOTA_QUERY_TIMEOUT_MS), String(QUOTA_QUERY_TIMEOUT_MS + 1_000)],
+        text: `BEGIN;
+               SET LOCAL statement_timeout = ${QUOTA_QUERY_TIMEOUT_MS};
+               SET LOCAL idle_in_transaction_session_timeout = ${QUOTA_QUERY_TIMEOUT_MS + 1_000}`,
         ...controlTimeout
       });
+      transactionStarted = true;
       // The SELECT remains inside a transaction. A missing reply cannot commit it.
       const reserve = {
         text: 'SELECT * FROM public.reserve_quota_usage($1, $2, $3, $4, $5, $6, $7)',

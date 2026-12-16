@@ -471,3 +471,55 @@ test('shutdown during the previous prompt read skips the save and audit write', 
   ).rejects.toThrow('aborted');
   expect(pool.query).toHaveBeenCalledTimes(1);
 });
+
+test('quota admission sets both local deadlines in the opening round trip', async () => {
+  const statements: string[] = [];
+  const adapter = new AdminAdapter({
+    connect: async () => ({
+      release: () => {},
+      query: async ({ text }: { text: string }) => {
+        statements.push(text);
+        return { rows: [{ status: 'reserved', allowed: true }] };
+      }
+    })
+  } as never);
+  await adapter.reserveQuotaUsage({
+    idempotencyKey: 'input',
+    guildId: 'guild',
+    userId: 'user',
+    roleTier: 'member',
+    resource: 'text_tokens',
+    requestedAmount: 1,
+    minimumAmount: 1
+  });
+  expect(statements).toHaveLength(3);
+  expect(statements[0]).toMatch(
+    /BEGIN;\s*SET LOCAL statement_timeout = 5000;\s*SET LOCAL idle_in_transaction_session_timeout = 6000/
+  );
+  expect(statements[1]).toContain('reserve_quota_usage');
+  expect(statements[2]).toBe('COMMIT');
+});
+
+test('discard a connection if transaction setup is only partially acknowledged', async () => {
+  const discarded: boolean[] = [];
+  const adapter = new AdminAdapter({
+    connect: async () => ({
+      release: (discard: boolean) => discarded.push(discard),
+      query: async () => {
+        throw new Error('setup failed');
+      }
+    })
+  } as never);
+  await expect(
+    adapter.reserveQuotaUsage({
+      idempotencyKey: 'setup',
+      guildId: 'guild',
+      userId: 'user',
+      roleTier: 'member',
+      resource: 'text_tokens',
+      requestedAmount: 1,
+      minimumAmount: 1
+    })
+  ).rejects.toThrow('setup failed');
+  expect(discarded).toEqual([true]);
+});
