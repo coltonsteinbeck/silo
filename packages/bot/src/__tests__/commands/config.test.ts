@@ -351,6 +351,27 @@ describe('ConfigCommand', () => {
         ]);
       });
 
+      test('privately rejects an editor button when the role lookup fails', async () => {
+        const interaction = createMockInteraction({ member: Object.create(GuildMember.prototype) });
+        installPromptGuild(interaction);
+        mockPermissions.isAdmin = mock(async () => {
+          throw new Error('role lookup unavailable');
+        });
+
+        await command.openPromptEditor(
+          Object.assign(interaction, {
+            customId: `prompt_edit:text:${interaction.guildId}:${interaction.user.id}`
+          }) as never,
+          false
+        );
+
+        expect(mockPermissions.isAdmin).toHaveBeenCalledTimes(1);
+        expect(interaction.showModal).not.toHaveBeenCalled();
+        expect(interaction._getReplies()).toEqual([
+          { content: 'Could not verify permissions.', ephemeral: true }
+        ]);
+      });
+
       test.each(['member lookup', 'role lookup'])(
         'denies editing within the modal response budget if %s stalls',
         async stalledStep => {

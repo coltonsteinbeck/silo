@@ -168,13 +168,16 @@ export class ConfigCommand implements Command {
       await deny('Could not verify permissions.');
       return;
     }
-    if (
-      !(await withinPromptBudget(
-        () => this.permissions.isAdmin(guildId, requesterId, member),
-        modalRemaining(),
-        false
-      ))
-    ) {
+    const admin = await withinPromptBudget(
+      () => this.permissions.isAdmin(guildId, requesterId, member).catch(() => null),
+      modalRemaining(),
+      null
+    );
+    if (admin === null) {
+      await deny('Could not verify permissions.');
+      return;
+    }
+    if (!admin) {
       await deny('You need admin permissions to use this command.');
       return;
     }
