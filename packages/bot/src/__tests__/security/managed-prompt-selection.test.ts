@@ -3,7 +3,7 @@ import { resolveRuntimePrompt } from '../../app';
 import { initializeManagedGuildPolicyRegistry } from '../../security/guild-persona-policy';
 import { managedPolicyFixture } from '../fixtures/guild-policy';
 
-const guild = '123456789012345678';
+const guild = '1'.repeat(18);
 const policy = {
   ...managedPolicyFixture,
   prompt: 'Synthetic managed prompt with safeguards.',
