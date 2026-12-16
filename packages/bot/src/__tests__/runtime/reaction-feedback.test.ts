@@ -20,6 +20,21 @@ describe('reaction feedback', () => {
     expect(mapFeedbackEmoji('x')).toBeNull();
   });
 
+  test('ignores unsupported partial reactions without fetching the message', async () => {
+    const fetch = mock(async () => {});
+    const logFeedback = mock(async () => {});
+    await handleReactionFeedback({
+      reaction: { partial: true, emoji: { name: '🎉' }, message: {}, fetch } as never,
+      user: { bot: false } as never,
+      client: {} as never,
+      adminDb: { logFeedback } as never,
+      permissions: {} as never,
+      log: createLogger()
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(logFeedback).not.toHaveBeenCalled();
+  });
+
   test('logs feedback for bot messages', async () => {
     const logFeedback = mock(async () => {});
     const reaction = {
