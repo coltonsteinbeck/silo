@@ -244,10 +244,10 @@ export class ConfigCommand implements Command {
     const editingPrompt = promptAction === 'edit';
     if (editingPrompt)
       return this.openPromptEditor(interaction, interaction.options.getString('type') === 'voice');
-    const deferPrompt = Boolean(promptAction);
-    if (deferPrompt) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const deferred = subcommand === 'view' || Boolean(promptAction);
+    if (deferred) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const respond = (content: string) =>
-      deferPrompt
+      deferred
         ? interaction.editReply({ content })
         : interaction.reply({ content, ephemeral: true });
 
@@ -490,10 +490,9 @@ export class ConfigCommand implements Command {
             `• Voice System Prompt: ${voicePromptStatus}`
           ];
 
-          await interaction.reply({
+          await interaction.editReply({
             content: lines.join('\n'),
-            components: buttons.components.length ? [buttons] : [],
-            ephemeral: true
+            components: buttons.components.length ? [buttons] : []
           });
           break;
         }

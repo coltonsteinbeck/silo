@@ -97,6 +97,28 @@ describe('ConfigCommand', () => {
     });
 
     describe('view subcommand', () => {
+      test('acknowledges privately before a delayed permission denial', async () => {
+        const permission = Promise.withResolvers<boolean>();
+        mockPermissions.isAdmin.mockImplementation(() => permission.promise);
+        const interaction = createMockInteraction({
+          options: { subcommand: 'view' },
+          member: createMockGuildMember({ isAdmin: false })
+        });
+        Object.setPrototypeOf(interaction.member, GuildMember.prototype);
+
+        const pending = command.execute(interaction as any);
+        await Promise.resolve();
+        expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+        expect(interaction.editReply).not.toHaveBeenCalled();
+        permission.resolve(false);
+        await pending;
+        expect(interaction.editReply).toHaveBeenCalledWith({
+          content: 'You need admin permissions to use this command.'
+        });
+        expect(interaction.reply).not.toHaveBeenCalled();
+        expect(mockAdminDb.getServerConfig).not.toHaveBeenCalled();
+      });
+
       test('displays current configuration', async () => {
         mockAdminDb.getServerConfig.mockImplementation(async () => ({
           defaultProvider: 'anthropic',
@@ -123,6 +145,9 @@ describe('ConfigCommand', () => {
 
         await command.execute(interaction as any);
 
+        expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+        expect(interaction.editReply).toHaveBeenCalledTimes(1);
+        expect(interaction.reply).not.toHaveBeenCalled();
         const settings = interaction._getReplies()[0] as {
           content: string;
           components: Array<{ toJSON: () => { components: Array<{ custom_id: string }> } }>;
