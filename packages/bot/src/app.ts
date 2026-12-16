@@ -1,3 +1,5 @@
+import { ConfigCommand } from './commands/config';
+import { promptModalId, promptLock, promptStatus } from './commands/prompt-controls';
 import { AssistantAdmission } from './middleware/assistant-admission';
 import {
   withGuardrailQuota,
@@ -440,12 +442,9 @@ export async function handleModalSubmit(
     }
 
     // System prompt modal
-    if (
-      interaction.customId === 'system_prompt_modal_text' ||
-      interaction.customId === 'system_prompt_modal_voice'
-    ) {
+    if (interaction.customId.startsWith('system_prompt_modal_')) {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const forVoice = interaction.customId === 'system_prompt_modal_voice';
+      const forVoice = interaction.customId.startsWith('system_prompt_modal_voice:');
       const typeLabel = forVoice ? 'Voice' : 'Text';
 
       const guild = interaction.guild;
@@ -453,6 +452,19 @@ export async function handleModalSubmit(
         await interaction.editReply({
           content: 'This can only be used in a server.'
         });
+        return;
+      }
+
+      if (interaction.customId !== promptModalId(guild.id, interaction.user.id, forVoice)) {
+        await interaction.editReply({
+          content:
+            'This form belongs to another user or server, or has expired. Open a new form with /config system-prompt.'
+        });
+        return;
+      }
+      const lock = promptLock(guild.id, forVoice);
+      if (lock) {
+        await interaction.editReply({ content: lock });
         return;
       }
 
@@ -552,7 +564,7 @@ export async function handleModalSubmit(
 
       if (sanitizedPrompt) {
         await interaction.editReply({
-          content: `✅ ${typeLabel} system prompt saved! (${sanitizedPrompt.length} characters)\n\nThe AI will now use this prompt when responding.`
+          content: `✅ ${typeLabel} system prompt saved! (${sanitizedPrompt.length} characters)\n\n${promptStatus(sanitizedPrompt, true)}`
         });
       } else {
         await interaction.editReply({
@@ -1187,6 +1199,16 @@ export async function startBot(): Promise<void> {
           interactionTarget: interaction as ButtonInteraction
         },
         async () => {
+          if (interaction.customId.startsWith('prompt_edit:')) {
+            const configCommand = commands.get('config');
+            if (configCommand instanceof ConfigCommand)
+              await configCommand.openPromptEditor(
+                interaction,
+                interaction.customId.startsWith('prompt_edit:voice:')
+              );
+            return;
+          }
+
           if (drawCommand instanceof DrawCommand) {
             try {
               const handled = await drawCommand.handleButtonInteraction(

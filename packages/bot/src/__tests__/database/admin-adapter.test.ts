@@ -342,6 +342,24 @@ describe('AdminAdapter cost helpers', () => {
     expect(sql).not.toContain('response_time_ms');
   });
 
+  test('voice editor leaves inheritance intact while runtime falls back to text', async () => {
+    const rows = [
+      { system_prompt: 'Stored text', voice_system_prompt: null, system_prompt_enabled: true }
+    ];
+    pool._setQueryResults([
+      { rows, rowCount: 1 },
+      { rows, rowCount: 1 }
+    ]);
+    expect(await adapter.getSavedSystemPrompt('guild', true)).toEqual({
+      prompt: null,
+      enabled: true
+    });
+    expect(await adapter.getSystemPrompt('guild', true)).toEqual({
+      prompt: 'Stored text',
+      enabled: true
+    });
+  });
+
   test('getServerRuntimeConfig returns config and prompt state from one query', async () => {
     pool._setQueryResults([
       {
