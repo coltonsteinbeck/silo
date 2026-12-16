@@ -47,9 +47,9 @@ export class HealthServer {
   private consecutiveUnhealthyChecks = 0;
   private discordConsecutiveUnhealthyChecks = 0;
   private discordOutageAlerted = false;
-  private readonly pendingRecovery = new Map<string, ReturnType<typeof recovery> | null>();
+  private readonly pendingRecovery = new Map<string, ReturnType<typeof recovery>>();
   private restored = false;
-  private reconnect: 'offline' | 'resumed' | null = null;
+  private reconnecting = false;
   private checkingDiscord = false;
   private hasObservedHealthyCheck = false;
   private readonly healthchecksPingIntervalMs = 60_000;
@@ -398,11 +398,11 @@ export class HealthServer {
         logger.error('Failed to check Discord recovery:', error);
       });
     this.client.on(Events.ShardReconnecting, () => {
-      this.reconnect = 'offline';
+      this.reconnecting = true;
     });
     const resume = () => {
-      if (this.reconnect !== 'offline') return;
-      this.reconnect = 'resumed';
+      if (!this.reconnecting) return;
+      this.reconnecting = false;
       void check();
     };
     this.client.on(Events.ShardResume, resume);
@@ -458,8 +458,8 @@ export class HealthServer {
       } finally {
         db.close();
       }
-    } catch (error) {
-      logger.error('Discord health journal unavailable:', error);
+    } catch {
+      logger.error('Discord health journal unavailable');
     }
   }
 
@@ -482,9 +482,9 @@ export class HealthServer {
     if (health.status === 'healthy') {
       this.discordConsecutiveUnhealthyChecks = 0;
 
-      if (this.reconnect === 'offline') return;
+      if (this.reconnecting) return;
       if (!this.restored) this.journalRecovery();
-      if (this.discordOutageAlerted || this.reconnect === 'resumed' || this.pendingRecovery.size) {
+      if (this.discordOutageAlerted || this.pendingRecovery.size) {
         await this.notifyDiscordChannels('healthy', signal);
         this.discordOutageAlerted = false;
       }
@@ -520,20 +520,15 @@ export class HealthServer {
     const guilds = [...this.client.guilds.cache].filter(
       ([guildId]) => !this.alertGuildId || guildId === this.alertGuildId
     );
-    if (status === 'healthy' && this.reconnect === 'resumed') {
-      // Reserve each lookup before awaiting Discord or the database. Null means unresolved.
-      for (const [id] of guilds) {
-        if (!this.pendingRecovery.has(id)) this.pendingRecovery.set(id, null);
-      }
-      this.reconnect = null;
-    }
+    let acknowledged = 0;
+    let failed = 0;
     let downHealth: Promise<HealthStatus> | undefined;
     let next = 0;
     const notify = async () => {
       while (!signal?.aborted && next < guilds.length) {
         const [guildId, guild] = guilds[next++]!;
         try {
-          let pending = this.pendingRecovery.get(guildId);
+          const pending = this.pendingRecovery.get(guildId);
           if (status === 'healthy' && pending === undefined) continue;
           const alertChannelId = await adminDb.getAlertsChannel(guildId);
           if (signal?.aborted) return;
@@ -541,17 +536,13 @@ export class HealthServer {
             this.journalRecovery(guildId);
             if (status === 'healthy') continue;
           }
-          if (!alertChannelId) {
-            this.pendingRecovery.delete(guildId);
-            continue;
-          }
-          if (pending === null) {
-            pending = recovery(alertChannelId);
-            this.pendingRecovery.set(guildId, pending);
-          }
+          if (!alertChannelId) continue;
           const channel = await guild.channels.fetch(alertChannelId);
           if (signal?.aborted) return;
-          if (!channel || !(channel instanceof TextChannel)) continue;
+          if (!(channel instanceof TextChannel)) {
+            failed++;
+            continue;
+          }
 
           // Recovery must still be healthy after earlier Discord sends finish.
           const current =
@@ -565,7 +556,7 @@ export class HealthServer {
               !this.hasLeaderLease() ||
               !this.hasCompletedStartup() ||
               !this.client.isReady() ||
-              this.reconnect === 'offline')
+              this.reconnecting)
           )
             return;
           const embed = this.createHealthEmbed(status, current);
@@ -576,14 +567,17 @@ export class HealthServer {
           });
           if (status === 'healthy') this.journalRecovery(guildId, undefined, pending?.nonce);
           else this.journalRecovery(guildId, alertChannelId);
-          logger.debug(`Sent health notification to ${guild.name}`);
-        } catch (error) {
-          logger.error(`Failed to send health notification to guild ${guildId}:`, error);
+          acknowledged++;
+        } catch {
+          failed++;
         }
       }
     };
     const workers = Math.min(guilds.length, status === 'shutdown' ? 4 : 1);
     await Promise.all(Array.from({ length: workers }, notify));
+    const results = { status, acknowledged, failed };
+    if (failed) logger.error('Discord health notification results', results);
+    else if (acknowledged) logger.info('Discord health notification results', results);
   }
 
   /**
