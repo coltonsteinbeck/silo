@@ -325,7 +325,11 @@ export async function resolveRuntimePrompt(
       : managedPersona?.promptWithoutContentSafeguards || managedPersona?.prompt) ||
     'You are a helpful Discord bot assistant. Be helpful, friendly, and conversational.';
 
-  let runtimeCustomPrompt = managedCustomPromptsDisabled ? null : promptConfig.prompt;
+  // Only an explicit guild setting can override a managed default.
+  let runtimeCustomPrompt =
+    managedPersona && (managedCustomPromptsDisabled || promptConfig.source !== 'database')
+      ? null
+      : promptConfig.prompt;
   let runtimeCustomPromptGuardrails: Awaited<
     ReturnType<typeof evaluateCustomPromptGuardrailsWithTrace>
   > | null = null;
@@ -2064,8 +2068,13 @@ export async function startBot(): Promise<void> {
               )
             : null;
 
+          const promptSource = promptPolicy.usedCustomPrompt
+            ? promptConfig.source
+            : managedPersona
+              ? 'managed_persona'
+              : 'default';
           logger.info(
-            `Prompt context for guild ${guildId}: promptHash=${promptHash}, source=${managedPersona ? 'managed_persona' : promptPolicy.usedCustomPrompt ? 'custom' : 'default'}, customPromptHash=${promptPolicy.customPromptHash || 'none'}`
+            `Prompt context for guild ${guildId}: promptHash=${promptHash}, source=${promptSource}, customPromptHash=${promptPolicy.customPromptHash || 'none'}`
           );
 
           if (managedPersona) {
@@ -2310,30 +2319,33 @@ export async function startBot(): Promise<void> {
               promptContext.selectedTurnCount = 0;
             }
           }
-          const personaResolution = managedPersona
-            ? resolvePersonaState({
-                enabled: managedPersona.alternatePersonaEnabled,
-                alternateAliases: managedPersona.alternateAliases,
-                defaultAliases: managedPersona.defaultAliases,
-                latestUserText: processedContent,
-                guildId,
-                channelId: message.channelId,
-                requesterUserId: message.author.id,
-                history: promptContext.messages,
-                maxTurns: PROMPT_CONTEXT_MAX_TURNS,
-                maxAgeMs: 30 * 60 * 1000
-              })
-            : ({ state: 'default', activationSource: 'none' } as const);
+          const personaResolution =
+            managedPersona && !promptPolicy.usedCustomPrompt
+              ? resolvePersonaState({
+                  enabled: managedPersona.alternatePersonaEnabled,
+                  alternateAliases: managedPersona.alternateAliases,
+                  defaultAliases: managedPersona.defaultAliases,
+                  latestUserText: processedContent,
+                  guildId,
+                  channelId: message.channelId,
+                  requesterUserId: message.author.id,
+                  history: promptContext.messages,
+                  maxTurns: PROMPT_CONTEXT_MAX_TURNS,
+                  maxAgeMs: 30 * 60 * 1000
+                })
+              : ({ state: 'default', activationSource: 'none' } as const);
           const personaAliases = managedPersona?.alternateAliases ?? [];
           const personaState: PersonaState = personaResolution.state;
           const personaActivationSource: PersonaActivationSource =
             personaResolution.activationSource;
           const personaTurnInstruction = buildPersonaTurnInstruction({
             policy: assistantSafetyPolicy,
-            instructions: managedSafeguardsEnabled
-              ? managedPersona?.turnInstructions
-              : managedPersona?.turnInstructionsWithoutContentSafeguards ||
-                managedPersona?.turnInstructions,
+            instructions: promptPolicy.usedCustomPrompt
+              ? undefined
+              : managedSafeguardsEnabled
+                ? managedPersona?.turnInstructions
+                : managedPersona?.turnInstructionsWithoutContentSafeguards ||
+                  managedPersona?.turnInstructions,
             personaState,
             responseIntent
           });
@@ -2571,7 +2583,7 @@ export async function startBot(): Promise<void> {
             promptHash,
             promptVersion: managedPersona?.promptVersion || config.app.promptVersion,
             customPromptHash: promptPolicy.customPromptHash,
-            promptSource: managedPersona ? 'managed_persona' : promptConfig.source,
+            promptSource,
             promptFallbackReason,
             promptEnabled: effectivePromptEnabled,
             managedPersonaId: managedPersona?.personaId || null,
