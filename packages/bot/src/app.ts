@@ -954,7 +954,6 @@ export async function startBot(): Promise<void> {
       });
       if (commandShutdown.signal.aborted) return;
       scopedReady = true;
-      void healthServer.watchDiscordRecovery();
       logger.info('Discord slash command startup mode completed', { mode: commandSyncMode });
     } catch (error) {
       if (commandShutdown.signal.aborted) return;
@@ -964,6 +963,8 @@ export async function startBot(): Promise<void> {
         process.exit(1);
       }
     }
+
+    if (scopedReady && !commandShutdown.signal.aborted) void healthServer.watchDiscordRecovery();
 
     if (commandSyncMode !== 'none') {
       quotaReconciler?.start(commandShutdown.signal);

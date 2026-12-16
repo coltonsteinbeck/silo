@@ -411,7 +411,14 @@ export class HealthServer {
   }
 
   // Separate from quota records. Store only destinations with an acknowledged down notice.
-  private journalRecovery(guildId?: string, channelId?: string): void {
+  private journalRecovery(guildId?: string, channelId?: string, acknowledgedNonce?: string): void {
+    // A newer shutdown can finish while Discord is acknowledging an earlier recovery.
+    if (
+      guildId &&
+      acknowledgedNonce &&
+      this.pendingRecovery.get(guildId)?.nonce !== acknowledgedNonce
+    )
+      return;
     const notice = channelId && recovery(channelId);
     if (guildId) {
       if (notice) this.pendingRecovery.set(guildId, notice);
@@ -445,6 +452,8 @@ export class HealthServer {
             notice.channel,
             notice.nonce
           ]);
+        else if (acknowledgedNonce)
+          db.run('DELETE FROM pending WHERE guild = ? AND nonce = ?', [guildId, acknowledgedNonce]);
         else db.run('DELETE FROM pending WHERE guild = ?', [guildId]);
       } finally {
         db.close();
@@ -561,7 +570,8 @@ export class HealthServer {
             embeds: [embed],
             ...(status === 'healthy' && pending && { nonce: pending.nonce, enforceNonce: true })
           });
-          this.journalRecovery(guildId, status === 'healthy' ? undefined : alertChannelId);
+          if (status === 'healthy') this.journalRecovery(guildId, undefined, pending?.nonce);
+          else this.journalRecovery(guildId, alertChannelId);
           logger.debug(`Sent health notification to ${guild.name}`);
         } catch (error) {
           logger.error(`Failed to send health notification to guild ${guildId}:`, error);

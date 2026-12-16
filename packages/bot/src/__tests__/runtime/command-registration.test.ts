@@ -119,6 +119,15 @@ describe('development command sync scope', () => {
     expect(acceptsScopedGuildEvent('legacy', null, guildId)).toBe(true);
   });
 
+  test('legacy startup watches for Discord recovery even if command sync fails', () => {
+    const fixture = fileURLToPath(new URL('./offline-startup-smoke.fixture.ts', import.meta.url));
+    const result = Bun.spawnSync([process.execPath, '--no-env-file', fixture, 'legacy-failure'], {
+      timeout: 15000
+    });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(result.stdout.toString()).toContain('offline-startup-passed');
+  }, 20000);
+
   test('stops when membership changes while scoped startup is in progress', () => {
     const fixture = fileURLToPath(new URL('./offline-startup-smoke.fixture.ts', import.meta.url));
     for (const [event, diagnostic] of [

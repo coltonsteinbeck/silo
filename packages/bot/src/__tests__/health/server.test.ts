@@ -453,6 +453,7 @@ describe('Discord recovery delivery', () => {
     const directory = mkdtempSync(join(tmpdir(), 'silo-health-'));
     const sent: string[] = [];
     const payloads: MessageCreateOptions[] = [];
+    const acknowledge = mock(async () => {});
     const state = { ready: true, started: true, held: true, db: true, fail: '' };
     const channels = new Map([
       ['one', 'a'],
@@ -466,6 +467,7 @@ describe('Discord recovery delivery', () => {
             send: async (options: MessageCreateOptions) => {
               if (state.fail === id) throw new Error('Delivery denied');
               payloads.push(options);
+              await acknowledge();
               sent.push(id + ':' + (options.embeds![0] as { title: string }).title.split(': ')[1]);
             }
           })
@@ -504,6 +506,7 @@ describe('Discord recovery delivery', () => {
       start,
       directory,
       payloads,
+      acknowledge,
       sent,
       state,
       channels,
@@ -595,6 +598,28 @@ describe('Discord recovery delivery', () => {
     expect(nonces).toHaveLength(6);
     expect(nonces.slice(2, 4)).toEqual(nonces.slice(0, 2));
     expect(new Set(nonces).size).toBe(4);
+  });
+
+  test('a late recovery acknowledgment cannot clear a newer shutdown', async () => {
+    using f = fixture();
+    const start = () => f.start('app', 'one').server;
+    await start().notifyShutdown(AbortSignal.timeout(2000));
+    const server = start();
+    const dispatched = Promise.withResolvers<void>();
+    const ack = Promise.withResolvers<void>();
+    f.acknowledge.mockImplementationOnce(() => {
+      dispatched.resolve();
+      return ack.promise;
+    });
+    const recovery = server.watchDiscordRecovery();
+    await dispatched.promise;
+    await server.notifyShutdown(AbortSignal.timeout(2000));
+    ack.resolve();
+    await recovery;
+    await start().watchDiscordRecovery();
+    expect(f.payloads).toHaveLength(4);
+    expect(f.payloads[3]?.nonce).toBeDefined();
+    expect(f.payloads[3]?.nonce).not.toBe(f.payloads[1]?.nonce);
   });
 
   test('retries a failed reconnect lookup without repeating another guild’s recovery', async () => {
