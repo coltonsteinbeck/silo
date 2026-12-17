@@ -302,6 +302,25 @@ if (regression) {
         assert.equal(id, guildId);
         return { rateLimitExempt: searchEnabled, quotaExempt: searchEnabled };
       }
+      async setServerConfig(input: { guildId: string; autoThread: boolean }) {
+        assert.equal(input.guildId, guildId);
+        calls.push('auto-thread-set-' + input.autoThread);
+      }
+      async logAction(input: { guildId: string; action: string; userId: string }) {
+        assert.equal(input.guildId, guildId);
+        assert.equal(input.userId, syntheticDiscordId(5));
+        assert.equal(input.action, 'config_changed');
+        calls.push('config-audited');
+      }
+      async submitFeedback(input: { guildId: string; userId: string; content: string }) {
+        assert.equal(input.guildId, guildId);
+        assert.equal(input.userId, syntheticDiscordId(4));
+        calls.push('feedback-save');
+        if (input.content === 'synthetic failure')
+          throw new Error('fixture persistence unavailable');
+        assert.equal(input.content, 'synthetic recovery');
+        calls.push('feedback-saved');
+      }
       async getVoiceQuotaDatabaseId() {
         return 'fixture-database-identity';
       }

@@ -1125,3 +1125,67 @@ test.skipIf(!databaseUrl)(
     }
   }
 );
+
+test.skipIf(!databaseUrl)(
+  'config persists across pool restart and isolates other guilds and members',
+  async () => {
+    const { ConfigCommand } = await import('../../commands/config');
+    const { PermissionManager } = await import('../../permissions/manager');
+    const { GuildMember, PermissionsBitField, PermissionFlagsBits } = await import('discord.js');
+    const guildId = randomUUID();
+    const other = randomUUID();
+    const admin = randomUUID();
+    const memberId = randomUUID();
+    const change = async (actor: string, enabled: boolean) => {
+      const pool = openPool();
+      try {
+        const db = new AdminAdapter(pool);
+        const member = Object.create(GuildMember.prototype);
+        Object.defineProperty(member, 'permissions', {
+          value: new PermissionsBitField(actor === admin ? PermissionFlagsBits.Administrator : 0n)
+        });
+        const reply = mock(async () => {});
+        await new ConfigCommand(db, new PermissionManager(db)).execute({
+          user: { id: actor },
+          guildId,
+          member,
+          options: { getSubcommand: () => 'auto-thread', getBoolean: () => enabled },
+          reply
+        } as unknown as import('discord.js').ChatInputCommandInteraction);
+        expect(reply).toHaveBeenCalledTimes(1);
+        expect(reply).toHaveBeenCalledWith({
+          ephemeral: true,
+          content:
+            actor === admin
+              ? `✅ Automatic threads ${enabled ? 'enabled' : 'disabled'}`
+              : 'You need admin permissions to use this command.'
+        });
+      } finally {
+        await pool.end();
+      }
+    };
+    const reader = openPool();
+    try {
+      const db = new AdminAdapter(reader);
+      await change(admin, true);
+      expect((await db.getServerConfig(guildId))?.autoThread).toBe(true);
+      await change(memberId, false);
+      expect((await db.getServerConfig(guildId))?.autoThread).toBe(true);
+      await change(admin, false);
+      expect((await db.getServerConfig(guildId))?.autoThread).toBe(false);
+      expect(await db.getServerConfig(other)).toBeNull();
+      const events = await reader.query(
+        "SELECT user_id FROM audit_logs WHERE guild_id=$1 AND action='config_changed'",
+        [guildId]
+      );
+      expect(events.rows).toEqual([{ user_id: admin }, { user_id: admin }]);
+    } finally {
+      try {
+        await reader.query('DELETE FROM audit_logs WHERE guild_id=$1', [guildId]);
+        await reader.query('DELETE FROM server_config WHERE guild_id=$1', [guildId]);
+      } finally {
+        await reader.end();
+      }
+    }
+  }
+);

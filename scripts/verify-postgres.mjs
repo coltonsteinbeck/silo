@@ -23,8 +23,8 @@ function identity() {
 }
 
 // Pinned Bun release manifest: sorted suite paths (including ':') plus case titles.
-const expected = 89;
-const manifest = '5db8f7c4d83566e3482c1590ae6ebe394ec44f4ce45cd830c666e3d6424e14e8';
+const expected = 90;
+const manifest = 'f93fae52b3a67d849d8851c2c44b67fbbb1b52b2389281d01ba83dc115b3587b';
 
 export function summarize(log) {
   const rows = [];

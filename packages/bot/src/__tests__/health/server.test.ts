@@ -241,15 +241,18 @@ describe('HealthServer Discord health notifications', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  test.each([true, false])('honors the Discord shutdown notification policy: %s', async enabled => {
-    const { server, notifyDiscordChannels } = createHealthServer(['healthy'], enabled);
-    const signal = new AbortController().signal;
-    await server.stop();
-    expect(notifyDiscordChannels).not.toHaveBeenCalled();
-    await server.notifyShutdown(signal);
-    if (enabled) expect(notifyDiscordChannels).toHaveBeenCalledWith('shutdown', signal);
-    else expect(notifyDiscordChannels).not.toHaveBeenCalled();
-  });
+  test.each([true, false])(
+    'honors the Discord shutdown notification policy: value [case %#]',
+    async enabled => {
+      const { server, notifyDiscordChannels } = createHealthServer(['healthy'], enabled);
+      const signal = new AbortController().signal;
+      await server.stop();
+      expect(notifyDiscordChannels).not.toHaveBeenCalled();
+      await server.notifyShutdown(signal);
+      if (enabled) expect(notifyDiscordChannels).toHaveBeenCalledWith('shutdown', signal);
+      else expect(notifyDiscordChannels).not.toHaveBeenCalled();
+    }
+  );
 
   test('shutdown alerts share a database probe under the notification deadline', async () => {
     const send = mock(async () => {});

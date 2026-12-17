@@ -21,7 +21,7 @@ afterEach(async () => {
 });
 
 test.each([true, false])(
-  'selects managed prompt for safeguards=%s and ignores custom overrides',
+  'selects managed prompt for safeguards=value and ignores custom overrides [case %#]',
   async enabled => {
     const pool = {
       query: async (arg: unknown) =>
@@ -41,7 +41,7 @@ test.each([true, false])(
 );
 
 test.each([true, false])(
-  'opt-in selects approved text and restores the managed default (safeguards=%s)',
+  'opt-in selects approved text and restores the managed default (safeguards=value) [case %#]',
   async enabled => {
     const pool = {
       query: async (arg: unknown) =>

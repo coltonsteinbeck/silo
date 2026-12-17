@@ -16,7 +16,7 @@ describe('AdminAdapter cost helpers', () => {
   });
 
   test.each([false, true])(
-    'redacts URL events before persistence (legacy schema: %s)',
+    'redacts URL events before persistence (legacy schema: value) [case %#]',
     async legacy => {
       if (legacy) pool.query.mockRejectedValueOnce({ code: '42703' });
       const target = new URL(
