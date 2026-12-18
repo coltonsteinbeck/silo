@@ -422,7 +422,16 @@ React to bot messages with:
 
 ### Daily Quotas
 
-Usage limits reset at midnight UTC:
+Daily usage resets at midnight Eastern time. A server-specific entry in
+`role_tier_quotas` takes precedence over the global default for that role.
+To share the full daily pool, set each enabled resource's role allowance to
+the matching daily limit in `guild_quotas`. Keep disabled resources at zero.
+The shared budget still applies to all members together, including pending
+reservations. Keep `quota_exempt` off because it bypasses the shared budget.
+
+These settings are keyed by guild. Check database isolation before changing
+them if multiple applications serve the same guild. Save prior overrides for
+rollback and review the role allowances when the shared budget changes.
 
 | Feature       | Member | Trusted | Moderator | Admin |
 | ------------- | ------ | ------- | --------- | ----- |

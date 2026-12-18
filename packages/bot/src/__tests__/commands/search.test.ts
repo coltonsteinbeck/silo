@@ -334,7 +334,7 @@ test('a lone malformed citation ends privately without another provider when fal
 });
 
 test.each(['', ' '.repeat(10), 'x'.repeat(2001)])(
-  'rejects invalid query before quota or moderation',
+  'rejects invalid query before quota or moderation [case %#]',
   async query => {
     const f = setup();
     f.interaction.options.getString.mockReturnValue(query);

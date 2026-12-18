@@ -147,7 +147,7 @@ class SystemPromptManager {
   /**
    * Validate a system prompt for security issues
    */
-  validatePrompt(prompt: string): SystemPromptValidationResult {
+  validatePrompt(prompt: string, managedText = false): SystemPromptValidationResult {
     const warnings: string[] = [];
     const errors: string[] = [];
 
@@ -161,6 +161,9 @@ class SystemPromptManager {
     if (!prompt.trim()) {
       return { valid: true, sanitizedPrompt: null, warnings, errors };
     }
+
+    // Only opted-in database text may rely on the guild administrator's approval.
+    if (managedText) return { valid: true, sanitizedPrompt: prompt.trim(), warnings, errors };
 
     let sanitizedPrompt = prompt;
 
@@ -215,14 +218,15 @@ class SystemPromptManager {
   getEffectivePrompt(
     dbPrompt: string | null,
     dbEnabled: boolean,
-    _forVoice = false // Reserved for future voice-specific prompt handling
+    forVoice = false,
+    managedText = false
   ): SystemPromptConfig {
     const warnings: string[] = [];
     const config = deploymentDetector.getConfig();
 
     // 1. Database prompt (highest priority)
     if (dbPrompt && dbEnabled) {
-      const validation = this.validatePrompt(dbPrompt);
+      const validation = this.validatePrompt(dbPrompt, !forVoice && managedText);
       if (validation.valid && validation.sanitizedPrompt) {
         return {
           prompt: validation.sanitizedPrompt,

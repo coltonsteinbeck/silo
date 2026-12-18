@@ -205,7 +205,7 @@ describe('DrawCommand', () => {
       ['gpt-image-2.5-flare', { 'aspect-ratio': '16:9' }],
       ['grok-imagine-image', { size: '1024x1024' }],
       ['grok-imagine-image', { quality: 'high' }]
-    ])('rejects unsupported %s option without paid work', async (model, option) => {
+    ])('rejects unsupported value option without paid work [case %#]', async (model, option) => {
       const executeReserved = mock(async () => ({ allowed: true }));
       command = new DrawCommand(mockRegistry, { executeReserved } as any);
       const interaction = createMockInteraction({
@@ -222,37 +222,40 @@ describe('DrawCommand', () => {
       ['gpt-image-2.5-flare', 'auto', '2k', 1],
       ['grok-imagine-image', 'auto', '1k', 2],
       ['grok-imagine-image', 'auto', '2k', 3]
-    ])('keeps %s option cost policy', async (model, quality, resolution, expectedCost) => {
-      const costs: number[] = [];
-      const provider = {
-        name: model === 'grok-imagine-image' ? 'xai' : 'openai',
-        generateImage: mock(async () => ({ url: 'data:image/png;base64,AQID' }))
-      };
-      mockRegistry.getImageProvider = mock(() => provider);
-      command = new DrawCommand(mockRegistry, {
-        executeReserved: async (request: any) => {
-          costs.push(request.requestedAmount);
-          await request.beforeAttempt();
-          return { allowed: true, value: await request.execute() };
-        }
-      } as any);
-      const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
-      await (command as any).generateImage(
-        {
-          prompt: 'A sunset',
-          model,
-          size: '1024x1024',
-          quality,
-          aspectRatio: '1:1',
-          resolution,
-          references: []
-        },
-        { messageType: 'slash-command', commandName: 'draw' },
-        interaction,
-        new AbortController().signal
-      );
-      expect(costs).toEqual([expectedCost]);
-    });
+    ])(
+      'keeps value option cost policy [case %#]',
+      async (model, quality, resolution, expectedCost) => {
+        const costs: number[] = [];
+        const provider = {
+          name: model === 'grok-imagine-image' ? 'xai' : 'openai',
+          generateImage: mock(async () => ({ url: 'data:image/png;base64,AQID' }))
+        };
+        mockRegistry.getImageProvider = mock(() => provider);
+        command = new DrawCommand(mockRegistry, {
+          executeReserved: async (request: any) => {
+            costs.push(request.requestedAmount);
+            await request.beforeAttempt();
+            return { allowed: true, value: await request.execute() };
+          }
+        } as any);
+        const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
+        await (command as any).generateImage(
+          {
+            prompt: 'A sunset',
+            model,
+            size: '1024x1024',
+            quality,
+            aspectRatio: '1:1',
+            resolution,
+            references: []
+          },
+          { messageType: 'slash-command', commandName: 'draw' },
+          interaction,
+          new AbortController().signal
+        );
+        expect(costs).toEqual([expectedCost]);
+      }
+    );
 
     test('recomputes legacy session edit and regeneration costs with the effective model', async () => {
       const costs: number[] = [];
@@ -364,7 +367,7 @@ describe('DrawCommand', () => {
     });
 
     test.each([false, true])(
-      'records actual provider usage even when later quota settlement times out (%s)',
+      'records actual provider usage even when later quota settlement times out (value) [case %#]',
       async settlementTimesOut => {
         const imageUsage = { inputTokens: 100, imageInputTokens: 70, outputTokens: 400 };
         const logEvent = mock(async () => {});
@@ -576,26 +579,29 @@ describe('DrawCommand', () => {
       [401, 'provider access needs attention'],
       [404, 'unavailable for this model'],
       [429, 'temporarily unavailable from the provider']
-    ])('classifies provider status %s without exposing raw errors', async (status, expected) => {
-      const provider = new OpenAIProvider('fixture-key');
-      (provider as any).client = {
-        images: {
-          generate: async () => {
-            throw APIError.generate(
-              Number(status),
-              { error: { message: 'private provider detail' } },
-              undefined,
-              new globalThis.Headers()
-            );
+    ])(
+      'classifies provider status value without exposing raw errors [case %#]',
+      async (status, expected) => {
+        const provider = new OpenAIProvider('fixture-key');
+        (provider as any).client = {
+          images: {
+            generate: async () => {
+              throw APIError.generate(
+                Number(status),
+                { error: { message: 'private provider detail' } },
+                undefined,
+                new globalThis.Headers()
+              );
+            }
           }
-        }
-      };
-      mockRegistry.getImageProvider = mock(() => provider);
-      const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
-      await command.execute(interaction as any);
-      expect(interaction._getReplies()[0]).toContain(expected);
-      expect(JSON.stringify(interaction._getReplies())).not.toContain('private provider detail');
-    });
+        };
+        mockRegistry.getImageProvider = mock(() => provider);
+        const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
+        await command.execute(interaction as any);
+        expect(interaction._getReplies()[0]).toContain(expected);
+        expect(JSON.stringify(interaction._getReplies())).not.toContain('private provider detail');
+      }
+    );
 
     test.each([
       [true, 'blocked by safety checks'],

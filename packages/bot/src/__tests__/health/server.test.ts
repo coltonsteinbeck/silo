@@ -1,3 +1,4 @@
+import { logger } from '@silo/core';
 import { Database } from 'bun:sqlite';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
@@ -240,15 +241,18 @@ describe('HealthServer Discord health notifications', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  test.each([true, false])('honors the Discord shutdown notification policy: %s', async enabled => {
-    const { server, notifyDiscordChannels } = createHealthServer(['healthy'], enabled);
-    const signal = new AbortController().signal;
-    await server.stop();
-    expect(notifyDiscordChannels).not.toHaveBeenCalled();
-    await server.notifyShutdown(signal);
-    if (enabled) expect(notifyDiscordChannels).toHaveBeenCalledWith('shutdown', signal);
-    else expect(notifyDiscordChannels).not.toHaveBeenCalled();
-  });
+  test.each([true, false])(
+    'honors the Discord shutdown notification policy: value [case %#]',
+    async enabled => {
+      const { server, notifyDiscordChannels } = createHealthServer(['healthy'], enabled);
+      const signal = new AbortController().signal;
+      await server.stop();
+      expect(notifyDiscordChannels).not.toHaveBeenCalled();
+      await server.notifyShutdown(signal);
+      if (enabled) expect(notifyDiscordChannels).toHaveBeenCalledWith('shutdown', signal);
+      else expect(notifyDiscordChannels).not.toHaveBeenCalled();
+    }
+  );
 
   test('shutdown alerts share a database probe under the notification deadline', async () => {
     const send = mock(async () => {});
@@ -516,6 +520,30 @@ describe('Discord recovery delivery', () => {
     };
   }
 
+  test('a clean start without a shutdown record stays silent across healthy polls', async () => {
+    using f = fixture();
+    const { server } = f.start();
+    await server.watchDiscordRecovery();
+    await runDiscordCheck(server);
+    expect(f.sent).toEqual([]);
+  });
+
+  test('rechecks database readiness between recoveries and preserves the deferred destination', async () => {
+    using f = fixture();
+    await f.start().server.notifyShutdown(AbortSignal.timeout(2000));
+    f.acknowledge.mockImplementationOnce(async () => {
+      f.state.db = false;
+    });
+    await f.start().server.watchDiscordRecovery();
+    expect(f.sent.slice(2)).toEqual(['a:Back online']);
+
+    f.state.db = true;
+    const { server } = f.start();
+    await server.watchDiscordRecovery();
+    await runDiscordCheck(server);
+    expect(f.sent.slice(2)).toEqual(['a:Back online', 'b:Back online']);
+  });
+
   test('pairs delivered shutdown across restart only after readiness and only for unchanged destinations', async () => {
     using f = fixture();
     await f.start().server.notifyShutdown(AbortSignal.timeout(2000));
@@ -625,40 +653,92 @@ describe('Discord recovery delivery', () => {
   test('retries a failed reconnect lookup without repeating another guild’s recovery', async () => {
     using f = fixture();
     const { server, client } = f.start();
+    await f.start().server.notifyShutdown(AbortSignal.timeout(2000));
+    f.state.started = false;
     await server.watchDiscordRecovery();
+    f.state.started = true;
     const lookup = spyOn(f.channels, 'get').mockImplementationOnce(() => {
       throw new Error('Temporary configuration failure');
     });
     client.emit('shardReconnecting');
     client.emit('shardResume');
     await Bun.sleep(0);
-    expect(f.sent).toEqual(['b:Back online']);
+    expect(f.sent.slice(2)).toEqual(['b:Back online']);
     await runDiscordCheck(server);
     await runDiscordCheck(server);
-    expect(f.sent).toEqual(['b:Back online', 'a:Back online']);
-    expect(lookup.mock.calls.flat()).toEqual(['one', 'two', 'unset', 'one']);
+    expect(f.sent.slice(2)).toEqual(['b:Back online', 'a:Back online']);
+    expect(lookup.mock.calls.flat()).toEqual(['one', 'two', 'one']);
   });
 
-  test('only a genuine reconnect or sustained outage triggers a scoped recovery', async () => {
+  test('reports aggregate delivery outcomes without guilds or exception details', async () => {
+    using f = fixture();
+    f.state.fail = 'b';
+    const report = spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      await f.start().server.notifyShutdown(AbortSignal.timeout(2000));
+      expect(report.mock.calls).toEqual([
+        ['Discord health notification results', { status: 'shutdown', acknowledged: 1, failed: 1 }]
+      ]);
+    } finally {
+      report.mockRestore();
+    }
+  });
+
+  test('six hourly gateway reconnects without an acknowledged down stay silent', async () => {
+    using f = fixture();
+    const { server, client } = f.start();
+    await server.watchDiscordRecovery();
+    const start = Date.now();
+    const clock = spyOn(Date, 'now');
+    try {
+      for (let hour = 1; hour <= 6; hour++) {
+        clock.mockReturnValue(start + hour * 3_600_000);
+        client.emit('shardReconnecting');
+        await runDiscordCheck(server);
+        client.emit(hour % 2 ? 'shardResume' : 'shardReady');
+        client.emit('shardReady');
+        await Bun.sleep(0);
+        await runDiscordCheck(server);
+      }
+      expect(f.sent).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test('resume after a partial outage only recovers the guild that received the alert', async () => {
+    using f = fixture();
+    const { server, client } = f.start();
+    await server.watchDiscordRecovery();
+    Object.assign(server, { startTime: Date.now() - 300000 });
+    f.state.fail = 'b';
+    f.state.db = false;
+    for (let i = 0; i < 4; i++) await runDiscordCheck(server);
+    client.emit('shardReconnecting');
+    f.state.fail = '';
+    f.state.db = true;
+    client.emit('shardReady');
+    await Bun.sleep(0);
+    await runDiscordCheck(server);
+    expect(f.sent).toEqual(['a:Unhealthy', 'a:Back online']);
+  });
+
+  test('a sustained outage recovers once within scope after resume and readiness', async () => {
     using f = fixture();
     const { server, client } = f.start('app', 'one');
     await server.watchDiscordRecovery();
-    client.emit('shardResume');
-    await Bun.sleep(0);
-    expect(f.sent).toEqual([]);
-    client.emit('shardReconnecting');
-    await runDiscordCheck(server);
-    expect(f.sent).toEqual([]);
-    client.emit('shardResume');
-    client.emit('shardResume');
-    await Bun.sleep(0);
-    expect(f.sent).toEqual(['a:Back online']);
     Object.assign(server, { startTime: Date.now() - 300000 });
     f.state.db = false;
     for (let i = 0; i < 4; i++) await runDiscordCheck(server);
+    client.emit('shardReconnecting');
     f.state.db = true;
     await runDiscordCheck(server);
+    expect(f.sent).toEqual(['a:Unhealthy']);
+    client.emit('shardResume');
+    client.emit('shardReady');
+    await Bun.sleep(0);
     await runDiscordCheck(server);
-    expect(f.sent).toEqual(['a:Back online', 'a:Unhealthy', 'a:Back online']);
+    await runDiscordCheck(f.start('app', 'one').server);
+    expect(f.sent).toEqual(['a:Unhealthy', 'a:Back online']);
   });
 });
