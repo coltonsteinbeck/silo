@@ -1167,13 +1167,21 @@ test.skipIf(!databaseUrl)(
     const reader = openPool();
     try {
       const db = new AdminAdapter(reader);
+      const otherConfig = await db.setServerConfig({
+        guildId: other,
+        autoThread: false,
+        memoryRetentionDays: 17
+      });
+      const expectSettings = async (enabled: boolean) => {
+        expect((await db.getServerConfig(guildId))?.autoThread).toBe(enabled);
+        expect(await db.getServerConfig(other)).toEqual(otherConfig);
+      };
       await change(admin, true);
-      expect((await db.getServerConfig(guildId))?.autoThread).toBe(true);
+      await expectSettings(true);
       await change(memberId, false);
-      expect((await db.getServerConfig(guildId))?.autoThread).toBe(true);
+      await expectSettings(true);
       await change(admin, false);
-      expect((await db.getServerConfig(guildId))?.autoThread).toBe(false);
-      expect(await db.getServerConfig(other)).toBeNull();
+      await expectSettings(false);
       const events = await reader.query(
         "SELECT user_id FROM audit_logs WHERE guild_id=$1 AND action='config_changed'",
         [guildId]
@@ -1181,8 +1189,11 @@ test.skipIf(!databaseUrl)(
       expect(events.rows).toEqual([{ user_id: admin }, { user_id: admin }]);
     } finally {
       try {
-        await reader.query('DELETE FROM audit_logs WHERE guild_id=$1', [guildId]);
-        await reader.query('DELETE FROM server_config WHERE guild_id=$1', [guildId]);
+        await reader.query('DELETE FROM audit_logs WHERE guild_id IN ($1, $2)', [guildId, other]);
+        await reader.query('DELETE FROM server_config WHERE guild_id IN ($1, $2)', [
+          guildId,
+          other
+        ]);
       } finally {
         await reader.end();
       }

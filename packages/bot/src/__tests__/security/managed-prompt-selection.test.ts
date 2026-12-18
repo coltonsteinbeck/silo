@@ -196,3 +196,52 @@ test('only the selected managed guild can save and use unlisted text while safeg
     else process.env.SAFETY_ALLOWED_PROMPT_HASHES = hashes;
   }
 });
+
+test.each(['administrator revoked', 'member left'])(
+  'denies a managed text save when %s during the final policy lookup',
+  async change => {
+    const previous = process.env.MANAGED_TEXT_PROMPT_GUILD_ID;
+    const member = { permissions: { has: () => true } };
+    const cache = new Map([['admin', member]]);
+    const setSystemPrompt = mock(async () => {});
+    const editReply = mock(async () => {});
+    let reads = 0;
+    const pool = {
+      query: async (query: unknown) => {
+        if (typeof query === 'string')
+          return {
+            rows: [{ guild_id: guild, policy: { ...policy, customPromptsDisabled: false } }]
+          };
+        if (++reads === 2) {
+          if (change === 'member left') cache.delete('admin');
+          else cache.set('admin', { permissions: { has: () => false } });
+        }
+        return { rows: [{ enabled: false }] };
+      }
+    };
+    try {
+      process.env.MANAGED_TEXT_PROMPT_GUILD_ID = guild;
+      await initializeManagedGuildPolicyRegistry(pool as never);
+      await handleModalSubmit(
+        {
+          customId: `system_prompt_modal_text:${guild}:admin`,
+          guildId: guild,
+          guild: { id: guild, members: { fetch: async () => member, cache } },
+          user: { id: 'admin' },
+          fields: { getTextInputValue: () => 'Keep replies brief.' },
+          deferReply: async () => {},
+          editReply
+        } as never,
+        { getUserRole: async () => ({ roleTier: 'admin' }), setSystemPrompt } as never
+      );
+      expect(reads).toBe(2);
+      expect(setSystemPrompt).not.toHaveBeenCalled();
+      expect(editReply).toHaveBeenCalledWith(
+        expect.objectContaining({ content: expect.stringContaining('current server admin') })
+      );
+    } finally {
+      if (previous === undefined) delete process.env.MANAGED_TEXT_PROMPT_GUILD_ID;
+      else process.env.MANAGED_TEXT_PROMPT_GUILD_ID = previous;
+    }
+  }
+);

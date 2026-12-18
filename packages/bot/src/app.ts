@@ -484,13 +484,14 @@ export async function handleModalSubmit(
       }
 
       const permissions = new PermissionManager(adminDb);
+      const hasDiscordAdmin = () =>
+        guild.members.cache
+          .get(interaction.user.id)
+          ?.permissions.has(PermissionFlagsBits.Administrator);
       const canEditPrompt = async () => {
         const member = await guild.members.fetch({ user: interaction.user.id, force: true });
         return (
-          (await permissions.isAdmin(guild.id, interaction.user.id, member)) &&
-          guild.members.cache
-            .get(interaction.user.id)
-            ?.permissions.has(PermissionFlagsBits.Administrator)
+          (await permissions.isAdmin(guild.id, interaction.user.id, member)) && hasDiscordAdmin()
         );
       };
       const denyEdit = () =>
@@ -571,6 +572,11 @@ export async function handleModalSubmit(
           .catch(() => undefined);
       if (signal?.aborted) {
         await cancelSave();
+        return;
+      }
+      // Discord may have removed the member or their role during the final policy read.
+      if (!hasDiscordAdmin()) {
+        await denyEdit();
         return;
       }
       try {
