@@ -196,7 +196,9 @@ describe('DrawCommand', () => {
       await command.execute(interaction as any);
       expect(executeReserved).not.toHaveBeenCalled();
       expect(provider.generateImage).not.toHaveBeenCalled();
-      expect(interaction._getReplies()[0]).toContain('unavailable due to configuration');
+      expect(JSON.stringify(interaction._getReplies()[0])).toContain(
+        'unavailable due to configuration'
+      );
       expect(JSON.stringify(interaction._getReplies())).not.toContain('unsupported-model');
     });
 
@@ -317,7 +319,8 @@ describe('DrawCommand', () => {
         expect(interaction._getReplies()).toEqual([
           {
             content: 'This image model is no longer available. Choose a current model from /draw.',
-            ephemeral: true
+            ephemeral: true,
+            allowedMentions: { parse: [] }
           }
         ]);
         expect(promptGuard).not.toHaveBeenCalled();
@@ -543,9 +546,10 @@ describe('DrawCommand', () => {
 
       await command.execute(interaction as any);
 
-      const reply = interaction._getReplies()[0];
-      expect(reply).toContain('Error generating image:');
-      expect(reply).toContain('Image generation failed. Please try again in a moment.');
+      const reply = interaction._getReplies()[0] as { content?: string };
+      expect(reply.content).toContain('Error generating image:');
+      expect(reply.content).toContain('Image generation failed. Please try again in a moment.');
+      expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
     });
 
     test('handles provider error gracefully', async () => {
@@ -566,10 +570,11 @@ describe('DrawCommand', () => {
 
       await command.execute(interaction as any);
 
-      const reply = interaction._getReplies()[0];
-      expect(reply).toContain('Error generating image:');
-      expect(reply).toContain('Image generation failed. Please try again in a moment.');
-      expect(reply).not.toContain('API rate limit exceeded');
+      const reply = interaction._getReplies()[0] as { content?: string };
+      expect(reply.content).toContain('Error generating image:');
+      expect(reply.content).toContain('Image generation failed. Please try again in a moment.');
+      expect(reply.content).not.toContain('API rate limit exceeded');
+      expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
     });
 
     test.each([
@@ -593,7 +598,7 @@ describe('DrawCommand', () => {
       mockRegistry.getImageProvider = mock(() => provider);
       const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
       await command.execute(interaction as any);
-      expect(interaction._getReplies()[0]).toContain(expected);
+      expect(JSON.stringify(interaction._getReplies()[0])).toContain(expected);
       expect(JSON.stringify(interaction._getReplies())).not.toContain('private provider detail');
     });
 
@@ -789,6 +794,7 @@ describe('DrawCommand', () => {
       expect(reply.files).toHaveLength(1);
       expect(JSON.stringify(reply)).not.toContain('https://example.com/image.png');
       expect(JSON.stringify(reply)).not.toContain('Enhanced');
+      expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
     });
 
     test('does not expose mass mentions or revised prompt text in image response', async () => {
@@ -817,6 +823,7 @@ describe('DrawCommand', () => {
       expect(JSON.stringify(reply)).not.toContain('@everyone');
       expect(JSON.stringify(reply)).not.toContain('@here');
       expect(JSON.stringify(reply)).not.toContain('review this image');
+      expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
     });
 
     test('does not show provider URL when no revised prompt', async () => {
@@ -920,7 +927,8 @@ describe('DrawCommand', () => {
         });
 
         expect(interaction.editReply).toHaveBeenCalledWith({
-          content: expect.stringContaining('The original Discord message is gone. Run /draw')
+          content: expect.stringContaining('The original Discord message is gone. Run /draw'),
+          allowedMentions: { parse: [] }
         });
       } finally {
         (logger as any).warn = originalWarn;

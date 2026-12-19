@@ -177,7 +177,8 @@ export class VideoCommand implements Command {
       signal.throwIfAborted();
       if (!promptDecision.allowed) {
         await interaction.editReply({
-          content: promptDecision.userMessage || '⚠️ Prompt blocked by content policy.'
+          content: promptDecision.userMessage || '⚠️ Prompt blocked by content policy.',
+          allowedMentions: { parse: [] }
         });
         return;
       }
@@ -188,7 +189,8 @@ export class VideoCommand implements Command {
       signal.throwIfAborted();
       if (!refsResult.valid) {
         await interaction.editReply({
-          content: `Unable to process references: ${refsResult.reason}`
+          content: `Unable to process references: ${refsResult.reason}`,
+          allowedMentions: { parse: [] }
         });
         return;
       }
@@ -200,7 +202,10 @@ export class VideoCommand implements Command {
 
       const provider = this.registry.getVideoProvider('xai');
       if (!provider) {
-        await interaction.editReply('No video provider configured for grok-imagine-video.');
+        await interaction.editReply({
+          content: 'No video provider configured for grok-imagine-video.',
+          allowedMentions: { parse: [] }
+        });
         return;
       }
 
@@ -287,7 +292,8 @@ export class VideoCommand implements Command {
       if (inlineVideo.uploaded) {
         await interaction.editReply({
           embeds: [],
-          files: inlineVideo.files
+          files: inlineVideo.files,
+          allowedMentions: { parse: [] }
         });
       } else {
         logger.warn('Video inline upload unavailable', {
@@ -298,13 +304,17 @@ export class VideoCommand implements Command {
         await interaction.editReply({
           content:
             inlineVideo.content || 'Could not upload video inline. Please try again in a moment.',
-          embeds: []
+          embeds: [],
+          allowedMentions: { parse: [] }
         });
       }
     } catch (error) {
       if (signal.aborted) {
         if (!this.shutdownSignal?.aborted)
-          await interaction.editReply('Video generation timed out. Please try again in a moment.');
+          await interaction.editReply({
+            content: 'Video generation timed out. Please try again in a moment.',
+            allowedMentions: { parse: [] }
+          });
         return;
       }
       logger.error('Video generation failed', {
@@ -312,13 +322,15 @@ export class VideoCommand implements Command {
         userId: interaction.user.id,
         error
       });
-      await interaction.editReply(
-        error instanceof MediaQuotaDeniedError ||
+      await interaction.editReply({
+        content:
+          error instanceof MediaQuotaDeniedError ||
           (error instanceof Error &&
             [classifierUnavailable, classifierDenied].includes(error.message))
-          ? error.message
-          : 'Video generation failed. Please try again in a moment.'
-      );
+            ? error.message
+            : 'Video generation failed. Please try again in a moment.',
+        allowedMentions: { parse: [] }
+      });
     }
   }
 }
