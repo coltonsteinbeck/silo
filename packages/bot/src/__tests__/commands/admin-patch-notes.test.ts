@@ -67,7 +67,8 @@ test('non-admin denial occurs before storage or channel access', async () => {
   await new AdminCommand(db, permissions).execute(interaction);
   expect(db.getPatchNotesWebhook).not.toHaveBeenCalled();
   expect(interaction.guild.channels.fetch).not.toHaveBeenCalled();
-  expect(interaction._getReplies()[0]).toHaveProperty('flags', MessageFlags.Ephemeral);
+  expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+  expect(interaction.editReply).toHaveBeenCalled();
 });
 
 test.each(['actor', 'bot'])(

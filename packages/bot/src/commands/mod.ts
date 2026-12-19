@@ -96,16 +96,18 @@ export class ModCommand implements Command {
       return;
     }
 
+    // Role lookup hits the database. Acknowledge first so a slow query cannot
+    // outlast Discord's first-response window.
+    await interaction.deferReply({ ephemeral: true });
+    const respond = (content: string) => interaction.editReply({ content });
+
     const canModerate = await this.permissions.canModerate(
       interaction.guildId,
       interaction.user.id,
       member
     );
     if (!canModerate) {
-      await interaction.reply({
-        content: 'You need moderator permissions to use this command.',
-        ephemeral: true
-      });
+      await respond('You need moderator permissions to use this command.');
       return;
     }
 
@@ -133,10 +135,7 @@ export class ModCommand implements Command {
             details: { reason }
           });
 
-          await interaction.reply({
-            content: `✅ Warned ${targetUser.tag} for: ${reason}`,
-            ephemeral: true
-          });
+          await respond(`✅ Warned ${targetUser.tag} for: ${reason}`);
 
           // Try to DM the user
           try {
@@ -152,10 +151,7 @@ export class ModCommand implements Command {
         case 'timeout': {
           const permissionDenied = 'You need the Discord Timeout Members permission.';
           if (!member.permissions.has(PermissionFlagsBits.ModerateMembers)) {
-            await interaction.reply({
-              content: permissionDenied,
-              ephemeral: true
-            });
+            await respond(permissionDenied);
             return;
           }
           const targetUser = interaction.options.getUser('user', true);
@@ -164,16 +160,13 @@ export class ModCommand implements Command {
 
           const targetMember = await interaction.guild.members.fetch(targetUser.id);
           if (!targetMember) {
-            await interaction.reply({
-              content: 'Could not find that user in this server.',
-              ephemeral: true
-            });
+            await respond('Could not find that user in this server.');
             return;
           }
 
           const requester = interaction.guild.members.cache.get(interaction.user.id);
           if (!requester?.permissions.has(PermissionFlagsBits.ModerateMembers)) {
-            await interaction.reply({ content: permissionDenied, ephemeral: true });
+            await respond(permissionDenied);
             return;
           }
           if (
@@ -182,19 +175,13 @@ export class ModCommand implements Command {
             (requester.id !== interaction.guild.ownerId &&
               requester.roles.highest.comparePositionTo(targetMember.roles.highest) <= 0)
           ) {
-            await interaction.reply({
-              content: 'Your Discord role cannot time out this member.',
-              ephemeral: true
-            });
+            await respond('Your Discord role cannot time out this member.');
             return;
           }
 
           // Check if bot has permission
           if (!interaction.guild.members.me?.permissions.has(PermissionFlagsBits.ModerateMembers)) {
-            await interaction.reply({
-              content: 'I do not have permission to timeout members.',
-              ephemeral: true
-            });
+            await respond('I do not have permission to timeout members.');
             return;
           }
 
@@ -218,10 +205,9 @@ export class ModCommand implements Command {
             details: { reason, duration }
           });
 
-          await interaction.reply({
-            content: `✅ Timed out ${targetUser.tag} for ${duration} minutes\nReason: ${reason}`,
-            ephemeral: true
-          });
+          await respond(
+            `✅ Timed out ${targetUser.tag} for ${duration} minutes\nReason: ${reason}`
+          );
 
           // Try to DM the user
           try {
@@ -243,31 +229,20 @@ export class ModCommand implements Command {
           ];
 
           if (!(interaction.channel instanceof TextChannel)) {
-            await interaction.reply({
-              content: 'This command can only be used in text channels.',
-              ephemeral: true
-            });
+            await respond('This command can only be used in text channels.');
             return;
           }
 
           if (!interaction.channel.permissionsFor(member)?.has(purgePermissions)) {
-            await interaction.reply({
-              content: 'You need permission to manage messages in this channel.',
-              ephemeral: true
-            });
+            await respond('You need permission to manage messages in this channel.');
             return;
           }
 
           const bot = interaction.guild.members.me;
           if (!bot || !interaction.channel.permissionsFor(bot)?.has(purgePermissions)) {
-            await interaction.reply({
-              content: 'I do not have permission to manage messages in this channel.',
-              ephemeral: true
-            });
+            await respond('I do not have permission to manage messages in this channel.');
             return;
           }
-
-          await interaction.deferReply({ ephemeral: true });
 
           // Fetch messages
           const messages = await interaction.channel.messages.fetch({ limit: count });
@@ -315,12 +290,11 @@ export class ModCommand implements Command {
           );
 
           if (history.length === 0) {
-            await interaction.reply({
-              content: targetUser
+            await respond(
+              targetUser
                 ? `No moderation history for ${targetUser.tag}`
-                : 'No moderation history in this server',
-              ephemeral: true
-            });
+                : 'No moderation history in this server'
+            );
             return;
           }
 
@@ -330,30 +304,18 @@ export class ModCommand implements Command {
             return `• **${action.actionType}** ${user} - ${action.reason} (${date})`;
           });
 
-          await interaction.reply({
-            content: `**Moderation History** (showing ${lines.length}/${history.length}):\n${lines.join('\n')}`,
-            ephemeral: true
-          });
+          await respond(
+            `**Moderation History** (showing ${lines.length}/${history.length}):\n${lines.join('\n')}`
+          );
           break;
         }
 
         default:
-          await interaction.reply({
-            content: 'Unknown subcommand.',
-            ephemeral: true
-          });
+          await respond('Unknown subcommand.');
       }
     } catch (error) {
       logger.error('Error in mod command:', error);
-      const reply = {
-        content: 'An error occurred while executing the moderation action.',
-        ephemeral: true
-      };
-      if (interaction.deferred) {
-        await interaction.editReply(reply);
-      } else {
-        await interaction.reply(reply);
-      }
+      await respond('An error occurred while executing the moderation action.');
     }
   }
 }

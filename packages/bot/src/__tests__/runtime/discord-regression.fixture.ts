@@ -240,10 +240,8 @@ export async function runDiscordRegression({
         { content: 'No patch-note webhook configured.', allowedMentions: { parse: [] } }
       ]);
     } else {
-      assert.deepEqual(deferred, []);
-      assert.deepEqual(replies, [
-        { ...ephemeral, content: 'You need admin permissions to use this command.' }
-      ]);
+      assert.deepEqual(deferred, [ephemeral]);
+      assert.deepEqual(replies, [{ content: 'You need admin permissions to use this command.' }]);
     }
   }
   assert.equal(calls.filter(call => call === 'patch-notes-status-read').length, 1);
