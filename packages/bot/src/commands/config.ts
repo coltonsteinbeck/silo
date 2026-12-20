@@ -402,6 +402,11 @@ export class ConfigCommand implements Command {
             await respond(lock);
             return;
           }
+          // The policy lookup can outlive the requester's guild membership or role.
+          if (action !== 'view' && !canChangePrompt(currentMember())) {
+            await denyPromptAccess();
+            return;
+          }
           switch (action) {
             case 'view': {
               const { prompt, enabled } = await this.adminDb.getSavedSystemPrompt(

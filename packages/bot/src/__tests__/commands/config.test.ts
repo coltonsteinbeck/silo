@@ -409,12 +409,14 @@ describe('ConfigCommand', () => {
         }
       );
 
-      test('denies voice editing when the policy read exceeds the remaining modal budget', async () => {
+      async function withVoicePolicy(
+        read: () => Promise<unknown>,
+        run: (guildId: string) => Promise<void>
+      ) {
         const guildId = '1'.repeat(18);
         const previousText = process.env.MANAGED_TEXT_PROMPT_GUILD_ID;
         const previousVoice = process.env.MANAGED_VOICE_PROMPT_GUILD_ID;
         const policy = { ...managedPolicyFixture, customPromptsDisabled: false };
-        const read = mock(() => new Promise(() => {}));
         try {
           process.env.MANAGED_TEXT_PROMPT_GUILD_ID = guildId;
           process.env.MANAGED_VOICE_PROMPT_GUILD_ID = guildId;
@@ -422,6 +424,21 @@ describe('ConfigCommand', () => {
             query: async (q: unknown) =>
               typeof q === 'string' ? { rows: [{ guild_id: guildId, policy }] } : read()
           } as never);
+          await run(guildId);
+        } finally {
+          if (previousText === undefined) delete process.env.MANAGED_TEXT_PROMPT_GUILD_ID;
+          else process.env.MANAGED_TEXT_PROMPT_GUILD_ID = previousText;
+          if (previousVoice === undefined) delete process.env.MANAGED_VOICE_PROMPT_GUILD_ID;
+          else process.env.MANAGED_VOICE_PROMPT_GUILD_ID = previousVoice;
+          await initializeManagedGuildPolicyRegistry({
+            query: async () => ({ rows: [] })
+          } as never);
+        }
+      }
+
+      test('denies voice editing when the policy read exceeds the remaining modal budget', async () => {
+        const read = mock(() => new Promise(() => {}));
+        await withVoicePolicy(read, async guildId => {
           const interaction = Object.assign(
             createMockInteraction({
               guildId,
@@ -446,16 +463,40 @@ describe('ConfigCommand', () => {
           ]);
           expect(interaction.showModal).not.toHaveBeenCalled();
           expect(mockAdminDb.getSavedSystemPrompt).not.toHaveBeenCalled();
-        } finally {
-          if (previousText === undefined) delete process.env.MANAGED_TEXT_PROMPT_GUILD_ID;
-          else process.env.MANAGED_TEXT_PROMPT_GUILD_ID = previousText;
-          if (previousVoice === undefined) delete process.env.MANAGED_VOICE_PROMPT_GUILD_ID;
-          else process.env.MANAGED_VOICE_PROMPT_GUILD_ID = previousVoice;
-          await initializeManagedGuildPolicyRegistry({
-            query: async () => ({ rows: [] })
-          } as never);
-        }
+        });
       });
+
+      test.each(['clear', 'enable', 'disable'])(
+        'rejects voice %s if Administrator is lost while reading policy',
+        async action => {
+          mockAdminDb.setSystemPrompt = mock();
+          mockAdminDb.toggleSystemPrompt = mock();
+          let admin = true;
+          const member = Object.create(GuildMember.prototype, {
+            permissions: { value: { has: () => admin } }
+          });
+          const read = mock(async () => {
+            await Promise.resolve();
+            admin = false;
+            return { rows: [{ enabled: false }] };
+          });
+          await withVoicePolicy(read, async guildId => {
+            const interaction = createMockInteraction({
+              guildId,
+              member,
+              options: { subcommand: 'system-prompt', action, type: 'voice' }
+            });
+            installPromptGuild(interaction);
+            await command.execute(interaction as never);
+            expect(read).toHaveBeenCalledTimes(1);
+            expect(mockAdminDb.setSystemPrompt).not.toHaveBeenCalled();
+            expect(mockAdminDb.toggleSystemPrompt).not.toHaveBeenCalled();
+            expect(interaction.editReply).toHaveBeenCalledWith({
+              content: `You need Discord Administrator permission to ${action} the system prompt.`
+            });
+          });
+        }
+      );
 
       test('opens an unfilled modal when the membership check leaves little prefill time', async () => {
         const member = Object.create(GuildMember.prototype, {

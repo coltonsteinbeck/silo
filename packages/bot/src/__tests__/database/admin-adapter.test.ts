@@ -4,6 +4,8 @@
 
 import { describe, test, expect, beforeEach } from 'bun:test';
 import { createMockPool } from '@silo/core/test-setup';
+import { initializeManagedGuildPolicyRegistry } from '../../security/guild-persona-policy';
+import { managedPolicyFixture } from '../fixtures/guild-policy';
 import { AdminAdapter } from '../../database/admin-adapter';
 
 describe('AdminAdapter cost helpers', () => {
@@ -540,4 +542,33 @@ test('discard a connection if transaction setup is only partially acknowledged',
     })
   ).rejects.toThrow('setup failed');
   expect(discarded).toEqual([true]);
+});
+
+test('voice clear audits a change only when identical text is not the fallback', async () => {
+  const managed = '1'.repeat(18);
+  const policy = { ...managedPolicyFixture, customPromptsDisabled: false };
+  const pool = createMockPool();
+  const adapter = new AdminAdapter(pool as never);
+  const changes: unknown[] = [];
+
+  try {
+    await initializeManagedGuildPolicyRegistry({
+      query: async () => ({ rows: [{ guild_id: managed, policy }] })
+    } as never);
+    for (const guildId of [managed, '2'.repeat(18)]) {
+      pool.query.mockResolvedValueOnce({
+        rowCount: 1,
+        rows: [{ system_prompt: 'Same', voice_system_prompt: 'Same', system_prompt_enabled: true }]
+      });
+      pool.query.mockResolvedValueOnce({ rowCount: 1, rows: [] });
+      pool.query.mockResolvedValueOnce({ rowCount: 1, rows: [{}] });
+      await adapter.setSystemPrompt(guildId, null, { forVoice: true });
+      const audit = pool.query.mock.calls.at(-1);
+      expect(audit?.[0]).toContain('INSERT INTO audit_logs');
+      changes.push(JSON.parse(String(audit?.[1]?.[4])).effectivePromptChanged);
+    }
+    expect(changes).toEqual([true, false]);
+  } finally {
+    await initializeManagedGuildPolicyRegistry({ query: async () => ({ rows: [] }) } as never);
+  }
 });

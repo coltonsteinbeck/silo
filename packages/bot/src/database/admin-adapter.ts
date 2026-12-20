@@ -1,4 +1,7 @@
-import { isManagedGuildCustomPromptDisabled } from '../security/guild-persona-policy';
+import {
+  isManagedGuildCustomPromptDisabled,
+  resolveManagedGuildPersonaPolicy
+} from '../security/guild-persona-policy';
 import { Pool } from 'pg';
 import { redactUrlForTelemetry, redactUrlSecurityMetadata } from '../security/url-telemetry';
 import { createHash } from 'crypto';
@@ -411,15 +414,13 @@ export class AdminAdapter {
     const previousStoredPrompt = forVoice
       ? previousPromptState.voiceSystemPrompt
       : previousPromptState.systemPrompt;
-    const previousEffectivePrompt = this.getEffectiveSystemPromptValue(
-      previousPromptState,
-      forVoice
-    );
-    const nextPromptState = {
-      systemPrompt: forVoice ? previousPromptState.systemPrompt : prompt,
-      voiceSystemPrompt: forVoice ? prompt : previousPromptState.voiceSystemPrompt
-    };
-    const nextEffectivePrompt = this.getEffectiveSystemPromptValue(nextPromptState, forVoice);
+    // A managed voice reset restores the guild persona, not the text override.
+    const fallback =
+      forVoice && !resolveManagedGuildPersonaPolicy(guildId)
+        ? previousPromptState.systemPrompt
+        : null;
+    const previousEffectivePrompt = previousStoredPrompt || fallback;
+    const nextEffectivePrompt = prompt || fallback;
     const previousPromptHash = previousStoredPrompt ? hashPrompt(previousStoredPrompt) : null;
     const nextPromptHash = prompt ? hashPrompt(prompt) : null;
     const previousEffectivePromptHash = previousEffectivePrompt
