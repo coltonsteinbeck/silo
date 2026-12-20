@@ -127,7 +127,7 @@ for (const kind of ['thread', 'digest'] as const) {
   test.each([
     { action: 'block', failed: false },
     { action: 'allow', failed: true }
-  ])(`${kind} never publishes a rejected or unverified summary`, async decision => {
+  ])(`${kind} never publishes a rejected or unverified summary [case %#]`, async decision => {
     evaluate.mockResolvedValue(decision as any);
     const f = setup(kind);
     await f.command.execute(f.interaction as any);

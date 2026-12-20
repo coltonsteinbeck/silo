@@ -6,6 +6,7 @@ test.each([
   'regression-search',
   'regression-edited',
   'regression-delivery',
+  'regression-managed-custom',
   'regression-managed-on',
   'regression-managed-off'
 ])(

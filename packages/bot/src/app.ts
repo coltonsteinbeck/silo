@@ -1,3 +1,11 @@
+import { ConfigCommand } from './commands/config';
+import {
+  promptModalId,
+  promptLock,
+  promptStatus,
+  usesManagedPromptApproval,
+  isManagedPromptTarget
+} from './commands/prompt-controls';
 import { AssistantAdmission } from './middleware/assistant-admission';
 import {
   withGuardrailQuota,
@@ -313,10 +321,13 @@ export async function resolveRuntimePrompt(
   const managedSafeguardsEnabled = await areGuildSafeguardsEnabled(guildId);
   const { prompt: dbPrompt, enabled: promptEnabled } = systemPrompt;
   const managedCustomPromptsDisabled = Boolean(managedPersona?.customPromptsDisabled);
+  const managedText = !managedSafeguardsEnabled && isManagedPromptTarget(guildId);
   const effectivePromptEnabled = managedCustomPromptsDisabled ? false : promptEnabled;
   const promptConfig = systemPromptManager.getEffectivePrompt(
     managedCustomPromptsDisabled ? null : dbPrompt,
-    effectivePromptEnabled
+    effectivePromptEnabled,
+    false,
+    managedText
   );
 
   const defaultPrompt =
@@ -325,11 +336,15 @@ export async function resolveRuntimePrompt(
       : managedPersona?.promptWithoutContentSafeguards || managedPersona?.prompt) ||
     'You are a helpful Discord bot assistant. Be helpful, friendly, and conversational.';
 
-  let runtimeCustomPrompt = managedCustomPromptsDisabled ? null : promptConfig.prompt;
+  // Only an explicit guild setting can override a managed default.
+  let runtimeCustomPrompt =
+    managedPersona && (managedCustomPromptsDisabled || promptConfig.source !== 'database')
+      ? null
+      : promptConfig.prompt;
   let runtimeCustomPromptGuardrails: Awaited<
     ReturnType<typeof evaluateCustomPromptGuardrailsWithTrace>
   > | null = null;
-  if (runtimeCustomPrompt) {
+  if (runtimeCustomPrompt && !managedText) {
     const promptGuardrails = await evaluateCustomPromptGuardrailsWithTrace({
       prompt: runtimeCustomPrompt,
       guildId,
@@ -349,8 +364,8 @@ export async function resolveRuntimePrompt(
   const promptPolicy = resolvePromptPolicy({
     customPrompt: runtimeCustomPrompt,
     defaultPrompt,
-    allowedPromptHashesRaw: process.env.SAFETY_ALLOWED_PROMPT_HASHES,
-    requireCustomPromptAllowlist: deploymentDetector.getConfig().isProduction
+    allowedPromptHashesRaw: managedText ? undefined : process.env.SAFETY_ALLOWED_PROMPT_HASHES,
+    requireCustomPromptAllowlist: !managedText && deploymentDetector.getConfig().isProduction
   });
   return {
     managedSafeguardsEnabled,
@@ -375,6 +390,8 @@ async function collectStartupCustomPrompts(
     }
 
     try {
+      // Never send this guild's saved text in speculative startup requests.
+      if (isManagedPromptTarget(guildId)) continue;
       const runtimeConfig = await adminDb.getServerRuntimeConfig(guildId);
       const promptConfig = systemPromptManager.getEffectivePrompt(
         runtimeConfig.systemPrompt.prompt,
@@ -440,12 +457,9 @@ export async function handleModalSubmit(
     }
 
     // System prompt modal
-    if (
-      interaction.customId === 'system_prompt_modal_text' ||
-      interaction.customId === 'system_prompt_modal_voice'
-    ) {
+    if (interaction.customId.startsWith('system_prompt_modal_')) {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const forVoice = interaction.customId === 'system_prompt_modal_voice';
+      const forVoice = interaction.customId.startsWith('system_prompt_modal_voice:');
       const typeLabel = forVoice ? 'Voice' : 'Text';
 
       const guild = interaction.guild;
@@ -456,14 +470,28 @@ export async function handleModalSubmit(
         return;
       }
 
+      if (interaction.customId !== promptModalId(guild.id, interaction.user.id, forVoice)) {
+        await interaction.editReply({
+          content:
+            'This form belongs to another user or server, or has expired. Open a new form with /config system-prompt.'
+        });
+        return;
+      }
+      const lock = await promptLock(guild.id, forVoice);
+      if (lock) {
+        await interaction.editReply({ content: lock });
+        return;
+      }
+
       const permissions = new PermissionManager(adminDb);
+      const hasDiscordAdmin = () =>
+        guild.members.cache
+          .get(interaction.user.id)
+          ?.permissions.has(PermissionFlagsBits.Administrator);
       const canEditPrompt = async () => {
         const member = await guild.members.fetch({ user: interaction.user.id, force: true });
         return (
-          (await permissions.isAdmin(guild.id, interaction.user.id, member)) &&
-          guild.members.cache
-            .get(interaction.user.id)
-            ?.permissions.has(PermissionFlagsBits.Administrator)
+          (await permissions.isAdmin(guild.id, interaction.user.id, member)) && hasDiscordAdmin()
         );
       };
       const denyEdit = () =>
@@ -477,7 +505,14 @@ export async function handleModalSubmit(
       }
 
       const prompt = interaction.fields.getTextInputValue('prompt_input').trim();
-      const validation = systemPromptManager.validatePrompt(prompt);
+      const managedApproval = await usesManagedPromptApproval(guild.id, forVoice);
+      if (forVoice && resolveManagedGuildPersonaPolicy(guild.id) && !managedApproval) {
+        await interaction.editReply({
+          content: 'Server policy changed. Reopen the editor to retry.'
+        });
+        return;
+      }
+      const validation = systemPromptManager.validatePrompt(prompt, managedApproval);
       if (!validation.valid) {
         logger.warn('System prompt rejected by validation', {
           guildId: interaction.guildId,
@@ -497,14 +532,16 @@ export async function handleModalSubmit(
         );
       }
 
-      const customPromptGuardrails = await evaluateCustomPromptGuardrailsWithTrace({
-        prompt: sanitizedPrompt,
-        guildId: interaction.guildId,
-        source: 'modal_submit',
-        failClosedOnError: deploymentDetector.getConfig().isProduction
-      });
+      const customPromptGuardrails = managedApproval
+        ? null
+        : await evaluateCustomPromptGuardrailsWithTrace({
+            prompt: sanitizedPrompt,
+            guildId: interaction.guildId,
+            source: 'modal_submit',
+            failClosedOnError: deploymentDetector.getConfig().isProduction
+          });
 
-      if (!customPromptGuardrails.allowed) {
+      if (customPromptGuardrails && !customPromptGuardrails.allowed) {
         logger.warn('System prompt blocked by guardrails', {
           guildId: interaction.guildId,
           forVoice,
@@ -529,12 +566,23 @@ export async function handleModalSubmit(
         await denyEdit();
         return;
       }
+      if (managedApproval && !(await usesManagedPromptApproval(guild.id, forVoice))) {
+        await interaction.editReply({
+          content: 'Server policy changed. Reopen the editor to retry.'
+        });
+        return;
+      }
       const cancelSave = () =>
         interaction
           .editReply({ content: 'Silo stopped before saving the prompt. Please retry shortly.' })
           .catch(() => undefined);
       if (signal?.aborted) {
         await cancelSave();
+        return;
+      }
+      // Discord may have removed the member or their role during the final policy read.
+      if (!hasDiscordAdmin()) {
+        await denyEdit();
         return;
       }
       try {
@@ -552,7 +600,7 @@ export async function handleModalSubmit(
 
       if (sanitizedPrompt) {
         await interaction.editReply({
-          content: `✅ ${typeLabel} system prompt saved! (${sanitizedPrompt.length} characters)\n\nThe AI will now use this prompt when responding.`
+          content: `✅ ${typeLabel} system prompt saved! (${sanitizedPrompt.length} characters)\n\n${promptStatus(sanitizedPrompt, true, managedApproval)}`
         });
       } else {
         await interaction.editReply({
@@ -1187,6 +1235,16 @@ export async function startBot(): Promise<void> {
           interactionTarget: interaction as ButtonInteraction
         },
         async () => {
+          if (interaction.customId.startsWith('prompt_edit:')) {
+            const configCommand = commands.get('config');
+            if (configCommand instanceof ConfigCommand)
+              await configCommand.openPromptEditor(
+                interaction,
+                interaction.customId.startsWith('prompt_edit:voice:')
+              );
+            return;
+          }
+
           if (drawCommand instanceof DrawCommand) {
             try {
               const handled = await drawCommand.handleButtonInteraction(
@@ -2064,8 +2122,13 @@ export async function startBot(): Promise<void> {
               )
             : null;
 
+          const promptSource = promptPolicy.usedCustomPrompt
+            ? promptConfig.source
+            : managedPersona
+              ? 'managed_persona'
+              : 'default';
           logger.info(
-            `Prompt context for guild ${guildId}: promptHash=${promptHash}, source=${managedPersona ? 'managed_persona' : promptPolicy.usedCustomPrompt ? 'custom' : 'default'}, customPromptHash=${promptPolicy.customPromptHash || 'none'}`
+            `Prompt context for guild ${guildId}: promptHash=${promptHash}, source=${promptSource}, customPromptHash=${promptPolicy.customPromptHash || 'none'}`
           );
 
           if (managedPersona) {
@@ -2310,30 +2373,33 @@ export async function startBot(): Promise<void> {
               promptContext.selectedTurnCount = 0;
             }
           }
-          const personaResolution = managedPersona
-            ? resolvePersonaState({
-                enabled: managedPersona.alternatePersonaEnabled,
-                alternateAliases: managedPersona.alternateAliases,
-                defaultAliases: managedPersona.defaultAliases,
-                latestUserText: processedContent,
-                guildId,
-                channelId: message.channelId,
-                requesterUserId: message.author.id,
-                history: promptContext.messages,
-                maxTurns: PROMPT_CONTEXT_MAX_TURNS,
-                maxAgeMs: 30 * 60 * 1000
-              })
-            : ({ state: 'default', activationSource: 'none' } as const);
+          const personaResolution =
+            managedPersona && !promptPolicy.usedCustomPrompt
+              ? resolvePersonaState({
+                  enabled: managedPersona.alternatePersonaEnabled,
+                  alternateAliases: managedPersona.alternateAliases,
+                  defaultAliases: managedPersona.defaultAliases,
+                  latestUserText: processedContent,
+                  guildId,
+                  channelId: message.channelId,
+                  requesterUserId: message.author.id,
+                  history: promptContext.messages,
+                  maxTurns: PROMPT_CONTEXT_MAX_TURNS,
+                  maxAgeMs: 30 * 60 * 1000
+                })
+              : ({ state: 'default', activationSource: 'none' } as const);
           const personaAliases = managedPersona?.alternateAliases ?? [];
           const personaState: PersonaState = personaResolution.state;
           const personaActivationSource: PersonaActivationSource =
             personaResolution.activationSource;
           const personaTurnInstruction = buildPersonaTurnInstruction({
             policy: assistantSafetyPolicy,
-            instructions: managedSafeguardsEnabled
-              ? managedPersona?.turnInstructions
-              : managedPersona?.turnInstructionsWithoutContentSafeguards ||
-                managedPersona?.turnInstructions,
+            instructions: promptPolicy.usedCustomPrompt
+              ? undefined
+              : managedSafeguardsEnabled
+                ? managedPersona?.turnInstructions
+                : managedPersona?.turnInstructionsWithoutContentSafeguards ||
+                  managedPersona?.turnInstructions,
             personaState,
             responseIntent
           });
@@ -2571,7 +2637,7 @@ export async function startBot(): Promise<void> {
             promptHash,
             promptVersion: managedPersona?.promptVersion || config.app.promptVersion,
             customPromptHash: promptPolicy.customPromptHash,
-            promptSource: managedPersona ? 'managed_persona' : promptConfig.source,
+            promptSource,
             promptFallbackReason,
             promptEnabled: effectivePromptEnabled,
             managedPersonaId: managedPersona?.personaId || null,

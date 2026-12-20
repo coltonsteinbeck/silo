@@ -5,6 +5,7 @@ import {
   ChannelType,
   PermissionFlagsBits
 } from 'discord.js';
+import { isManagedPromptTarget } from './prompt-controls';
 import type { Command } from './types';
 import { logger } from '@silo/core';
 import { voiceSessionManager } from '../voice';
@@ -206,24 +207,30 @@ export class SpeakCommand implements Command {
       }
 
       // Get the voice system prompt for this guild
-      const { prompt: dbPrompt, enabled: promptEnabled } = await this.adminDb.getSystemPrompt(
-        guildId,
-        true
-      );
-      const promptConfig = systemPromptManager.getEffectivePrompt(dbPrompt, promptEnabled, true);
       const managedPersona = resolveManagedGuildPersonaPolicy(guildId);
+      // A managed voice reset restores the persona, never the saved text prompt.
+      const stored = managedPersona
+        ? await this.adminDb.getSavedSystemPrompt(guildId, true)
+        : await this.adminDb.getSystemPrompt(guildId, true);
       const safeguardsEnabled = await areGuildSafeguardsEnabled(guildId);
+      const approvedVoice = !safeguardsEnabled && isManagedPromptTarget(guildId, true);
+      const customPrompt = managedPersona
+        ? approvedVoice && stored.enabled && stored.prompt
+          ? systemPromptManager.validatePrompt(stored.prompt, true).sanitizedPrompt
+          : null
+        : systemPromptManager.getEffectivePrompt(stored.prompt, stored.enabled, true).prompt;
       const managedPrompt = safeguardsEnabled
         ? managedPersona?.prompt
         : managedPersona?.promptWithoutContentSafeguards || managedPersona?.prompt;
       const promptPolicy = resolvePromptPolicy({
-        customPrompt:
-          managedPrompt || managedPersona?.customPromptsDisabled ? null : promptConfig.prompt,
+        customPrompt,
         defaultPrompt:
           managedPrompt ||
           'You are a helpful AI assistant in a Discord voice channel. Keep responses concise and conversational.',
-        allowedPromptHashesRaw: process.env.SAFETY_ALLOWED_PROMPT_HASHES,
-        requireCustomPromptAllowlist: deploymentDetector.getConfig().isProduction
+        allowedPromptHashesRaw: approvedVoice
+          ? undefined
+          : process.env.SAFETY_ALLOWED_PROMPT_HASHES,
+        requireCustomPromptAllowlist: !approvedVoice && deploymentDetector.getConfig().isProduction
       });
       const instructions = composeSystemPromptWithSafety(
         promptPolicy.effectivePrompt,
@@ -265,6 +272,7 @@ export class SpeakCommand implements Command {
         voice,
         assistantSafetyPolicy: managedPersona?.assistantSafetyPolicy,
         instructions,
+        managedVoicePrompt: approvedVoice ? (customPrompt ?? undefined) : undefined,
         maxDurationMs: reserved.reservedAmount * 60_000,
         beforeConnect: async () => {
           requireParticipation();
