@@ -195,7 +195,11 @@ export class ConfigCommand implements Command {
       await denyPromptAccess();
       return;
     }
-    const lock = await promptLock(guildId, forVoice);
+    const lock = await withinPromptBudget(
+      () => promptLock(guildId, forVoice),
+      modalRemaining(),
+      'Could not verify prompt policy. Please try again.'
+    );
     if (lock) {
       await deny(lock);
       return;

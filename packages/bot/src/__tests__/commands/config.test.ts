@@ -12,6 +12,8 @@ import {
   createMockGuildMember
 } from '@silo/core/test-setup';
 import { GuildMember, MessageFlags } from 'discord.js';
+import { initializeManagedGuildPolicyRegistry } from '../../security/guild-persona-policy';
+import { managedPolicyFixture } from '../fixtures/guild-policy';
 import { ConfigCommand } from '../../commands/config';
 
 function installPromptGuild(
@@ -406,6 +408,54 @@ describe('ConfigCommand', () => {
           expect(mockAdminDb.getSavedSystemPrompt).not.toHaveBeenCalled();
         }
       );
+
+      test('denies voice editing when the policy read exceeds the remaining modal budget', async () => {
+        const guildId = '1'.repeat(18);
+        const previousText = process.env.MANAGED_TEXT_PROMPT_GUILD_ID;
+        const previousVoice = process.env.MANAGED_VOICE_PROMPT_GUILD_ID;
+        const policy = { ...managedPolicyFixture, customPromptsDisabled: false };
+        const read = mock(() => new Promise(() => {}));
+        try {
+          process.env.MANAGED_TEXT_PROMPT_GUILD_ID = guildId;
+          process.env.MANAGED_VOICE_PROMPT_GUILD_ID = guildId;
+          await initializeManagedGuildPolicyRegistry({
+            query: async (q: unknown) =>
+              typeof q === 'string' ? { rows: [{ guild_id: guildId, policy }] } : read()
+          } as never);
+          const interaction = Object.assign(
+            createMockInteraction({
+              guildId,
+              options: { subcommand: 'system-prompt', action: 'edit', type: 'voice' },
+              member: Object.create(GuildMember.prototype, {
+                permissions: { value: { has: () => true } }
+              })
+            }),
+            { createdTimestamp: Date.now() - 2260 }
+          );
+          installPromptGuild(interaction);
+          mockAdminDb.getSavedSystemPrompt = mock();
+          await Promise.race([
+            command.execute(interaction as never),
+            Bun.sleep(700).then(() => {
+              throw new Error('Policy lookup exceeded the modal budget');
+            })
+          ]);
+          expect(read).toHaveBeenCalledTimes(1);
+          expect(interaction._getReplies()).toEqual([
+            { content: 'Could not verify prompt policy. Please try again.', ephemeral: true }
+          ]);
+          expect(interaction.showModal).not.toHaveBeenCalled();
+          expect(mockAdminDb.getSavedSystemPrompt).not.toHaveBeenCalled();
+        } finally {
+          if (previousText === undefined) delete process.env.MANAGED_TEXT_PROMPT_GUILD_ID;
+          else process.env.MANAGED_TEXT_PROMPT_GUILD_ID = previousText;
+          if (previousVoice === undefined) delete process.env.MANAGED_VOICE_PROMPT_GUILD_ID;
+          else process.env.MANAGED_VOICE_PROMPT_GUILD_ID = previousVoice;
+          await initializeManagedGuildPolicyRegistry({
+            query: async () => ({ rows: [] })
+          } as never);
+        }
+      });
 
       test('opens an unfilled modal when the membership check leaves little prefill time', async () => {
         const member = Object.create(GuildMember.prototype, {
