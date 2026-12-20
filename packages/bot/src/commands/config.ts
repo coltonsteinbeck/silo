@@ -1,9 +1,10 @@
+import { resolveManagedGuildPersonaPolicy } from '../security/guild-persona-policy';
 import { sanitizeDiscordMassMentions } from '../security/output-sanitizer';
 import {
   promptModalId,
   promptLock,
   promptStatus,
-  usesManagedTextApproval
+  usesManagedPromptApproval
 } from './prompt-controls';
 import { performance } from 'node:perf_hooks';
 import {
@@ -194,7 +195,7 @@ export class ConfigCommand implements Command {
       await denyPromptAccess();
       return;
     }
-    const lock = promptLock(guildId, forVoice);
+    const lock = await promptLock(guildId, forVoice);
     if (lock) {
       await deny(lock);
       return;
@@ -392,7 +393,7 @@ export class ConfigCommand implements Command {
             return;
           }
 
-          const lock = promptLock(guildId, forVoice);
+          const lock = await promptLock(guildId, forVoice);
           if (lock) {
             await respond(lock);
             return;
@@ -410,7 +411,7 @@ export class ConfigCommand implements Command {
 
               if (!prompt) {
                 await respond(
-                  `📝 No custom ${typeLabel} system prompt is set.${forVoice ? ' Voice falls back to the text prompt when eligible.' : ''}\n\nUse \`/config system-prompt action:Set/Edit\` to add one.`
+                  `📝 No custom ${typeLabel} system prompt is set.${forVoice && !resolveManagedGuildPersonaPolicy(guildId) ? ' Voice falls back to the text prompt when eligible.' : ''}\n\nUse \`/config system-prompt action:Set/Edit\` to add one.`
                 );
                 return;
               }
@@ -418,7 +419,7 @@ export class ConfigCommand implements Command {
               const status = promptStatus(
                 prompt,
                 enabled,
-                await usesManagedTextApproval(guildId, forVoice)
+                await usesManagedPromptApproval(guildId, forVoice)
               );
               const truncatedPrompt =
                 prompt.length > 1500 ? prompt.substring(0, 1500) + '...\n*(truncated)*' : prompt;
@@ -472,7 +473,7 @@ export class ConfigCommand implements Command {
           const alertsChannel = alertsChannelId ? `<#${alertsChannelId}>` : 'Not set';
           const buttons = new ActionRowBuilder<ButtonBuilder>();
           const describePrompt = async (voice: boolean) => {
-            if (promptLock(guildId, voice)) return 'Managed by server policy';
+            if (await promptLock(guildId, voice)) return 'Managed by server policy';
             const kind = voice ? 'voice' : 'text';
             if (member.permissions.has(PermissionFlagsBits.Administrator)) {
               buttons.addComponents(
@@ -484,8 +485,8 @@ export class ConfigCommand implements Command {
             }
             const { prompt, enabled } = await this.adminDb.getSavedSystemPrompt(guildId, voice);
             return prompt
-              ? promptStatus(prompt, enabled, await usesManagedTextApproval(guildId, voice))
-              : voice
+              ? promptStatus(prompt, enabled, await usesManagedPromptApproval(guildId, voice))
+              : voice && !resolveManagedGuildPersonaPolicy(guildId)
                 ? 'No override · text fallback when eligible'
                 : 'No override · default policy';
           };

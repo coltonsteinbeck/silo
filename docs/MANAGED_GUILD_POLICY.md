@@ -21,3 +21,9 @@ By default, editing text prompts keeps the normal validation and approval requir
 For that guild alone, when `customPromptsDisabled` is false and a fresh policy lookup returns `safeguardsEnabled` as false, the Discord administrator's save approves the text. Enabled database text takes effect in chat and threads without content screening or a separate prompt hash. Length limits, administrator checks, managed voice settings, provider rules and delivery controls still apply. Startup skips speculative validation for this guild. Disable or clear restores the managed default.
 
 Re-enable safeguards to restore normal checks on the next use, including for previously saved text. Clear the saved text to prevent reuse if safeguards are disabled again. Removing the designation from the runtime configuration and restarting also restores normal approval requirements.
+
+## Managed voice prompts
+
+To opt the same guild into voice editing, set `MANAGED_VOICE_PROMPT_GUILD_ID` to the same verified ID as `MANAGED_TEXT_PROMPT_GUILD_ID`. Both must match. Custom prompts must be unlocked and the guild safeguards flag must be explicitly false. Only Discord administrators with bot admin access may save. No provider call or per-prompt hash is required for this save.
+
+New voice sessions use the enabled voice override. Clearing it restores the managed persona for new sessions. Re-enabling safeguards restores managed instructions at the next response check. To roll back, end active sessions, remove the voice designation and restart.

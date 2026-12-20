@@ -38,6 +38,7 @@ interface RealtimeSessionOptions {
   onClose?: () => void;
   voice?: string;
   instructions?: string;
+  managedVoicePrompt?: string;
   assistantSafetyPolicy?: 'standard' | 'contextual_banter';
 }
 
@@ -556,7 +557,9 @@ export class RealtimeSession {
     const policy = resolveManagedGuildPersonaPolicy(this.options.guildId);
     if (!policy) return;
     const instructions = composeSystemPromptWithSafety(
-      safeguardsEnabled ? policy.prompt : policy.promptWithoutContentSafeguards || policy.prompt,
+      safeguardsEnabled
+        ? policy.prompt
+        : this.options.managedVoicePrompt || policy.promptWithoutContentSafeguards || policy.prompt,
       safeguardsEnabled
     );
     const update: SessionUpdateEvent = {

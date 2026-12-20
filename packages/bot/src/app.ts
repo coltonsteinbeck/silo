@@ -3,8 +3,8 @@ import {
   promptModalId,
   promptLock,
   promptStatus,
-  usesManagedTextApproval,
-  isManagedTextTarget
+  usesManagedPromptApproval,
+  isManagedPromptTarget
 } from './commands/prompt-controls';
 import { AssistantAdmission } from './middleware/assistant-admission';
 import {
@@ -321,7 +321,7 @@ export async function resolveRuntimePrompt(
   const managedSafeguardsEnabled = await areGuildSafeguardsEnabled(guildId);
   const { prompt: dbPrompt, enabled: promptEnabled } = systemPrompt;
   const managedCustomPromptsDisabled = Boolean(managedPersona?.customPromptsDisabled);
-  const managedText = !managedSafeguardsEnabled && isManagedTextTarget(guildId);
+  const managedText = !managedSafeguardsEnabled && isManagedPromptTarget(guildId);
   const effectivePromptEnabled = managedCustomPromptsDisabled ? false : promptEnabled;
   const promptConfig = systemPromptManager.getEffectivePrompt(
     managedCustomPromptsDisabled ? null : dbPrompt,
@@ -391,7 +391,7 @@ async function collectStartupCustomPrompts(
 
     try {
       // Never send this guild's saved text in speculative startup requests.
-      if (isManagedTextTarget(guildId)) continue;
+      if (isManagedPromptTarget(guildId)) continue;
       const runtimeConfig = await adminDb.getServerRuntimeConfig(guildId);
       const promptConfig = systemPromptManager.getEffectivePrompt(
         runtimeConfig.systemPrompt.prompt,
@@ -477,7 +477,7 @@ export async function handleModalSubmit(
         });
         return;
       }
-      const lock = promptLock(guild.id, forVoice);
+      const lock = await promptLock(guild.id, forVoice);
       if (lock) {
         await interaction.editReply({ content: lock });
         return;
@@ -505,8 +505,14 @@ export async function handleModalSubmit(
       }
 
       const prompt = interaction.fields.getTextInputValue('prompt_input').trim();
-      const managedText = await usesManagedTextApproval(guild.id, forVoice);
-      const validation = systemPromptManager.validatePrompt(prompt, managedText);
+      const managedApproval = await usesManagedPromptApproval(guild.id, forVoice);
+      if (forVoice && resolveManagedGuildPersonaPolicy(guild.id) && !managedApproval) {
+        await interaction.editReply({
+          content: 'Server policy changed. Reopen the editor to retry.'
+        });
+        return;
+      }
+      const validation = systemPromptManager.validatePrompt(prompt, managedApproval);
       if (!validation.valid) {
         logger.warn('System prompt rejected by validation', {
           guildId: interaction.guildId,
@@ -526,7 +532,7 @@ export async function handleModalSubmit(
         );
       }
 
-      const customPromptGuardrails = managedText
+      const customPromptGuardrails = managedApproval
         ? null
         : await evaluateCustomPromptGuardrailsWithTrace({
             prompt: sanitizedPrompt,
@@ -560,7 +566,7 @@ export async function handleModalSubmit(
         await denyEdit();
         return;
       }
-      if (managedText && !(await usesManagedTextApproval(guild.id, forVoice))) {
+      if (managedApproval && !(await usesManagedPromptApproval(guild.id, forVoice))) {
         await interaction.editReply({
           content: 'Server policy changed. Reopen the editor to retry.'
         });
@@ -594,7 +600,7 @@ export async function handleModalSubmit(
 
       if (sanitizedPrompt) {
         await interaction.editReply({
-          content: `✅ ${typeLabel} system prompt saved! (${sanitizedPrompt.length} characters)\n\n${promptStatus(sanitizedPrompt, true, managedText)}`
+          content: `✅ ${typeLabel} system prompt saved! (${sanitizedPrompt.length} characters)\n\n${promptStatus(sanitizedPrompt, true, managedApproval)}`
         });
       } else {
         await interaction.editReply({

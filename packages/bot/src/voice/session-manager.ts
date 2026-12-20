@@ -280,6 +280,7 @@ export class VoiceSessionManager {
     options?: {
       voice?: string;
       instructions?: string;
+      managedVoicePrompt?: string;
       assistantSafetyPolicy?: 'standard' | 'contextual_banter';
       onAudioResponse?: (audio: Buffer) => void;
       maxDurationMs?: number;
@@ -334,6 +335,7 @@ export class VoiceSessionManager {
       guildId,
       voice: options?.voice || 'alloy',
       instructions: options?.instructions,
+      managedVoicePrompt: options?.managedVoicePrompt,
       assistantSafetyPolicy: options?.assistantSafetyPolicy,
       onAudioResponse:
         options?.onAudioResponse ||

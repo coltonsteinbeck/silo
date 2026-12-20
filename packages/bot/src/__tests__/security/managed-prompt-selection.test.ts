@@ -1,3 +1,4 @@
+import { RealtimeSession } from '../../voice/realtime-session';
 import { withGuardrailQuota } from '../../middleware/auxiliary-quota';
 import {
   resetGuardrailsRuntimeForTests,
@@ -78,11 +79,13 @@ test.each([true, false])(
   }
 );
 
-test('only the selected managed guild can save and use unlisted text while safeguards are off', async () => {
+test('only the designated managed guild can approve its selected prompts with safeguards off', async () => {
   const other = '2'.repeat(18);
   const oldGuardrails = process.env.OPENAI_GUARDRAILS_ENABLED;
   const oldKey = process.env.OPENAI_API_KEY;
   const previous = process.env.MANAGED_TEXT_PROMPT_GUILD_ID;
+  const previousVoice = process.env.MANAGED_VOICE_PROMPT_GUILD_ID;
+  delete process.env.MANAGED_VOICE_PROMPT_GUILD_ID;
   const hashes = process.env.SAFETY_ALLOWED_PROMPT_HASHES;
   let enabled: unknown = false;
   let locked = false;
@@ -153,12 +156,43 @@ test('only the selected managed guild can save and use unlisted text while safeg
     ).toBe(policy.promptWithoutContentSafeguards);
     await submit(guild, 'voice');
     expect(write).toHaveBeenCalledTimes(1);
+    process.env.MANAGED_VOICE_PROMPT_GUILD_ID = guild;
+    await submit(other, 'voice');
+    expect(write).toHaveBeenCalledTimes(1);
+    await submit(guild, 'voice');
+    expect(write).toHaveBeenLastCalledWith(
+      guild,
+      prompt,
+      expect.objectContaining({ enabled: true, forVoice: true })
+    );
+    const session = new RealtimeSession('offline', 'admin', {
+      guildId: guild,
+      managedVoicePrompt: prompt
+    });
+    const sent: string[] = [];
+    const transport = session as unknown as {
+      send: (value: { session: { instructions: string } }) => void;
+      refreshManagedInstructions: (protectedMode: boolean) => void;
+    };
+    transport.send = value => sent.push(value.session.instructions);
+    transport.refreshManagedInstructions(false);
+    transport.refreshManagedInstructions(true);
+    expect(sent[0]).toContain(prompt);
+    expect(sent[1]).toContain(policy.prompt);
+    expect(sent[1]).not.toContain(prompt);
+    expect(guard).not.toHaveBeenCalled();
+    write.mockClear();
+    for (enabled of [true, null, 'false', 'error']) {
+      await submit(guild, 'voice');
+      expect(write).not.toHaveBeenCalled();
+    }
+    enabled = false;
     reenableAfterRead = true;
     await submit(guild);
     expect(reply).toHaveBeenLastCalledWith(
       expect.objectContaining({ content: expect.stringContaining('Server policy changed') })
     );
-    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
     reenableAfterRead = false;
     enabled = false;
     await withGuardrailQuota(
@@ -170,7 +204,7 @@ test('only the selected managed guild can save and use unlisted text while safeg
         content: expect.stringContaining('safety systems are unavailable')
       })
     );
-    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
     expect((await resolve(other)).usedCustomPrompt).toBe(false);
     expect(guard).toHaveBeenCalled();
     delete process.env.MANAGED_TEXT_PROMPT_GUILD_ID;
@@ -182,7 +216,7 @@ test('only the selected managed guild can save and use unlisted text while safeg
     locked = true;
     await initializeManagedGuildPolicyRegistry(pool as never);
     await submit(guild);
-    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
     expect((await resolve(guild)).usedCustomPrompt).toBe(false);
   } finally {
     resetGuardrailsRuntimeForTests();
@@ -192,6 +226,8 @@ test('only the selected managed guild can save and use unlisted text while safeg
     else process.env.OPENAI_API_KEY = oldKey;
     if (previous === undefined) delete process.env.MANAGED_TEXT_PROMPT_GUILD_ID;
     else process.env.MANAGED_TEXT_PROMPT_GUILD_ID = previous;
+    if (previousVoice === undefined) delete process.env.MANAGED_VOICE_PROMPT_GUILD_ID;
+    else process.env.MANAGED_VOICE_PROMPT_GUILD_ID = previousVoice;
     if (hashes === undefined) delete process.env.SAFETY_ALLOWED_PROMPT_HASHES;
     else process.env.SAFETY_ALLOWED_PROMPT_HASHES = hashes;
   }

@@ -8,29 +8,33 @@ export function promptModalId(guildId: string, userId: string, voice: boolean) {
   return `system_prompt_modal_${voice ? 'voice' : 'text'}:${guildId}:${userId}`;
 }
 
-export function promptLock(guildId: string, voice: boolean) {
+export async function promptLock(guildId: string, voice: boolean) {
   const policy = resolveManagedGuildPersonaPolicy(guildId);
-  if (policy?.customPromptsDisabled || (voice && policy))
+  if (
+    policy?.customPromptsDisabled ||
+    (voice && policy && !(await usesManagedPromptApproval(guildId, true)))
+  )
     return 'Managed policy controls this prompt. Server overrides are unavailable.';
   return null;
 }
 
-export function isManagedTextTarget(guildId: string) {
+export function isManagedPromptTarget(guildId: string, voice = false) {
   return (
     guildId === process.env.MANAGED_TEXT_PROMPT_GUILD_ID &&
+    (!voice || guildId === process.env.MANAGED_VOICE_PROMPT_GUILD_ID) &&
     resolveManagedGuildPersonaPolicy(guildId)?.customPromptsDisabled === false
   );
 }
 
-export async function usesManagedTextApproval(guildId: string, voice: boolean) {
-  return !voice && isManagedTextTarget(guildId) && !(await areGuildSafeguardsEnabled(guildId));
+export async function usesManagedPromptApproval(guildId: string, voice: boolean) {
+  return isManagedPromptTarget(guildId, voice) && !(await areGuildSafeguardsEnabled(guildId));
 }
 
-export function promptStatus(prompt: string, enabled: boolean, managedText = false) {
+export function promptStatus(prompt: string, enabled: boolean, managedApproval = false) {
   if (!enabled) return 'Saved · Disabled';
-  const { sanitizedPrompt } = systemPromptManager.validatePrompt(prompt, managedText);
+  const { sanitizedPrompt } = systemPromptManager.validatePrompt(prompt, managedApproval);
   if (!sanitizedPrompt) return 'Saved · Inactive (validation failed)';
-  if (managedText) return 'Saved · Enabled by server policy';
+  if (managedApproval) return 'Saved · Enabled by server policy';
   try {
     const policy = resolvePromptPolicy({
       customPrompt: sanitizedPrompt,
