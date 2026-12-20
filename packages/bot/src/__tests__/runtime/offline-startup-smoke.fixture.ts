@@ -21,7 +21,9 @@ globalThis.fetch = (() => {
 }) as unknown as typeof fetch;
 
 const startupMembershipChange = process.argv[2];
+const customMode = startupMembershipChange === 'regression-managed-custom';
 const managedMode =
+  customMode ||
   startupMembershipChange === 'regression-managed-on' ||
   startupMembershipChange === 'regression-managed-off';
 const searchEnabled = startupMembershipChange === 'regression-search';
@@ -29,6 +31,7 @@ const editedHandoff = startupMembershipChange === 'regression-edited';
 const delivery = startupMembershipChange === 'regression-delivery';
 const syntheticManagedPolicy = {
   ...managedPolicyFixture,
+  customPromptsDisabled: !customMode,
   textModel: 'fixture-text',
   prompt: 'SYNTHETIC_MANAGED_ON',
   promptWithoutContentSafeguards: 'SYNTHETIC_MANAGED_OFF'
@@ -299,6 +302,25 @@ if (regression) {
         assert.equal(id, guildId);
         return { rateLimitExempt: searchEnabled, quotaExempt: searchEnabled };
       }
+      async setServerConfig(input: { guildId: string; autoThread: boolean }) {
+        assert.equal(input.guildId, guildId);
+        calls.push('auto-thread-set-' + input.autoThread);
+      }
+      async logAction(input: { guildId: string; action: string; userId: string }) {
+        assert.equal(input.guildId, guildId);
+        assert.equal(input.userId, syntheticDiscordId(5));
+        assert.equal(input.action, 'config_changed');
+        calls.push('config-audited');
+      }
+      async submitFeedback(input: { guildId: string; userId: string; content: string }) {
+        assert.equal(input.guildId, guildId);
+        assert.equal(input.userId, syntheticDiscordId(4));
+        calls.push('feedback-save');
+        if (input.content === 'synthetic failure')
+          throw new Error('fixture persistence unavailable');
+        assert.equal(input.content, 'synthetic recovery');
+        calls.push('feedback-saved');
+      }
       async getVoiceQuotaDatabaseId() {
         return 'fixture-database-identity';
       }
@@ -421,7 +443,7 @@ try {
     initializeGuildSafeguards(
       {
         query: async () => ({
-          rows: [{ enabled: startupMembershipChange === 'regression-managed-on' }]
+          rows: [{ enabled: startupMembershipChange !== 'regression-managed-off' }]
         })
       } as never,
       [guildId]

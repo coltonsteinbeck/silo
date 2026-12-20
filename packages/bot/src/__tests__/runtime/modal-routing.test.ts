@@ -78,7 +78,7 @@ test.each(['permission revoked', 'member left', 'runtime stopped'])(
     const reply = mock(async () => {});
     await handleModalSubmit(
       {
-        customId: 'system_prompt_modal_voice',
+        customId: 'system_prompt_modal_voice:guild-a:user-a',
         guild: { id: 'guild-a', members: { fetch: fetchMember, cache } },
         user: { id: 'user-a' },
         fields: { getTextInputValue: readPrompt },
@@ -168,4 +168,28 @@ test('does not send a false save failure if the success acknowledgment expires',
   expect(submitFeedback).toHaveBeenCalledTimes(1);
   expect(reply).not.toHaveBeenCalled();
   expect(editReply).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  'system_prompt_modal_text',
+  'system_prompt_modal_voice:guild-a:user-b',
+  'system_prompt_modal_text:guild-b:user-a'
+])('rejects unbound or mismatched form %s before reading input', async customId => {
+  const editReply = mock(async () => {});
+  const read = mock();
+  await handleModalSubmit(
+    {
+      customId,
+      guild: { id: 'guild-a' },
+      user: { id: 'user-a' },
+      fields: { getTextInputValue: read },
+      deferReply: async () => {},
+      editReply
+    } as never,
+    {} as never
+  );
+  expect(editReply).toHaveBeenCalledWith(
+    expect.objectContaining({ content: expect.stringContaining('Open a new form') })
+  );
+  expect(read).not.toHaveBeenCalled();
 });

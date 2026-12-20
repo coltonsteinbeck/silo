@@ -150,7 +150,7 @@ describe('DigestCommand', () => {
       expect(sent).not.toContain('untrusted-author-label');
     });
     test.each([false, null])(
-      'does not fetch channels the requester cannot read (%s)',
+      'does not fetch channels the requester cannot read (value) [case %#]',
       async access => {
         const generateText = mock(async () => ({
           content: 'Visible summary',

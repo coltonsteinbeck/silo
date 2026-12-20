@@ -1,6 +1,6 @@
 {
   "name": "silo",
-  "version": "2.1.3",
+  "version": "2.2.0",
   "packageManager": "bun@1.4.5",
   "private": true,
   "type": "module",

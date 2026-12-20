@@ -52,7 +52,7 @@ function peakPcm16(pcm: Buffer, channel = 0, channels = 1): number {
 }
 
 test.each([true, false])(
-  'joins inbound Discord Opus to guarded outbound Opus (approved %s)',
+  'joins inbound Discord Opus to guarded outbound Opus (approved value) [case %#]',
   async approved => {
     const signal = AbortSignal.timeout(3000);
     const provider = new EventEmitter();
@@ -420,7 +420,7 @@ describe('Realtime GA session', () => {
   });
 
   test.each([true, false])(
-    'first user speech interrupts an approved greeting only while it plays (%s)',
+    'first user speech interrupts an approved greeting only while it plays (value) [case %#]',
     async playing => {
       const { session, internal, sent, event } = setup();
       internal.requestResponse(true);
@@ -452,7 +452,7 @@ describe('Realtime GA session', () => {
   );
 
   test.each([false, true])(
-    'preserves a greeting input only after audio starts (%s)',
+    'preserves a greeting input only after audio starts (value) [case %#]',
     async played => {
       const { session, internal, sent, event } = setup();
       const stream = new PassThrough();

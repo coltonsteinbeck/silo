@@ -263,7 +263,7 @@ describe('VoiceSessionManager guild voice coordination', () => {
   });
 
   test.each([true, false])(
-    'a null bot channel waits for original-channel readiness during reconnect (%s)',
+    'a null bot channel waits for original-channel readiness during reconnect (value) [case %#]',
     async recovered => {
       const created = connection();
       const manager = new VoiceSessionManager(
