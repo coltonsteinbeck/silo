@@ -173,7 +173,7 @@ describe('VideoCommand', () => {
 
     await command.execute(interaction);
 
-    expect(logUrlSecurityEvent).toHaveBeenCalled();
+    expect(logUrlSecurityEvent).toHaveBeenCalledTimes(1);
     const calls = (logUrlSecurityEvent as any).mock.calls as any[];
     const event = calls[0]?.[0] as { action?: string; reason?: string };
     expect(event.action).toBe('blocked');

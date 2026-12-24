@@ -350,7 +350,7 @@ Migration safety rules:
 - **Advanced Memory**: User and server memory systems with search
 - **Image Generation**: gpt-image-2.5-flare with low/medium/high quality options
 - **Database Flexibility**: Works with any PostgreSQL (Supabase, Railway, local, etc.)
-- **Sharding**: Built-in Discord.js ShardingManager for multi-guild scaling
+- **Multiple servers**: Run one gateway process per Discord application. A single process serves multiple servers under one database lease.
 - **Role-Based Permissions**: Admin, moderator, trusted, member, restricted tiers
 - **Daily Quotas**: Per-user and per-guild usage limits with automatic daily reset
 - **Audit Logging**: Track all admin actions and moderation events
