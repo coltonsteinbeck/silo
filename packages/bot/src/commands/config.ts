@@ -273,6 +273,7 @@ export class ConfigCommand implements Command {
 
     const isAdmin = await this.permissions.isAdmin(guildId, requesterId, member).catch(() => null);
     if (isAdmin === null) {
+      logger.error('Config admin permission lookup failed', { subcommand });
       await respond('Could not verify permissions.');
       return;
     }

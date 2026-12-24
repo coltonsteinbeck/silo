@@ -4,7 +4,8 @@
  * Tests server configuration command with various subcommands.
  */
 
-import { describe, test, expect, mock, beforeEach } from 'bun:test';
+import { describe, test, expect, mock, beforeEach, spyOn } from 'bun:test';
+import { logger } from '@silo/core';
 import {
   createMockInteraction,
   createMockAdminAdapter,
@@ -96,6 +97,27 @@ describe('ConfigCommand', () => {
 
       const reply = interaction._getReplies()[0];
       expect(reply).toHaveProperty('content');
+    });
+
+    test('logs a failed admin lookup without exposing the error or saving settings', async () => {
+      const interaction = createMockInteraction({
+        options: { subcommand: 'auto-thread', enabled: true },
+        member: Object.create(GuildMember.prototype)
+      });
+      mockPermissions.isAdmin.mockRejectedValueOnce(new Error('private database details'));
+      const log = spyOn(logger, 'error').mockImplementation(() => {});
+      try {
+        await command.execute(interaction as never);
+        expect(log.mock.calls).toEqual([
+          ['Config admin permission lookup failed', { subcommand: 'auto-thread' }]
+        ]);
+        expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+        expect(interaction._getReplies()).toEqual([{ content: 'Could not verify permissions.' }]);
+        expect(mockAdminDb.setServerConfig).not.toHaveBeenCalled();
+        expect(mockAdminDb.logAction).not.toHaveBeenCalled();
+      } finally {
+        log.mockRestore();
+      }
     });
 
     describe('view subcommand', () => {
