@@ -1137,7 +1137,16 @@ test.skipIf(!databaseUrl)(
     const other = randomUUID();
     const admin = randomUUID();
     const memberId = randomUUID();
-    const change = async (actor: string, enabled: boolean, setting = 'auto-thread') => {
+    const confirmations = {
+      retention: '✅ Memory retention set to **14** days',
+      'rate-limit': '✅ Rate limit multiplier set to **2x**',
+      'alerts-channel': '✅ Alerts channel set to <#alerts>'
+    };
+    const change = async (
+      actor: string,
+      enabled: boolean,
+      setting?: keyof typeof confirmations
+    ) => {
       const pool = openPool();
       try {
         const db = new AdminAdapter(pool);
@@ -1152,7 +1161,7 @@ test.skipIf(!databaseUrl)(
           guildId,
           member,
           options: {
-            getSubcommand: () => setting,
+            getSubcommand: () => setting ?? 'auto-thread',
             getBoolean: () => enabled,
             getInteger: () => (enabled ? 14 : 7),
             getNumber: () => (enabled ? 2 : 1),
@@ -1166,9 +1175,11 @@ test.skipIf(!databaseUrl)(
         expect(editReply).toHaveBeenCalledTimes(1);
         expect(editReply).toHaveBeenCalledWith({
           content:
-            actor === admin
-              ? expect.stringContaining('✅')
-              : 'You need admin permissions to use this command.'
+            actor !== admin
+              ? 'You need admin permissions to use this command.'
+              : setting
+                ? confirmations[setting]
+                : `✅ Automatic threads ${enabled ? 'enabled' : 'disabled'}`
         });
       } finally {
         await pool.end();
@@ -1196,7 +1207,7 @@ test.skipIf(!databaseUrl)(
         "INSERT INTO guild_registry (guild_id, guild_name, owner_id) VALUES ($1, 'fixture', $2)",
         [guildId, admin]
       );
-      for (const setting of ['retention', 'rate-limit', 'alerts-channel']) {
+      for (const setting of ['retention', 'rate-limit', 'alerts-channel'] as const) {
         await change(admin, true, setting);
         await change(memberId, false, setting);
       }
