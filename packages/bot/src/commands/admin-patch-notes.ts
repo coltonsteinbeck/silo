@@ -1,9 +1,4 @@
-import {
-  ChannelType,
-  ChatInputCommandInteraction,
-  MessageFlags,
-  PermissionFlagsBits
-} from 'discord.js';
+import { ChannelType, ChatInputCommandInteraction, PermissionFlagsBits } from 'discord.js';
 import { logger } from '@silo/core';
 import { AdminAdapter } from '../database/admin-adapter';
 import { PatchNotesService } from '../services/patch-notes';
@@ -13,7 +8,6 @@ export async function handleAdminPatchNotes(
   interaction: ChatInputCommandInteraction,
   db: AdminAdapter
 ): Promise<void> {
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   const guildId = interaction.guildId!;
   const subcommand = interaction.options.getSubcommand();
   try {

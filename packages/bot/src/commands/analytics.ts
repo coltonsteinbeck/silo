@@ -58,15 +58,18 @@ export class AnalyticsCommand implements Command {
       return;
     }
 
+    // Role lookup hits the database. Acknowledge first so a slow query cannot
+    // outlast Discord's first-response window.
+    await interaction.deferReply({ ephemeral: true });
+
     const canModerate = await this.permissions.canModerate(
       interaction.guildId,
       interaction.user.id,
       member
     );
     if (!canModerate) {
-      await interaction.reply({
-        content: 'You need moderator permissions to view analytics.',
-        ephemeral: true
+      await interaction.editReply({
+        content: 'You need moderator permissions to view analytics.'
       });
       return;
     }
@@ -79,8 +82,6 @@ export class AnalyticsCommand implements Command {
     }
 
     try {
-      await interaction.deferReply({ ephemeral: true });
-
       const period = interaction.options.getString('period') || '7d';
       const days = period === '1d' ? 1 : period === '7d' ? 7 : 30;
       const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
@@ -235,22 +236,14 @@ export class AnalyticsCommand implements Command {
       });
     } catch (error) {
       logger.error('Error in analytics command:', error);
-      const reply = {
-        content: 'An error occurred while loading analytics.',
-        ephemeral: true
-      };
-      if (interaction.deferred) {
-        await interaction.editReply(reply);
-      } else {
-        await interaction.reply(reply);
-      }
+      await interaction.editReply({
+        content: 'An error occurred while loading analytics.'
+      });
     }
   }
 
   private async handleQuotasAnalytics(interaction: ChatInputCommandInteraction): Promise<void> {
     try {
-      await interaction.deferReply({ ephemeral: true });
-
       const guildId = interaction.guildId!;
 
       // Get current usage and limits
@@ -329,15 +322,9 @@ export class AnalyticsCommand implements Command {
       });
     } catch (error) {
       logger.error('Error in quotas analytics:', error);
-      const reply = {
-        content: 'An error occurred while loading quota information.',
-        ephemeral: true
-      };
-      if (interaction.deferred) {
-        await interaction.editReply(reply);
-      } else {
-        await interaction.reply(reply);
-      }
+      await interaction.editReply({
+        content: 'An error occurred while loading quota information.'
+      });
     }
   }
 }

@@ -116,15 +116,18 @@ export class AdminCommand implements Command {
       return;
     }
 
+    // Role lookup hits the database. Acknowledge first so a slow query cannot
+    // outlast Discord's first-response window.
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
     const isAdmin = await this.permissions.isAdmin(
       interaction.guildId,
       interaction.user.id,
       member
     );
     if (!isAdmin) {
-      await interaction.reply({
-        content: 'You need admin permissions to use this command.',
-        flags: MessageFlags.Ephemeral
+      await interaction.editReply({
+        content: 'You need admin permissions to use this command.'
       });
       return;
     }
@@ -154,23 +157,15 @@ export class AdminCommand implements Command {
           await this.handleQuotaOverride(interaction);
           break;
         default:
-          await interaction.reply({
-            content: 'Unknown subcommand.',
-            flags: MessageFlags.Ephemeral
+          await interaction.editReply({
+            content: 'Unknown subcommand.'
           });
       }
     } catch (error) {
       logger.error('Error in admin command:', error);
-      if (interaction.deferred) {
-        await interaction.editReply({
-          content: 'An error occurred while executing the command.'
-        });
-      } else {
-        await interaction.reply({
-          content: 'An error occurred while executing the command.',
-          flags: MessageFlags.Ephemeral
-        });
-      }
+      await interaction.editReply({
+        content: 'An error occurred while executing the command.'
+      });
     }
   }
 
@@ -178,8 +173,6 @@ export class AdminCommand implements Command {
     interaction: ChatInputCommandInteraction,
     _member: GuildMember
   ): Promise<void> {
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
     // Get server configuration
     const config = await this.adminDb.getServerConfig(interaction.guildId!);
 
@@ -252,8 +245,6 @@ export class AdminCommand implements Command {
     interaction: ChatInputCommandInteraction,
     member: GuildMember
   ): Promise<void> {
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
     const targetUser = interaction.options.getUser('user') || interaction.user;
     const guildId = interaction.guildId!;
 
@@ -368,8 +359,6 @@ export class AdminCommand implements Command {
   }
 
   private async handleQuotaStats(interaction: ChatInputCommandInteraction): Promise<void> {
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
     const guildId = interaction.guildId!;
 
     // Get guild quota stats
@@ -422,8 +411,6 @@ export class AdminCommand implements Command {
   }
 
   private async handleQuotaHistory(interaction: ChatInputCommandInteraction): Promise<void> {
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
     const targetUser = interaction.options.getUser('user') || interaction.user;
     const guildId = interaction.guildId!;
 
@@ -477,8 +464,6 @@ export class AdminCommand implements Command {
   }
 
   private async handleQuotaOverride(interaction: ChatInputCommandInteraction): Promise<void> {
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
     const guildId = interaction.guildId!;
     const adminUserId = interaction.user.id;
     const targetUser = interaction.options.getUser('user');

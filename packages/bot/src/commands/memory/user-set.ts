@@ -4,23 +4,10 @@ import { ChatInputCommandInteraction, MessageFlags, SlashCommandBuilder } from '
 import { Command } from '../types';
 import { DatabaseAdapter, UserMemory, logger } from '@silo/core';
 import { ProviderRegistry } from '../../providers/registry';
-import {
-  detectDeterministicIllicitContent,
-  hasUnsafeSexualContext,
-  hasPromptInjectionPattern
-} from '../../security/content-sanitizer';
+import { checkMemoryInput, memoryChecks } from './input';
 import { sentimentClassifier, shouldApplySentiment } from '../../security/sentiment-classifier';
-import {
-  summarizeTextForTrace,
-  withLangfuseGuardrail,
-  withLangfuseSpan
-} from '../../telemetry/langfuse-client';
+import { summarizeTextForTrace, withLangfuseSpan } from '../../telemetry/langfuse-client';
 import { buildLangfuseTraceMetadata } from '../../telemetry/langfuse-metadata';
-
-function extractLoreEntities(content: string): string[] {
-  const matches = content.match(/\b[A-Z][A-Za-z0-9_-]{2,}\b/g) || [];
-  return [...new Set(matches.map(entity => entity.toLowerCase()))].slice(0, 12);
-}
 
 const USER_CONTEXT_TRUST: Record<UserMemory['contextType'], number> = {
   conversation: 0.58,
@@ -46,10 +33,7 @@ function resolveUserConflictKey(
 }
 
 export const userMemorySetInternals = {
-  hasPromptInjectionPattern,
-  detectDeterministicIllicitContent,
-  hasUnsafeSexualContext,
-  extractLoreEntities,
+  ...memoryChecks,
   USER_CONTEXT_TRUST,
   resolveUserConflictKey
 };
@@ -108,81 +92,12 @@ export class UserMemorySetCommand implements Command {
       commandName: 'user-memory-set'
     });
 
-    const guardrailDecision = await withLangfuseGuardrail(
-      {
-        name: 'user-memory-set.input-guardrail',
-        input: {
-          scope: 'user',
-          contextType,
-          expiresInHours: expiresInHours ?? undefined,
-          contentPreview: summarizeTextForTrace(content)
-        },
-        metadata: {
-          ...traceMetadata,
-          memoryScope: 'user'
-        }
-      },
-      async guardrail => {
-        if (userMemorySetInternals.hasPromptInjectionPattern(content)) {
-          guardrail?.update({
-            output: {
-              allowed: false,
-              action: 'blocked',
-              reason: 'prompt_injection'
-            }
-          });
-          return {
-            allowed: false,
-            reply:
-              'Memory looks like instruction override text. Please store factual context instead of control instructions.'
-          };
-        }
-
-        const deterministicViolations =
-          userMemorySetInternals.detectDeterministicIllicitContent(content);
-        if (deterministicViolations.length > 0) {
-          guardrail?.update({
-            output: {
-              allowed: false,
-              action: 'blocked',
-              reason: 'deterministic_illicit_content',
-              categories: deterministicViolations
-            }
-          });
-          return {
-            allowed: false,
-            reply:
-              'Memory was rejected by safety policy. Please remove unsafe content and try again.'
-          };
-        }
-
-        if (userMemorySetInternals.hasUnsafeSexualContext(content)) {
-          guardrail?.update({
-            output: {
-              allowed: false,
-              action: 'blocked',
-              reason: 'unsafe_sexual_content'
-            }
-          });
-          return {
-            allowed: false,
-            reply:
-              'Memory was rejected by safety policy. Please remove unsafe sexual content and try again.'
-          };
-        }
-
-        guardrail?.update({
-          output: {
-            allowed: true,
-            action: 'allowed'
-          }
-        });
-        return {
-          allowed: true,
-          reply: ''
-        };
-      }
-    );
+    const guardrailDecision = await checkMemoryInput('user', userMemorySetInternals, {
+      content,
+      contextType,
+      expiresInHours,
+      traceMetadata
+    });
 
     if (!guardrailDecision.allowed) {
       await interaction.editReply(guardrailDecision.reply);

@@ -26,7 +26,12 @@ import {
   resolveActiveOpenAIImageModel
 } from '@silo/core';
 import { Command } from './types';
-import { executeCommandMedia, MediaQuotaDeniedError } from './media-execution';
+import {
+  executeCommandMedia,
+  MediaQuotaDeniedError,
+  screenMediaReference,
+  type MediaUrlSecurityOptions
+} from './media-execution';
 import {
   ImageModelRejectedBeforeGenerationError,
   ImageModerationDeniedError,
@@ -34,8 +39,6 @@ import {
 } from '../providers/image-rejection';
 import { ProviderRegistry } from '../providers/registry';
 import { ImageQuotaSettlementPendingError, QuotaMiddleware } from '../middleware/quota';
-import { AdminAdapter } from '../database/admin-adapter';
-import { screenExternalUrl, type UrlPolicyOptions } from '../services/url-context';
 import {
   moderateCommandPrompt,
   type PromptModerationGuard
@@ -95,11 +98,6 @@ interface DrawGeneration {
   files: AttachmentBuilder[];
   uploaded: boolean;
   failureReason?: string;
-}
-
-interface DrawUrlSecurityOptions {
-  policy?: UrlPolicyOptions;
-  adminDb?: AdminAdapter;
 }
 
 interface DrawTraceContext {
@@ -189,36 +187,10 @@ export class DrawCommand implements Command {
   constructor(
     private registry: ProviderRegistry,
     private quotaMiddleware?: QuotaMiddleware,
-    private urlSecurity?: DrawUrlSecurityOptions,
+    private urlSecurity?: MediaUrlSecurityOptions,
     private promptGuard: PromptModerationGuard = moderateCommandPrompt,
     private shutdownSignal?: AbortSignal
   ) {}
-
-  private async logUrlScreening(
-    interaction: ChatInputCommandInteraction,
-    payload: {
-      url: string;
-      domain: string;
-      action: 'allowed' | 'blocked' | 'skipped';
-      reason: string;
-      metadata?: Record<string, unknown>;
-    }
-  ): Promise<void> {
-    if (!this.urlSecurity?.adminDb || !interaction.guildId) {
-      return;
-    }
-
-    await this.urlSecurity.adminDb.logUrlSecurityEvent({
-      guildId: interaction.guildId,
-      userId: interaction.user.id,
-      channelId: interaction.channelId,
-      url: payload.url,
-      domain: payload.domain,
-      action: payload.action,
-      reason: payload.reason,
-      metadata: payload.metadata
-    });
-  }
 
   private cleanupSessions(): void {
     const cutoff = Date.now() - DRAW_SESSION_TTL_MS;
@@ -357,16 +329,7 @@ export class DrawCommand implements Command {
     }
 
     for (const ref of references) {
-      const screening = await screenExternalUrl(ref, {
-        policy: this.urlSecurity?.policy
-      });
-
-      await this.logUrlScreening(interaction, {
-        url: ref,
-        domain: screening.domain,
-        action: screening.allowed ? 'allowed' : 'blocked',
-        reason: screening.reason
-      });
+      const screening = await screenMediaReference(interaction, ref, this.urlSecurity);
 
       if (!screening.allowed) {
         return {
@@ -570,7 +533,8 @@ export class DrawCommand implements Command {
     if (!model) {
       await interaction.reply({
         content: 'This image model is no longer available. Choose a current model from /draw.',
-        ephemeral: true
+        ephemeral: true,
+        allowedMentions: { parse: [] }
       });
       return;
     }
@@ -579,7 +543,8 @@ export class DrawCommand implements Command {
       await interaction.reply({
         content:
           'The selected image provider is unavailable. Choose a configured model from /draw.',
-        ephemeral: true
+        ephemeral: true,
+        allowedMentions: { parse: [] }
       });
       return;
     }
@@ -593,7 +558,8 @@ export class DrawCommand implements Command {
       await interaction.reply({
         content:
           'Those image options are not supported by the selected model. Remove them and try again.',
-        ephemeral: true
+        ephemeral: true,
+        allowedMentions: { parse: [] }
       });
       return;
     }
@@ -619,7 +585,8 @@ export class DrawCommand implements Command {
       if (signal.aborted) {
         if (!this.shutdownSignal?.aborted)
           await interaction.editReply({
-            content: 'Image generation timed out. Please try again in a moment.'
+            content: 'Image generation timed out. Please try again in a moment.',
+            allowedMentions: { parse: [] }
           });
         return;
       }
@@ -629,7 +596,8 @@ export class DrawCommand implements Command {
         error
       });
       await interaction.editReply({
-        content: '⚠️ Prompt validation is temporarily unavailable. Please try again in a moment.'
+        content: '⚠️ Prompt validation is temporarily unavailable. Please try again in a moment.',
+        allowedMentions: { parse: [] }
       });
       return;
     }
@@ -637,13 +605,15 @@ export class DrawCommand implements Command {
     if (signal.aborted) {
       if (!this.shutdownSignal?.aborted)
         await interaction.editReply({
-          content: 'Image generation timed out. Please try again in a moment.'
+          content: 'Image generation timed out. Please try again in a moment.',
+          allowedMentions: { parse: [] }
         });
       return;
     }
     if (!promptDecision.allowed) {
       await interaction.editReply({
-        content: promptDecision.userMessage || '⚠️ Prompt blocked by content policy.'
+        content: promptDecision.userMessage || '⚠️ Prompt blocked by content policy.',
+        allowedMentions: { parse: [] }
       });
       return;
     }
@@ -654,13 +624,15 @@ export class DrawCommand implements Command {
     if (signal.aborted) {
       if (!this.shutdownSignal?.aborted)
         await interaction.editReply({
-          content: 'Image generation timed out. Please try again in a moment.'
+          content: 'Image generation timed out. Please try again in a moment.',
+          allowedMentions: { parse: [] }
         });
       return;
     }
     if (!referenceValidation.valid) {
       await interaction.editReply({
-        content: `Unable to process references: ${referenceValidation.reason}`
+        content: `Unable to process references: ${referenceValidation.reason}`,
+        allowedMentions: { parse: [] }
       });
       return;
     }
@@ -699,7 +671,8 @@ export class DrawCommand implements Command {
         });
         await interaction.editReply({
           content:
-            generation.content || 'Could not upload image inline. Please try again in a moment.'
+            generation.content || 'Could not upload image inline. Please try again in a moment.',
+          allowedMentions: { parse: [] }
         });
         return;
       }
@@ -708,7 +681,8 @@ export class DrawCommand implements Command {
         content: generation.content,
         embeds: [],
         files: generation.files,
-        components: [controls]
+        components: [controls],
+        allowedMentions: { parse: [] }
       });
 
       this.sessions.set(sessionId, {
@@ -732,7 +706,8 @@ export class DrawCommand implements Command {
       ) {
         if (!this.shutdownSignal?.aborted)
           await interaction.editReply({
-            content: 'Image generation timed out. Please try again in a moment.'
+            content: 'Image generation timed out. Please try again in a moment.',
+            allowedMentions: { parse: [] }
           });
         return;
       }
@@ -742,9 +717,10 @@ export class DrawCommand implements Command {
         model,
         errorType: error instanceof Error ? error.name : 'unknown'
       });
-      await interaction.editReply(
-        `Error generating image: ${this.formatImageError(error, 'generation')}`
-      );
+      await interaction.editReply({
+        content: `Error generating image: ${this.formatImageError(error, 'generation')}`,
+        allowedMentions: { parse: [] }
+      });
     }
   }
 
@@ -759,7 +735,11 @@ export class DrawCommand implements Command {
 
     const [actionPart, sessionId] = interaction.customId.split(':');
     if (!actionPart || !sessionId) {
-      await interaction.reply({ content: 'Invalid draw action.', ephemeral: true });
+      await interaction.reply({
+        content: 'Invalid draw action.',
+        ephemeral: true,
+        allowedMentions: { parse: [] }
+      });
       return true;
     }
 
@@ -767,7 +747,8 @@ export class DrawCommand implements Command {
     if (!session) {
       await interaction.reply({
         content: 'This draw session has expired. Run /draw again.',
-        ephemeral: true
+        ephemeral: true,
+        allowedMentions: { parse: [] }
       });
       return true;
     }
@@ -775,7 +756,8 @@ export class DrawCommand implements Command {
     if (session.userId !== interaction.user.id) {
       await interaction.reply({
         content: 'Only the original requester can use these controls.',
-        ephemeral: true
+        ephemeral: true,
+        allowedMentions: { parse: [] }
       });
       return true;
     }
@@ -797,7 +779,11 @@ export class DrawCommand implements Command {
     }
 
     if (actionPart !== 'draw_regen') {
-      await interaction.reply({ content: 'Unknown draw action.', ephemeral: true });
+      await interaction.reply({
+        content: 'Unknown draw action.',
+        ephemeral: true,
+        allowedMentions: { parse: [] }
+      });
       return true;
     }
 
@@ -817,7 +803,8 @@ export class DrawCommand implements Command {
       if (!promptDecision.allowed) {
         await interaction.followUp({
           content: promptDecision.userMessage || '⚠️ Prompt blocked by content policy.',
-          ephemeral: true
+          ephemeral: true,
+          allowedMentions: { parse: [] }
         });
         return true;
       }
@@ -853,7 +840,8 @@ export class DrawCommand implements Command {
         await interaction.followUp({
           content:
             generation.content || 'Could not upload image inline. Please try again in a moment.',
-          ephemeral: true
+          ephemeral: true,
+          allowedMentions: { parse: [] }
         });
         return true;
       }
@@ -862,7 +850,8 @@ export class DrawCommand implements Command {
         content: generation.content ?? null,
         embeds: [],
         files: generation.files,
-        components: [this.createControls(session.id)]
+        components: [this.createControls(session.id)],
+        allowedMentions: { parse: [] }
       });
 
       session.createdAt = Date.now();
@@ -876,7 +865,8 @@ export class DrawCommand implements Command {
         if (!this.shutdownSignal?.aborted)
           await interaction.followUp({
             content: 'Image regeneration timed out. Please try again in a moment.',
-            ephemeral: true
+            ephemeral: true,
+            allowedMentions: { parse: [] }
           });
         return true;
       }
@@ -888,7 +878,8 @@ export class DrawCommand implements Command {
       });
       await interaction.followUp({
         content: `Regeneration failed: ${this.formatImageError(error, 'regeneration')}`,
-        ephemeral: true
+        ephemeral: true,
+        allowedMentions: { parse: [] }
       });
     }
 
@@ -906,7 +897,11 @@ export class DrawCommand implements Command {
 
     const [, sessionId] = interaction.customId.split(':');
     if (!sessionId) {
-      await interaction.reply({ content: 'Invalid draw edit request.', ephemeral: true });
+      await interaction.reply({
+        content: 'Invalid draw edit request.',
+        ephemeral: true,
+        allowedMentions: { parse: [] }
+      });
       return true;
     }
 
@@ -914,7 +909,8 @@ export class DrawCommand implements Command {
     if (!session) {
       await interaction.reply({
         content: 'This draw session has expired. Run /draw again.',
-        ephemeral: true
+        ephemeral: true,
+        allowedMentions: { parse: [] }
       });
       return true;
     }
@@ -922,14 +918,19 @@ export class DrawCommand implements Command {
     if (session.userId !== interaction.user.id) {
       await interaction.reply({
         content: 'Only the original requester can edit this image.',
-        ephemeral: true
+        ephemeral: true,
+        allowedMentions: { parse: [] }
       });
       return true;
     }
 
     const updatedPrompt = interaction.fields.getTextInputValue('draw_prompt').trim();
     if (!updatedPrompt) {
-      await interaction.reply({ content: 'Prompt cannot be empty.', ephemeral: true });
+      await interaction.reply({
+        content: 'Prompt cannot be empty.',
+        ephemeral: true,
+        allowedMentions: { parse: [] }
+      });
       return true;
     }
 
@@ -947,7 +948,8 @@ export class DrawCommand implements Command {
       signal.throwIfAborted();
       if (!promptDecision.allowed) {
         await interaction.editReply({
-          content: promptDecision.userMessage || '⚠️ Prompt blocked by content policy.'
+          content: promptDecision.userMessage || '⚠️ Prompt blocked by content policy.',
+          allowedMentions: { parse: [] }
         });
         return true;
       }
@@ -982,7 +984,8 @@ export class DrawCommand implements Command {
         });
         await interaction.editReply({
           content:
-            generation.content || 'Could not upload image inline. Please try again in a moment.'
+            generation.content || 'Could not upload image inline. Please try again in a moment.',
+          allowedMentions: { parse: [] }
         });
         return true;
       }
@@ -996,7 +999,8 @@ export class DrawCommand implements Command {
             content: generation.content ?? null,
             embeds: [],
             files: generation.files,
-            components: [this.createControls(session.id)]
+            components: [this.createControls(session.id)],
+            allowedMentions: { parse: [] }
           });
         } catch (error) {
           signal.throwIfAborted();
@@ -1015,7 +1019,10 @@ export class DrawCommand implements Command {
       session.prompt = promptDecision.processedPrompt;
       session.createdAt = Date.now();
       this.sessions.set(session.id, session);
-      await interaction.editReply({ content: 'Image updated successfully.' });
+      await interaction.editReply({
+        content: 'Image updated successfully.',
+        allowedMentions: { parse: [] }
+      });
     } catch (error) {
       if (
         signal.aborted &&
@@ -1023,7 +1030,8 @@ export class DrawCommand implements Command {
       ) {
         if (!this.shutdownSignal?.aborted)
           await interaction.editReply({
-            content: 'Image edit timed out. Please try again in a moment.'
+            content: 'Image edit timed out. Please try again in a moment.',
+            allowedMentions: { parse: [] }
           });
         return true;
       }
@@ -1034,7 +1042,8 @@ export class DrawCommand implements Command {
         errorType: error instanceof Error ? error.name : 'unknown'
       });
       await interaction.editReply({
-        content: `Image edit failed: ${this.formatImageError(error, 'edit')}`
+        content: `Image edit failed: ${this.formatImageError(error, 'edit')}`,
+        allowedMentions: { parse: [] }
       });
     }
 

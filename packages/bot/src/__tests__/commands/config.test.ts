@@ -4,7 +4,8 @@
  * Tests server configuration command with various subcommands.
  */
 
-import { describe, test, expect, mock, beforeEach } from 'bun:test';
+import { describe, test, expect, mock, beforeEach, spyOn } from 'bun:test';
+import { logger } from '@silo/core';
 import {
   createMockInteraction,
   createMockAdminAdapter,
@@ -98,6 +99,27 @@ describe('ConfigCommand', () => {
       expect(reply).toHaveProperty('content');
     });
 
+    test('logs a failed admin lookup without exposing the error or saving settings', async () => {
+      const interaction = createMockInteraction({
+        options: { subcommand: 'auto-thread', enabled: true },
+        member: Object.create(GuildMember.prototype)
+      });
+      mockPermissions.isAdmin.mockRejectedValueOnce(new Error('private database details'));
+      const log = spyOn(logger, 'error').mockImplementation(() => {});
+      try {
+        await command.execute(interaction as never);
+        expect(log.mock.calls).toEqual([
+          ['Config admin permission lookup failed', { subcommand: 'auto-thread' }]
+        ]);
+        expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+        expect(interaction._getReplies()).toEqual([{ content: 'Could not verify permissions.' }]);
+        expect(mockAdminDb.setServerConfig).not.toHaveBeenCalled();
+        expect(mockAdminDb.logAction).not.toHaveBeenCalled();
+      } finally {
+        log.mockRestore();
+      }
+    });
+
     describe('view subcommand', () => {
       test('acknowledges privately before a delayed permission denial', async () => {
         const permission = Promise.withResolvers<boolean>();
@@ -188,8 +210,7 @@ describe('ConfigCommand', () => {
         expect(mockAdminDb.logAction).not.toHaveBeenCalled();
         expect(interaction._getReplies()).toEqual([
           {
-            content: 'Answer routing is automatic. This setting is no longer available.',
-            ephemeral: true
+            content: 'Answer routing is automatic. This setting is no longer available.'
           }
         ]);
         expect(
@@ -200,52 +221,57 @@ describe('ConfigCommand', () => {
       });
     });
 
-    describe('auto-thread subcommand', () => {
-      test('responds when executed', async () => {
-        const interaction = createMockInteraction({
-          options: {
-            subcommand: 'auto-thread',
-            enabled: true
+    describe.each([
+      ['auto-thread', { enabled: true }, { autoThread: true }],
+      ['retention', { days: 14 }, { memoryRetentionDays: 14 }],
+      ['rate-limit', { multiplier: 2 }, { rateLimitMultiplier: 2 }],
+      ['alerts-channel', { channel: { id: 'alerts' } }, null]
+    ] as const)('%s', (subcommand, options, stored) => {
+      test.each([true, false])(
+        'acknowledges before slow permissions and storage (allowed=%j)',
+        async allowed => {
+          const interaction = createMockInteraction({
+            options: { subcommand, ...options },
+            member: Object.create(GuildMember.prototype)
+          });
+          const permission = Promise.withResolvers<boolean>();
+          const audit = Promise.withResolvers<void>();
+          mockPermissions.isAdmin = mock(() => permission.promise);
+          mockAdminDb.logAction = mock(() => audit.promise);
+          const done = command.execute(interaction as never);
+          await Bun.sleep(0);
+          expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+          expect(mockPermissions.isAdmin).toHaveBeenCalledTimes(1);
+          expect(mockAdminDb.setServerConfig).not.toHaveBeenCalled();
+          expect(mockAdminDb.setAlertsChannel).not.toHaveBeenCalled();
+          permission.resolve(allowed);
+          await Bun.sleep(0);
+          if (allowed) {
+            expect(mockAdminDb.logAction).toHaveBeenCalledTimes(1);
+            expect(interaction.editReply).not.toHaveBeenCalled();
+            if (stored) {
+              expect(await mockAdminDb.getServerConfig(interaction.guildId!)).toMatchObject(stored);
+            } else {
+              expect(mockAdminDb.setAlertsChannel).toHaveBeenCalledWith(
+                interaction.guildId,
+                'alerts'
+              );
+            }
+          } else {
+            expect(mockAdminDb.setServerConfig).not.toHaveBeenCalled();
+            expect(mockAdminDb.setAlertsChannel).not.toHaveBeenCalled();
+            expect(mockAdminDb.logAction).not.toHaveBeenCalled();
           }
-        });
-
-        await command.execute(interaction as any);
-
-        // Command should produce a response
-        expect(interaction._getReplies().length).toBeGreaterThanOrEqual(0);
-      });
-    });
-
-    describe('retention subcommand', () => {
-      test('responds when executed', async () => {
-        const interaction = createMockInteraction({
-          options: {
-            subcommand: 'retention',
-            days: 90
-          }
-        });
-
-        await command.execute(interaction as any);
-
-        // Command should produce a response
-        expect(interaction._getReplies().length).toBeGreaterThanOrEqual(0);
-      });
-    });
-
-    describe('rate-limit subcommand', () => {
-      test('responds when executed', async () => {
-        const interaction = createMockInteraction({
-          options: {
-            subcommand: 'rate-limit',
-            multiplier: 2.0
-          }
-        });
-
-        await command.execute(interaction as any);
-
-        // Command should produce a response
-        expect(interaction._getReplies().length).toBeGreaterThanOrEqual(0);
-      });
+          audit.resolve();
+          await done;
+          expect(interaction.deferReply).toHaveBeenCalledTimes(1);
+          expect(interaction.editReply).toHaveBeenCalledTimes(1);
+          expect(interaction.reply).not.toHaveBeenCalled();
+          expect(interaction.editReply).toHaveBeenCalledWith({
+            content: expect.stringContaining(allowed ? '✅' : 'admin permissions')
+          });
+        }
+      );
     });
 
     describe('system-prompt subcommand', () => {

@@ -257,12 +257,8 @@ export class ConfigCommand implements Command {
     const editingPrompt = promptAction === 'edit';
     if (editingPrompt)
       return this.openPromptEditor(interaction, interaction.options.getString('type') === 'voice');
-    const deferred = subcommand === 'view' || Boolean(promptAction);
-    if (deferred) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    const respond = (content: string) =>
-      deferred
-        ? interaction.editReply({ content })
-        : interaction.reply({ content, ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const respond = (content: string) => interaction.editReply({ content });
 
     const guild = interaction.guild;
     const guildId = interaction.guildId;
@@ -275,7 +271,12 @@ export class ConfigCommand implements Command {
       return;
     }
 
-    const isAdmin = await this.permissions.isAdmin(guildId, requesterId, member);
+    const isAdmin = await this.permissions.isAdmin(guildId, requesterId, member).catch(() => null);
+    if (isAdmin === null) {
+      logger.error('Config admin permission lookup failed', { subcommand });
+      await respond('Could not verify permissions.');
+      return;
+    }
     if (!isAdmin) {
       await respond('You need admin permissions to use this command.');
       return;
@@ -284,10 +285,7 @@ export class ConfigCommand implements Command {
     try {
       switch (subcommand) {
         case 'provider': {
-          await interaction.reply({
-            content: 'Answer routing is automatic. This setting is no longer available.',
-            ephemeral: true
-          });
+          await respond('Answer routing is automatic. This setting is no longer available.');
           break;
         }
 
@@ -305,10 +303,7 @@ export class ConfigCommand implements Command {
             details: { setting: 'auto-thread', value: enabled }
           });
 
-          await interaction.reply({
-            content: `✅ Automatic threads ${enabled ? 'enabled' : 'disabled'}`,
-            ephemeral: true
-          });
+          await respond(`✅ Automatic threads ${enabled ? 'enabled' : 'disabled'}`);
           break;
         }
 
@@ -326,10 +321,7 @@ export class ConfigCommand implements Command {
             details: { setting: 'retention', value: days }
           });
 
-          await interaction.reply({
-            content: `✅ Memory retention set to **${days}** days`,
-            ephemeral: true
-          });
+          await respond(`✅ Memory retention set to **${days}** days`);
           break;
         }
 
@@ -347,10 +339,7 @@ export class ConfigCommand implements Command {
             details: { setting: 'rate-limit', value: multiplier }
           });
 
-          await interaction.reply({
-            content: `✅ Rate limit multiplier set to **${multiplier}x**`,
-            ephemeral: true
-          });
+          await respond(`✅ Rate limit multiplier set to **${multiplier}x**`);
           break;
         }
 
@@ -369,10 +358,7 @@ export class ConfigCommand implements Command {
           });
 
           const channelMention = channelId ? `<#${channelId}>` : 'system channel';
-          await interaction.reply({
-            content: `✅ Alerts channel set to ${channelMention}`,
-            ephemeral: true
-          });
+          await respond(`✅ Alerts channel set to ${channelMention}`);
           break;
         }
 
@@ -520,10 +506,7 @@ export class ConfigCommand implements Command {
         }
 
         default:
-          await interaction.reply({
-            content: 'Unknown subcommand.',
-            ephemeral: true
-          });
+          await respond('Unknown subcommand.');
       }
     } catch (error) {
       logger.error('Error in config command:', error);

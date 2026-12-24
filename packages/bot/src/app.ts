@@ -211,39 +211,13 @@ import {
   saveCommunitySourceCommand
 } from './services/community-memory-discord';
 
+import { promptFallbackState, type PromptFallbackNoticeReason } from './runtime/prompt-fallback';
+
 const MAX_STARTUP_CUSTOM_PROMPT_WARMUPS = 10;
-const PROMPT_FALLBACK_NOTICE_COOLDOWN_MS = 30 * 60 * 1000;
 const PROMPT_CONTEXT_MAX_TURNS = 5;
 const PROMPT_CONTEXT_MAX_MESSAGES = PROMPT_CONTEXT_MAX_TURNS * 2;
 const MAX_DISCORD_MESSAGE_LENGTH = 2000;
 const MAX_TRACEABLE_RANGE_BOUND = 1_000_000;
-const promptFallbackNoticeByGuild = new Map<
-  string,
-  { emittedAt: number; reason: PromptFallbackNoticeReason }
->();
-const promptFallbackAuditLoggedByGuild = new Set<string>();
-type PromptFallbackNoticeReason =
-  'allowlist_required' | 'hash_not_allowlisted' | 'validation_rejected' | 'guardrails_rejected';
-
-function shouldEmitPromptFallbackNotice(
-  guildId: string,
-  reason: PromptFallbackNoticeReason
-): boolean {
-  const now = Date.now();
-  const lastNotice = promptFallbackNoticeByGuild.get(guildId);
-
-  if (
-    lastNotice &&
-    lastNotice.reason === reason &&
-    now - lastNotice.emittedAt < PROMPT_FALLBACK_NOTICE_COOLDOWN_MS
-  ) {
-    return false;
-  }
-
-  promptFallbackNoticeByGuild.set(guildId, { emittedAt: now, reason });
-  return true;
-}
-
 function buildPromptFallbackNotice(reason: PromptFallbackNoticeReason): string {
   if (reason === 'allowlist_required') {
     return 'Note: The server custom system prompt is not active because this deployment requires allowlisted prompt hashes. Using base prompt defaults.';
@@ -431,15 +405,6 @@ function resolveProviderRoutingMetadata(
     routerDecision: 'fallback-provider',
     routerReason: 'configured_provider_unavailable'
   };
-}
-
-function shouldEmitPromptFallbackStartupAudit(guildId: string): boolean {
-  if (promptFallbackAuditLoggedByGuild.has(guildId)) {
-    return false;
-  }
-
-  promptFallbackAuditLoggedByGuild.add(guildId);
-  return true;
 }
 
 /**
@@ -910,6 +875,7 @@ export async function startBot(): Promise<void> {
   // Only the multi-guild runtime owns the database-wide cost aggregation job.
   if (commandSyncMode === 'legacy') costAggregator.start();
 
+  const promptFallback = promptFallbackState(client);
   const admitsEvent = (guildId: string | null | undefined): boolean =>
     !commandShutdown.signal.aborted &&
     scopedReady &&
@@ -2111,7 +2077,7 @@ export async function startBot(): Promise<void> {
             (guardrailsRejectedPrompt ? 'guardrails_rejected' : null);
 
           const promptFallbackNotice =
-            promptFallbackReason && shouldEmitPromptFallbackNotice(guildId, promptFallbackReason)
+            promptFallbackReason && promptFallback.shouldNotify(guildId, promptFallbackReason)
               ? buildPromptFallbackNotice(promptFallbackReason)
               : null;
           const deterministicRangeResponse: IntegerRangeResponse | null = deterministicRangeRequest
@@ -2166,7 +2132,7 @@ export async function startBot(): Promise<void> {
           if (
             promptFallbackReason &&
             hasConfiguredGuildPrompt &&
-            shouldEmitPromptFallbackStartupAudit(guildId)
+            promptFallback.shouldAudit(guildId)
           ) {
             logger.warn(
               `Startup prompt audit: configured custom prompt is inactive for guild ${guildId}; using base/default prompt (reason=${promptFallbackReason}, source=${promptConfig.source}).`

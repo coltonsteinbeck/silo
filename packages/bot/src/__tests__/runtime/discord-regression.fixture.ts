@@ -240,10 +240,8 @@ export async function runDiscordRegression({
         { content: 'No patch-note webhook configured.', allowedMentions: { parse: [] } }
       ]);
     } else {
-      assert.deepEqual(deferred, []);
-      assert.deepEqual(replies, [
-        { ...ephemeral, content: 'You need admin permissions to use this command.' }
-      ]);
+      assert.deepEqual(deferred, [ephemeral]);
+      assert.deepEqual(replies, [{ content: 'You need admin permissions to use this command.' }]);
     }
   }
   assert.equal(calls.filter(call => call === 'patch-notes-status-read').length, 1);
@@ -260,6 +258,7 @@ export async function runDiscordRegression({
       )
     });
     const replies: Replies = [];
+    const deferred: Replies = [];
     await onInteraction({
       id: syntheticDiscordId(sequence),
       guildId,
@@ -271,11 +270,12 @@ export async function runDiscordRegression({
       isChatInputCommand: () => true,
       isModalSubmit: () => false,
       isButton: () => false,
-      reply: async (value: Replies[number]) => replies.push(value)
+      deferReply: async (value: Replies[number]) => deferred.push(value),
+      editReply: async (value: Replies[number]) => replies.push(value)
     });
+    assert.deepEqual(deferred, [{ flags: discord.MessageFlags.Ephemeral }]);
     assert.deepEqual(replies, [
       {
-        ephemeral: true,
         content:
           userId === adminId
             ? `✅ Automatic threads ${enabled ? 'enabled' : 'disabled'}`

@@ -1,13 +1,11 @@
 name: CodeRabbit release review scope
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, edited, synchronize, ready_for_review, labeled, unlabeled]
 
 permissions:
-  contents: read
   pull-requests: write
-  issues: write
 
 concurrency:
   group: coderabbit-scope-${{ github.event.pull_request.number }}
@@ -15,6 +13,7 @@ concurrency:
 
 jobs:
   scope:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -31,7 +30,6 @@ jobs:
           eligible=$(jq -r --arg repo "$GH_REPO" '.state == "open" and .base.ref == "main" and (.head.ref | startswith("release/")) and .head.repo.full_name == $repo' <<< "$pr")
           labeled=$(jq -r 'any(.labels[]; .name == "coderabbit-release")' <<< "$pr")
           if [[ "$eligible" == true && "$labeled" == false ]]; then
-            gh label create coderabbit-release --repo "$GH_REPO" --color 7057ff --description "CodeRabbit review for release to main" --force
             gh api --method POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f 'labels[]=coderabbit-release'
           elif [[ "$eligible" == false && "$labeled" == true ]]; then
             gh api --method DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/coderabbit-release"
