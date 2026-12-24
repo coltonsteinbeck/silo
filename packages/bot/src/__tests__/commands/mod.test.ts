@@ -94,9 +94,9 @@ describe('ModCommand', () => {
           }
         );
         await command.execute(interaction as never);
+        expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
         expect(interaction._getReplies()[0]).toMatchObject({
-          content: 'Your Discord role cannot time out this member.',
-          ephemeral: true
+          content: 'Your Discord role cannot time out this member.'
         });
         expect(timeout).not.toHaveBeenCalled();
         expect(mockAdminDb.logModAction).not.toHaveBeenCalled();
@@ -197,14 +197,13 @@ describe('ModCommand', () => {
         });
         return;
       }
+      expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
       expect(interaction._getReplies()[0]).toMatchObject({
         content:
           outcome === 'requester denied'
             ? 'You need permission to manage messages in this channel.'
-            : 'I do not have permission to manage messages in this channel.',
-        ephemeral: true
+            : 'I do not have permission to manage messages in this channel.'
       });
-      expect(interaction.deferReply).not.toHaveBeenCalled();
       expect(fetch).not.toHaveBeenCalled();
       expect(bulkDelete).not.toHaveBeenCalled();
       expect(mockAdminDb.logModAction).not.toHaveBeenCalled();

@@ -102,7 +102,10 @@ describe('VideoCommand', () => {
     expect(generateVideo).not.toHaveBeenCalled();
     expect(events).toEqual(ready ? ['prepare', 'attempted', 'dispatch'] : ['prepare']);
     if (ready) expect(dispatch).toHaveBeenCalledTimes(1);
-    else expect(interaction._getReplies()).toContain('Local media safety classifier unavailable.');
+    else
+      expect(JSON.stringify(interaction._getReplies())).toContain(
+        'Local media safety classifier unavailable.'
+      );
   });
 
   test('does not send a count option to provider', async () => {
@@ -255,6 +258,7 @@ describe('VideoCommand', () => {
     expect(reply.embeds).toEqual([]);
     expect(reply.files).toHaveLength(1);
     expect(JSON.stringify(reply)).not.toContain('https://example.com/video.mp4');
+    expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
   });
 
   test('does not expose prompt text or provider URL in generated video response', async () => {
@@ -297,6 +301,7 @@ describe('VideoCommand', () => {
     expect(JSON.stringify(reply)).not.toContain('@here');
     expect(JSON.stringify(reply)).not.toContain('https://example.com/video.mp4');
     expect(JSON.stringify(reply)).not.toContain('cinematic update');
+    expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
   });
 
   test('returns short no-link failure when inline video upload fails', async () => {
@@ -352,8 +357,9 @@ describe('VideoCommand', () => {
 
     await command.execute(interaction);
 
-    const reply = interaction._getReplies()[0] as string;
-    expect(reply).toContain('Video generation failed. Please try again in a moment.');
-    expect(reply).not.toContain('internal provider trace');
+    const reply = interaction._getReplies()[0] as { content?: string };
+    expect(reply.content).toContain('Video generation failed. Please try again in a moment.');
+    expect(reply.content).not.toContain('internal provider trace');
+    expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
   });
 });
