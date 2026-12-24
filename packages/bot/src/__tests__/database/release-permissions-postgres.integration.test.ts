@@ -1131,12 +1131,13 @@ test.skipIf(!databaseUrl)(
   async () => {
     const { ConfigCommand } = await import('../../commands/config');
     const { PermissionManager } = await import('../../permissions/manager');
-    const { GuildMember, PermissionsBitField, PermissionFlagsBits } = await import('discord.js');
+    const { GuildMember, MessageFlags, PermissionsBitField, PermissionFlagsBits } =
+      await import('discord.js');
     const guildId = randomUUID();
     const other = randomUUID();
     const admin = randomUUID();
     const memberId = randomUUID();
-    const change = async (actor: string, enabled: boolean) => {
+    const change = async (actor: string, enabled: boolean, setting = 'auto-thread') => {
       const pool = openPool();
       try {
         const db = new AdminAdapter(pool);
@@ -1144,20 +1145,29 @@ test.skipIf(!databaseUrl)(
         Object.defineProperty(member, 'permissions', {
           value: new PermissionsBitField(actor === admin ? PermissionFlagsBits.Administrator : 0n)
         });
-        const reply = mock(async () => {});
+        const deferReply = mock(async () => {});
+        const editReply = mock(async () => {});
         await new ConfigCommand(db, new PermissionManager(db)).execute({
           user: { id: actor },
           guildId,
           member,
-          options: { getSubcommand: () => 'auto-thread', getBoolean: () => enabled },
-          reply
+          options: {
+            getSubcommand: () => setting,
+            getBoolean: () => enabled,
+            getInteger: () => (enabled ? 14 : 7),
+            getNumber: () => (enabled ? 2 : 1),
+            getChannel: () => ({ id: enabled ? 'alerts' : 'denied' })
+          },
+          deferReply,
+          editReply
         } as unknown as import('discord.js').ChatInputCommandInteraction);
-        expect(reply).toHaveBeenCalledTimes(1);
-        expect(reply).toHaveBeenCalledWith({
-          ephemeral: true,
+        expect(deferReply).toHaveBeenCalledTimes(1);
+        expect(deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+        expect(editReply).toHaveBeenCalledTimes(1);
+        expect(editReply).toHaveBeenCalledWith({
           content:
             actor === admin
-              ? `✅ Automatic threads ${enabled ? 'enabled' : 'disabled'}`
+              ? expect.stringContaining('✅')
               : 'You need admin permissions to use this command.'
         });
       } finally {
@@ -1182,13 +1192,27 @@ test.skipIf(!databaseUrl)(
       await expectSettings(true);
       await change(admin, false);
       await expectSettings(false);
+      await reader.query(
+        "INSERT INTO guild_registry (guild_id, guild_name, owner_id) VALUES ($1, 'fixture', $2)",
+        [guildId, admin]
+      );
+      for (const setting of ['retention', 'rate-limit', 'alerts-channel']) {
+        await change(admin, true, setting);
+        await change(memberId, false, setting);
+      }
+      const saved = await db.getServerConfig(guildId);
+      expect(saved?.memoryRetentionDays).toBe(14);
+      expect(Number(saved?.rateLimitMultiplier)).toBe(2);
+      expect(await db.getAlertsChannel(guildId)).toBe('alerts');
+      await expectSettings(false);
       const events = await reader.query(
         "SELECT user_id FROM audit_logs WHERE guild_id=$1 AND action='config_changed'",
         [guildId]
       );
-      expect(events.rows).toEqual([{ user_id: admin }, { user_id: admin }]);
+      expect(events.rows).toEqual(Array(5).fill({ user_id: admin }));
     } finally {
       try {
+        await reader.query('DELETE FROM guild_registry WHERE guild_id=$1', [guildId]);
         await reader.query('DELETE FROM audit_logs WHERE guild_id IN ($1, $2)', [guildId, other]);
         await reader.query('DELETE FROM server_config WHERE guild_id IN ($1, $2)', [
           guildId,
