@@ -206,7 +206,7 @@ describe('ConfigCommand', () => {
       ['alerts-channel', { channel: { id: 'alerts' } }, null]
     ] as const)('%s', (subcommand, options, stored) => {
       test.each([true, false])(
-        'acknowledges before slow permissions and storage (allowed=%s)',
+        'acknowledges before slow permissions and storage (allowed=%j)',
         async allowed => {
           const interaction = createMockInteraction({
             options: { subcommand, ...options },
