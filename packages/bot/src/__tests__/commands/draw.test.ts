@@ -196,7 +196,9 @@ describe('DrawCommand', () => {
       await command.execute(interaction as any);
       expect(executeReserved).not.toHaveBeenCalled();
       expect(provider.generateImage).not.toHaveBeenCalled();
-      expect(interaction._getReplies()[0]).toContain('unavailable due to configuration');
+      expect(JSON.stringify(interaction._getReplies()[0])).toContain(
+        'unavailable due to configuration'
+      );
       expect(JSON.stringify(interaction._getReplies())).not.toContain('unsupported-model');
     });
 
@@ -205,7 +207,7 @@ describe('DrawCommand', () => {
       ['gpt-image-2.5-flare', { 'aspect-ratio': '16:9' }],
       ['grok-imagine-image', { size: '1024x1024' }],
       ['grok-imagine-image', { quality: 'high' }]
-    ])('rejects unsupported %s option without paid work', async (model, option) => {
+    ])('rejects unsupported value option without paid work [case %#]', async (model, option) => {
       const executeReserved = mock(async () => ({ allowed: true }));
       command = new DrawCommand(mockRegistry, { executeReserved } as any);
       const interaction = createMockInteraction({
@@ -222,37 +224,40 @@ describe('DrawCommand', () => {
       ['gpt-image-2.5-flare', 'auto', '2k', 1],
       ['grok-imagine-image', 'auto', '1k', 2],
       ['grok-imagine-image', 'auto', '2k', 3]
-    ])('keeps %s option cost policy', async (model, quality, resolution, expectedCost) => {
-      const costs: number[] = [];
-      const provider = {
-        name: model === 'grok-imagine-image' ? 'xai' : 'openai',
-        generateImage: mock(async () => ({ url: 'data:image/png;base64,AQID' }))
-      };
-      mockRegistry.getImageProvider = mock(() => provider);
-      command = new DrawCommand(mockRegistry, {
-        executeReserved: async (request: any) => {
-          costs.push(request.requestedAmount);
-          await request.beforeAttempt();
-          return { allowed: true, value: await request.execute() };
-        }
-      } as any);
-      const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
-      await (command as any).generateImage(
-        {
-          prompt: 'A sunset',
-          model,
-          size: '1024x1024',
-          quality,
-          aspectRatio: '1:1',
-          resolution,
-          references: []
-        },
-        { messageType: 'slash-command', commandName: 'draw' },
-        interaction,
-        new AbortController().signal
-      );
-      expect(costs).toEqual([expectedCost]);
-    });
+    ])(
+      'keeps value option cost policy [case %#]',
+      async (model, quality, resolution, expectedCost) => {
+        const costs: number[] = [];
+        const provider = {
+          name: model === 'grok-imagine-image' ? 'xai' : 'openai',
+          generateImage: mock(async () => ({ url: 'data:image/png;base64,AQID' }))
+        };
+        mockRegistry.getImageProvider = mock(() => provider);
+        command = new DrawCommand(mockRegistry, {
+          executeReserved: async (request: any) => {
+            costs.push(request.requestedAmount);
+            await request.beforeAttempt();
+            return { allowed: true, value: await request.execute() };
+          }
+        } as any);
+        const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
+        await (command as any).generateImage(
+          {
+            prompt: 'A sunset',
+            model,
+            size: '1024x1024',
+            quality,
+            aspectRatio: '1:1',
+            resolution,
+            references: []
+          },
+          { messageType: 'slash-command', commandName: 'draw' },
+          interaction,
+          new AbortController().signal
+        );
+        expect(costs).toEqual([expectedCost]);
+      }
+    );
 
     test('recomputes legacy session edit and regeneration costs with the effective model', async () => {
       const costs: number[] = [];
@@ -317,7 +322,8 @@ describe('DrawCommand', () => {
         expect(interaction._getReplies()).toEqual([
           {
             content: 'This image model is no longer available. Choose a current model from /draw.',
-            ephemeral: true
+            ephemeral: true,
+            allowedMentions: { parse: [] }
           }
         ]);
         expect(promptGuard).not.toHaveBeenCalled();
@@ -364,7 +370,7 @@ describe('DrawCommand', () => {
     });
 
     test.each([false, true])(
-      'records actual provider usage even when later quota settlement times out (%s)',
+      'records actual provider usage even when later quota settlement times out (value) [case %#]',
       async settlementTimesOut => {
         const imageUsage = { inputTokens: 100, imageInputTokens: 70, outputTokens: 400 };
         const logEvent = mock(async () => {});
@@ -438,7 +444,7 @@ describe('DrawCommand', () => {
 
       await command.execute(interaction);
 
-      expect(logUrlSecurityEvent).toHaveBeenCalled();
+      expect(logUrlSecurityEvent).toHaveBeenCalledTimes(1);
       const calls = (logUrlSecurityEvent as any).mock.calls as any[];
       const event = calls[0]?.[0] as { action?: string; reason?: string };
       expect(event.action).toBe('blocked');
@@ -543,9 +549,10 @@ describe('DrawCommand', () => {
 
       await command.execute(interaction as any);
 
-      const reply = interaction._getReplies()[0];
-      expect(reply).toContain('Error generating image:');
-      expect(reply).toContain('Image generation failed. Please try again in a moment.');
+      const reply = interaction._getReplies()[0] as { content?: string };
+      expect(reply.content).toContain('Error generating image:');
+      expect(reply.content).toContain('Image generation failed. Please try again in a moment.');
+      expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
     });
 
     test('handles provider error gracefully', async () => {
@@ -566,36 +573,40 @@ describe('DrawCommand', () => {
 
       await command.execute(interaction as any);
 
-      const reply = interaction._getReplies()[0];
-      expect(reply).toContain('Error generating image:');
-      expect(reply).toContain('Image generation failed. Please try again in a moment.');
-      expect(reply).not.toContain('API rate limit exceeded');
+      const reply = interaction._getReplies()[0] as { content?: string };
+      expect(reply.content).toContain('Error generating image:');
+      expect(reply.content).toContain('Image generation failed. Please try again in a moment.');
+      expect(reply.content).not.toContain('API rate limit exceeded');
+      expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
     });
 
     test.each([
       [401, 'provider access needs attention'],
       [404, 'unavailable for this model'],
       [429, 'temporarily unavailable from the provider']
-    ])('classifies provider status %s without exposing raw errors', async (status, expected) => {
-      const provider = new OpenAIProvider('fixture-key');
-      (provider as any).client = {
-        images: {
-          generate: async () => {
-            throw APIError.generate(
-              Number(status),
-              { error: { message: 'private provider detail' } },
-              undefined,
-              new globalThis.Headers()
-            );
+    ])(
+      'classifies provider status value without exposing raw errors [case %#]',
+      async (status, expected) => {
+        const provider = new OpenAIProvider('fixture-key');
+        (provider as any).client = {
+          images: {
+            generate: async () => {
+              throw APIError.generate(
+                Number(status),
+                { error: { message: 'private provider detail' } },
+                undefined,
+                new globalThis.Headers()
+              );
+            }
           }
-        }
-      };
-      mockRegistry.getImageProvider = mock(() => provider);
-      const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
-      await command.execute(interaction as any);
-      expect(interaction._getReplies()[0]).toContain(expected);
-      expect(JSON.stringify(interaction._getReplies())).not.toContain('private provider detail');
-    });
+        };
+        mockRegistry.getImageProvider = mock(() => provider);
+        const interaction = createMockInteraction({ options: { prompt: 'A sunset' } });
+        await command.execute(interaction as any);
+        expect(JSON.stringify(interaction._getReplies()[0])).toContain(expected);
+        expect(JSON.stringify(interaction._getReplies())).not.toContain('private provider detail');
+      }
+    );
 
     test.each([
       [true, 'blocked by safety checks'],
@@ -789,6 +800,7 @@ describe('DrawCommand', () => {
       expect(reply.files).toHaveLength(1);
       expect(JSON.stringify(reply)).not.toContain('https://example.com/image.png');
       expect(JSON.stringify(reply)).not.toContain('Enhanced');
+      expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
     });
 
     test('does not expose mass mentions or revised prompt text in image response', async () => {
@@ -817,6 +829,7 @@ describe('DrawCommand', () => {
       expect(JSON.stringify(reply)).not.toContain('@everyone');
       expect(JSON.stringify(reply)).not.toContain('@here');
       expect(JSON.stringify(reply)).not.toContain('review this image');
+      expect(reply).toMatchObject({ allowedMentions: { parse: [] } });
     });
 
     test('does not show provider URL when no revised prompt', async () => {
@@ -920,7 +933,8 @@ describe('DrawCommand', () => {
         });
 
         expect(interaction.editReply).toHaveBeenCalledWith({
-          content: expect.stringContaining('The original Discord message is gone. Run /draw')
+          content: expect.stringContaining('The original Discord message is gone. Run /draw'),
+          allowedMentions: { parse: [] }
         });
       } finally {
         (logger as any).warn = originalWarn;

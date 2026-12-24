@@ -43,14 +43,14 @@ test('admin, analytics, and mod acknowledge Discord before role or database work
   expect(hits).toEqual([]);
 });
 
-test('flags the acknowledgement order fixed on feedback in f53f28a and still present on /config view', () => {
+test('detects late acknowledgement in historical command examples', () => {
   const feedbackBeforeFix = `
     try {
       await this.adminDb.submitFeedback({ guildId });
       await interaction.reply({ content: 'saved' });
     } catch {}
   `;
-  const configViewOnMain = `
+  const configBeforeFix = `
     const isAdmin = await this.permissions.isAdmin(guildId, requesterId, member);
     if (!isAdmin) {
       await respond('You need admin permissions to use this command.');
@@ -72,7 +72,7 @@ test('flags the acknowledgement order fixed on feedback in f53f28a and still pre
   expect(slowWorkBeforeAck(feedbackBeforeFix, /await this\.adminDb\.submitFeedback\s*\(/)).toBe(
     true
   );
-  expect(slowWorkBeforeAck(configViewOnMain, /await this\.permissions\.isAdmin\s*\(/)).toBe(true);
+  expect(slowWorkBeforeAck(configBeforeFix, /await this\.permissions\.isAdmin\s*\(/)).toBe(true);
   expect(slowWorkBeforeAck(adminBeforeFix, /await this\.permissions\.isAdmin\s*\(/)).toBe(true);
   expect(
     slowWorkBeforeAck(

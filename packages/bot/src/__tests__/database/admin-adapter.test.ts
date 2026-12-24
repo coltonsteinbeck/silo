@@ -4,6 +4,8 @@
 
 import { describe, test, expect, beforeEach } from 'bun:test';
 import { createMockPool } from '@silo/core/test-setup';
+import { initializeManagedGuildPolicyRegistry } from '../../security/guild-persona-policy';
+import { managedPolicyFixture } from '../fixtures/guild-policy';
 import { AdminAdapter } from '../../database/admin-adapter';
 
 describe('AdminAdapter cost helpers', () => {
@@ -16,7 +18,7 @@ describe('AdminAdapter cost helpers', () => {
   });
 
   test.each([false, true])(
-    'redacts URL events before persistence (legacy schema: %s)',
+    'redacts URL events before persistence (legacy schema: value) [case %#]',
     async legacy => {
       if (legacy) pool.query.mockRejectedValueOnce({ code: '42703' });
       const target = new URL(
@@ -342,6 +344,24 @@ describe('AdminAdapter cost helpers', () => {
     expect(sql).not.toContain('response_time_ms');
   });
 
+  test('voice editor leaves inheritance intact while runtime falls back to text', async () => {
+    const rows = [
+      { system_prompt: 'Stored text', voice_system_prompt: null, system_prompt_enabled: true }
+    ];
+    pool._setQueryResults([
+      { rows, rowCount: 1 },
+      { rows, rowCount: 1 }
+    ]);
+    expect(await adapter.getSavedSystemPrompt('guild', true)).toEqual({
+      prompt: null,
+      enabled: true
+    });
+    expect(await adapter.getSystemPrompt('guild', true)).toEqual({
+      prompt: 'Stored text',
+      enabled: true
+    });
+  });
+
   test('getServerRuntimeConfig returns config and prompt state from one query', async () => {
     pool._setQueryResults([
       {
@@ -470,4 +490,85 @@ test('shutdown during the previous prompt read skips the save and audit write', 
     adapter.setSystemPrompt('guild', 'synthetic prompt', { signal: shutdown.signal })
   ).rejects.toThrow('aborted');
   expect(pool.query).toHaveBeenCalledTimes(1);
+});
+
+test('quota admission sets both local deadlines in the opening round trip', async () => {
+  const statements: string[] = [];
+  const adapter = new AdminAdapter({
+    connect: async () => ({
+      release: () => {},
+      query: async ({ text }: { text: string }) => {
+        statements.push(text);
+        return { rows: [{ status: 'reserved', allowed: true }] };
+      }
+    })
+  } as never);
+  await adapter.reserveQuotaUsage({
+    idempotencyKey: 'input',
+    guildId: 'guild',
+    userId: 'user',
+    roleTier: 'member',
+    resource: 'text_tokens',
+    requestedAmount: 1,
+    minimumAmount: 1
+  });
+  expect(statements).toHaveLength(3);
+  expect(statements[0]).toMatch(
+    /BEGIN;\s*SET LOCAL statement_timeout = 5000;\s*SET LOCAL idle_in_transaction_session_timeout = 6000/
+  );
+  expect(statements[1]).toContain('reserve_quota_usage');
+  expect(statements[2]).toBe('COMMIT');
+});
+
+test('discard a connection if transaction setup is only partially acknowledged', async () => {
+  const discarded: boolean[] = [];
+  const adapter = new AdminAdapter({
+    connect: async () => ({
+      release: (discard: boolean) => discarded.push(discard),
+      query: async () => {
+        throw new Error('setup failed');
+      }
+    })
+  } as never);
+  await expect(
+    adapter.reserveQuotaUsage({
+      idempotencyKey: 'setup',
+      guildId: 'guild',
+      userId: 'user',
+      roleTier: 'member',
+      resource: 'text_tokens',
+      requestedAmount: 1,
+      minimumAmount: 1
+    })
+  ).rejects.toThrow('setup failed');
+  expect(discarded).toEqual([true]);
+});
+
+test('voice clear audits a change only when identical text is not the fallback', async () => {
+  const managed = '1'.repeat(18);
+  const policy = { ...managedPolicyFixture, customPromptsDisabled: false };
+  const pool = createMockPool();
+  const adapter = new AdminAdapter(pool as never);
+  const changes: unknown[] = [];
+
+  try {
+    await initializeManagedGuildPolicyRegistry({
+      query: async () => ({ rows: [{ guild_id: managed, policy }] })
+    } as never);
+    for (const guildId of [managed, '2'.repeat(18)]) {
+      pool.query.mockResolvedValueOnce({
+        rowCount: 1,
+        rows: [{ system_prompt: 'Same', voice_system_prompt: 'Same', system_prompt_enabled: true }]
+      });
+      pool.query.mockResolvedValueOnce({ rowCount: 1, rows: [] });
+      pool.query.mockResolvedValueOnce({ rowCount: 1, rows: [{}] });
+      await adapter.setSystemPrompt(guildId, null, { forVoice: true });
+      const audit = pool.query.mock.calls.at(-1);
+      expect(audit?.[0]).toContain('INSERT INTO audit_logs');
+      changes.push(JSON.parse(String(audit?.[1]?.[4])).effectivePromptChanged);
+    }
+    expect(changes).toEqual([true, false]);
+  } finally {
+    await initializeManagedGuildPolicyRegistry({ query: async () => ({ rows: [] }) } as never);
+  }
 });

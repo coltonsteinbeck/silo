@@ -32,3 +32,22 @@ test('the required release checks must all report success', async () => {
     }
   }
 });
+
+test('release review uses same-repository PR metadata with label-only operations', async () => {
+  const source = await Bun.file(
+    new URL('../../.github/workflows/coderabbit-scope.yml', import.meta.url)
+  ).text();
+  const workflow = Bun.YAML.parse(source) as {
+    on: { pull_request: { types: string[] } };
+    jobs: { scope: { if: string; steps: { run: string }[] } };
+    permissions: Record<string, string>;
+  };
+  expect(Object.keys(workflow.on)).toEqual(['pull_request']);
+  expect(workflow.on.pull_request.types).toContain('synchronize');
+  expect(workflow.permissions).toEqual({ 'pull-requests': 'write' });
+  const job = workflow.jobs.scope;
+  expect(job.if).toBe('github.event.pull_request.head.repo.full_name == github.repository');
+  expect(job.steps).toHaveLength(1);
+  expect(job.steps[0]!.run).not.toContain('gh label create');
+  expect(source).not.toContain('uses:');
+});

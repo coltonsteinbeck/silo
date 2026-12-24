@@ -5,23 +5,10 @@ import { Command } from '../types';
 import { DatabaseAdapter, logger } from '@silo/core';
 import { ProviderRegistry } from '../../providers/registry';
 import { PermissionManager } from '../../permissions/manager';
-import {
-  detectDeterministicIllicitContent,
-  hasUnsafeSexualContext,
-  hasPromptInjectionPattern
-} from '../../security/content-sanitizer';
+import { checkMemoryInput, memoryChecks } from './input';
 import { sentimentClassifier, shouldApplySentiment } from '../../security/sentiment-classifier';
-import {
-  summarizeTextForTrace,
-  withLangfuseGuardrail,
-  withLangfuseSpan
-} from '../../telemetry/langfuse-client';
+import { summarizeTextForTrace, withLangfuseSpan } from '../../telemetry/langfuse-client';
 import { buildLangfuseTraceMetadata } from '../../telemetry/langfuse-metadata';
-
-function extractLoreEntities(content: string): string[] {
-  const matches = content.match(/\b[A-Z][A-Za-z0-9_-]{2,}\b/g) || [];
-  return [...new Set(matches.map(entity => entity.toLowerCase()))].slice(0, 12);
-}
 
 const SERVER_CONTEXT_TRUST: Record<string, number> = {
   lore: 0.92,
@@ -52,10 +39,7 @@ function resolveServerConflictKey(contextType: string, entities: string[]): stri
 }
 
 export const serverMemorySetInternals = {
-  hasPromptInjectionPattern,
-  detectDeterministicIllicitContent,
-  hasUnsafeSexualContext,
-  extractLoreEntities,
+  ...memoryChecks,
   SERVER_CONTEXT_TRUST,
   SERVER_CONTEXT_PRIORITY,
   resolveServerConflictKey
@@ -131,81 +115,12 @@ export class ServerMemorySetCommand implements Command {
       commandName: 'server-memory-set'
     });
 
-    const guardrailDecision = await withLangfuseGuardrail(
-      {
-        name: 'server-memory-set.input-guardrail',
-        input: {
-          scope: 'server',
-          contextType,
-          expiresInHours: expiresInHours ?? undefined,
-          contentPreview: summarizeTextForTrace(content)
-        },
-        metadata: {
-          ...traceMetadata,
-          memoryScope: 'server'
-        }
-      },
-      async guardrail => {
-        if (serverMemorySetInternals.hasPromptInjectionPattern(content)) {
-          guardrail?.update({
-            output: {
-              allowed: false,
-              action: 'blocked',
-              reason: 'prompt_injection'
-            }
-          });
-          return {
-            allowed: false,
-            reply:
-              'Memory looks like instruction override text. Please store factual context instead of control instructions.'
-          };
-        }
-
-        const deterministicViolations =
-          serverMemorySetInternals.detectDeterministicIllicitContent(content);
-        if (deterministicViolations.length > 0) {
-          guardrail?.update({
-            output: {
-              allowed: false,
-              action: 'blocked',
-              reason: 'deterministic_illicit_content',
-              categories: deterministicViolations
-            }
-          });
-          return {
-            allowed: false,
-            reply:
-              'Memory was rejected by safety policy. Please remove unsafe content and try again.'
-          };
-        }
-
-        if (serverMemorySetInternals.hasUnsafeSexualContext(content)) {
-          guardrail?.update({
-            output: {
-              allowed: false,
-              action: 'blocked',
-              reason: 'unsafe_sexual_content'
-            }
-          });
-          return {
-            allowed: false,
-            reply:
-              'Memory was rejected by safety policy. Please remove unsafe sexual content and try again.'
-          };
-        }
-
-        guardrail?.update({
-          output: {
-            allowed: true,
-            action: 'allowed'
-          }
-        });
-        return {
-          allowed: true,
-          reply: ''
-        };
-      }
-    );
+    const guardrailDecision = await checkMemoryInput('server', serverMemorySetInternals, {
+      content,
+      contextType,
+      expiresInHours,
+      traceMetadata
+    });
 
     if (!guardrailDecision.allowed) {
       await interaction.editReply(guardrailDecision.reply);

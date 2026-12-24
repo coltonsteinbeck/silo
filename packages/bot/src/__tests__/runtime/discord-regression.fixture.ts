@@ -246,6 +246,75 @@ export async function runDiscordRegression({
   }
   assert.equal(calls.filter(call => call === 'patch-notes-status-read').length, 1);
 
+  for (const [sequence, userId, enabled] of [
+    [83, memberId, true],
+    [84, adminId, true],
+    [85, adminId, false]
+  ] as const) {
+    const member = Object.create(discord.GuildMember.prototype);
+    Object.defineProperty(member, 'permissions', {
+      value: new discord.PermissionsBitField(
+        userId === adminId ? discord.PermissionFlagsBits.Administrator : 0n
+      )
+    });
+    const replies: Replies = [];
+    const deferred: Replies = [];
+    await onInteraction({
+      id: syntheticDiscordId(sequence),
+      guildId,
+      channelId,
+      member,
+      user: { id: userId },
+      commandName: 'config',
+      options: { getSubcommand: () => 'auto-thread', getBoolean: () => enabled },
+      isChatInputCommand: () => true,
+      isModalSubmit: () => false,
+      isButton: () => false,
+      deferReply: async (value: Replies[number]) => deferred.push(value),
+      editReply: async (value: Replies[number]) => replies.push(value)
+    });
+    assert.deepEqual(deferred, [{ flags: discord.MessageFlags.Ephemeral }]);
+    assert.deepEqual(replies, [
+      {
+        content:
+          userId === adminId
+            ? `✅ Automatic threads ${enabled ? 'enabled' : 'disabled'}`
+            : 'You need admin permissions to use this command.'
+      }
+    ]);
+  }
+  assert.deepEqual(
+    calls.filter(call => call.startsWith('auto-thread-set-') || call === 'config-audited'),
+    ['auto-thread-set-true', 'config-audited', 'auto-thread-set-false', 'config-audited']
+  );
+
+  for (const [sequence, content, confirmation] of [
+    [81, 'synthetic failure', 'We could not confirm whether your feedback was saved.'],
+    [82, 'synthetic recovery', 'Thank you for your Bug Report!']
+  ] as const) {
+    const deferred: unknown[] = [];
+    const edits: string[] = [];
+    await onInteraction({
+      id: syntheticDiscordId(sequence),
+      guildId,
+      channelId,
+      user: { id: memberId, username: 'fixture' },
+      customId: 'feedback_modal_bug',
+      isChatInputCommand: () => false,
+      isButton: () => false,
+      isMessageContextMenuCommand: () => false,
+      isModalSubmit: () => true,
+      fields: { getTextInputValue: (key: string) => (key === 'feedback_content' ? content : '') },
+      deferReply: async (value: unknown) => deferred.push(value),
+      editReply: async (value: { content: string }) => edits.push(value.content)
+    });
+    assert.deepEqual(deferred, [{ ephemeral: true }]);
+    assert.equal(edits.length, 1);
+    assert(edits[0]?.startsWith(confirmation));
+  }
+  assert.equal(calls.filter(call => call === 'feedback-save').length, 2);
+  assert.equal(calls.filter(call => call === 'feedback-saved').length, 1);
+
   const helpReplies: Array<Replies[number] & { embeds: Discord.APIEmbed[] }> = [];
   await onInteraction({
     id: syntheticDiscordId(11),
@@ -401,14 +470,17 @@ export async function runDiscordRegression({
     assert.equal(persisted.length, 2);
 
     if (managedMode) {
-      const variant =
-        process.argv[2] === 'regression-managed-on'
-          ? 'SYNTHETIC_MANAGED_ON'
-          : 'SYNTHETIC_MANAGED_OFF';
-      const wrong =
-        process.argv[2] === 'regression-managed-on'
-          ? 'SYNTHETIC_MANAGED_OFF'
-          : 'SYNTHETIC_MANAGED_ON';
+      const variants = [
+        'SYNTHETIC_CUSTOM_OVERRIDE',
+        'SYNTHETIC_MANAGED_ON',
+        'SYNTHETIC_MANAGED_OFF'
+      ];
+      const expected =
+        process.argv[2] === 'regression-managed-custom'
+          ? variants[0]
+          : process.argv[2] === 'regression-managed-on'
+            ? variants[1]
+            : variants[2];
       const threadId = syntheticDiscordId(10);
       Reflect.get(sdk.channels, '_add').call(
         sdk.channels,
@@ -433,11 +505,9 @@ export async function runDiscordRegression({
       assert.equal(modelInputs.length, 3);
       for (const input of [modelInputs[0], modelInputs[2]]) {
         const request = JSON.stringify(input);
-        assert(request.includes(variant), 'managed variant must reach provider');
-        assert(!request.includes(wrong), 'opposite variant must fail selection');
-        assert(
-          !request.includes('SYNTHETIC_CUSTOM_OVERRIDE'),
-          'custom override must not reach provider'
+        assert.deepEqual(
+          variants.filter(value => request.includes(value)),
+          [expected]
         );
       }
       assert(JSON.stringify(modelInputs[2]).includes('literal topic gremlins'));

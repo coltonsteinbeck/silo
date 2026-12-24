@@ -6,6 +6,34 @@ import {
 } from 'discord.js';
 import type { QuotaMiddleware } from '../middleware/quota';
 
+import type { AdminAdapter } from '../database/admin-adapter';
+import { screenExternalUrl, type UrlPolicyOptions } from '../services/url-context';
+
+export interface MediaUrlSecurityOptions {
+  policy?: UrlPolicyOptions;
+  adminDb?: AdminAdapter;
+}
+
+export async function screenMediaReference(
+  interaction: ChatInputCommandInteraction,
+  url: string,
+  security?: MediaUrlSecurityOptions
+) {
+  const screening = await screenExternalUrl(url, { policy: security?.policy });
+  if (security?.adminDb && interaction.guildId) {
+    await security.adminDb.logUrlSecurityEvent({
+      guildId: interaction.guildId,
+      userId: interaction.user.id,
+      channelId: interaction.channelId,
+      url,
+      domain: screening.domain,
+      action: screening.allowed ? 'allowed' : 'blocked',
+      reason: screening.reason
+    });
+  }
+  return screening;
+}
+
 type MediaInteraction = ChatInputCommandInteraction | ButtonInteraction | ModalSubmitInteraction;
 export class MediaQuotaDeniedError extends Error {}
 

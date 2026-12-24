@@ -1125,3 +1125,113 @@ test.skipIf(!databaseUrl)(
     }
   }
 );
+
+test.skipIf(!databaseUrl)(
+  'config persists across pool restart and isolates other guilds and members',
+  async () => {
+    const { ConfigCommand } = await import('../../commands/config');
+    const { PermissionManager } = await import('../../permissions/manager');
+    const { GuildMember, MessageFlags, PermissionsBitField, PermissionFlagsBits } =
+      await import('discord.js');
+    const guildId = randomUUID();
+    const other = randomUUID();
+    const admin = randomUUID();
+    const memberId = randomUUID();
+    const confirmations = {
+      retention: '✅ Memory retention set to **14** days',
+      'rate-limit': '✅ Rate limit multiplier set to **2x**',
+      'alerts-channel': '✅ Alerts channel set to <#alerts>'
+    };
+    const change = async (
+      actor: string,
+      enabled: boolean,
+      setting?: keyof typeof confirmations
+    ) => {
+      const pool = openPool();
+      try {
+        const db = new AdminAdapter(pool);
+        const member = Object.create(GuildMember.prototype);
+        Object.defineProperty(member, 'permissions', {
+          value: new PermissionsBitField(actor === admin ? PermissionFlagsBits.Administrator : 0n)
+        });
+        const deferReply = mock(async () => {});
+        const editReply = mock(async () => {});
+        await new ConfigCommand(db, new PermissionManager(db)).execute({
+          user: { id: actor },
+          guildId,
+          member,
+          options: {
+            getSubcommand: () => setting ?? 'auto-thread',
+            getBoolean: () => enabled,
+            getInteger: () => (enabled ? 14 : 7),
+            getNumber: () => (enabled ? 2 : 1),
+            getChannel: () => ({ id: enabled ? 'alerts' : 'denied' })
+          },
+          deferReply,
+          editReply
+        } as unknown as import('discord.js').ChatInputCommandInteraction);
+        expect(deferReply).toHaveBeenCalledTimes(1);
+        expect(deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+        expect(editReply).toHaveBeenCalledTimes(1);
+        expect(editReply).toHaveBeenCalledWith({
+          content:
+            actor !== admin
+              ? 'You need admin permissions to use this command.'
+              : setting
+                ? confirmations[setting]
+                : `✅ Automatic threads ${enabled ? 'enabled' : 'disabled'}`
+        });
+      } finally {
+        await pool.end();
+      }
+    };
+    const reader = openPool();
+    try {
+      const db = new AdminAdapter(reader);
+      const otherConfig = await db.setServerConfig({
+        guildId: other,
+        autoThread: false,
+        memoryRetentionDays: 17
+      });
+      const expectSettings = async (enabled: boolean) => {
+        expect((await db.getServerConfig(guildId))?.autoThread).toBe(enabled);
+        expect(await db.getServerConfig(other)).toEqual(otherConfig);
+      };
+      await change(admin, true);
+      await expectSettings(true);
+      await change(memberId, false);
+      await expectSettings(true);
+      await change(admin, false);
+      await expectSettings(false);
+      await reader.query(
+        "INSERT INTO guild_registry (guild_id, guild_name, owner_id) VALUES ($1, 'fixture', $2)",
+        [guildId, admin]
+      );
+      for (const setting of ['retention', 'rate-limit', 'alerts-channel'] as const) {
+        await change(admin, true, setting);
+        await change(memberId, false, setting);
+      }
+      const saved = await db.getServerConfig(guildId);
+      expect(saved?.memoryRetentionDays).toBe(14);
+      expect(Number(saved?.rateLimitMultiplier)).toBe(2);
+      expect(await db.getAlertsChannel(guildId)).toBe('alerts');
+      await expectSettings(false);
+      const events = await reader.query(
+        "SELECT user_id FROM audit_logs WHERE guild_id=$1 AND action='config_changed'",
+        [guildId]
+      );
+      expect(events.rows).toEqual(Array(5).fill({ user_id: admin }));
+    } finally {
+      try {
+        await reader.query('DELETE FROM guild_registry WHERE guild_id=$1', [guildId]);
+        await reader.query('DELETE FROM audit_logs WHERE guild_id IN ($1, $2)', [guildId, other]);
+        await reader.query('DELETE FROM server_config WHERE guild_id IN ($1, $2)', [
+          guildId,
+          other
+        ]);
+      } finally {
+        await reader.end();
+      }
+    }
+  }
+);

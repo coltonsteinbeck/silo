@@ -7,11 +7,14 @@ import { calculateVideoQuotaCost } from '../services/media-quota';
 import { ChatInputCommandInteraction, SlashCommandBuilder } from 'discord.js';
 import { defaultModels, logger } from '@silo/core';
 import { Command } from './types';
-import { executeCommandMedia, MediaQuotaDeniedError } from './media-execution';
+import {
+  executeCommandMedia,
+  MediaQuotaDeniedError,
+  screenMediaReference,
+  type MediaUrlSecurityOptions
+} from './media-execution';
 import { ProviderRegistry } from '../providers/registry';
 import { QuotaMiddleware } from '../middleware/quota';
-import { AdminAdapter } from '../database/admin-adapter';
-import { screenExternalUrl, type UrlPolicyOptions } from '../services/url-context';
 import {
   moderateCommandPrompt,
   type PromptModerationGuard
@@ -21,11 +24,6 @@ import { withLangfuseGeneration, summarizeTextForTrace } from '../telemetry/lang
 import { buildLangfuseTags, buildLangfuseTraceMetadata } from '../telemetry/langfuse-metadata';
 
 const XAI_VIDEO_MODEL = defaultModels.xai.video;
-
-interface VideoUrlSecurityOptions {
-  policy?: UrlPolicyOptions;
-  adminDb?: AdminAdapter;
-}
 
 export class VideoCommand implements Command {
   data = new SlashCommandBuilder()
@@ -73,36 +71,10 @@ export class VideoCommand implements Command {
   constructor(
     private registry: ProviderRegistry,
     private quotaMiddleware?: QuotaMiddleware,
-    private urlSecurity?: VideoUrlSecurityOptions,
+    private urlSecurity?: MediaUrlSecurityOptions,
     private promptGuard: PromptModerationGuard = moderateCommandPrompt,
     private shutdownSignal?: AbortSignal
   ) {}
-
-  private async logUrlScreening(
-    interaction: ChatInputCommandInteraction,
-    payload: {
-      url: string;
-      domain: string;
-      action: 'allowed' | 'blocked' | 'skipped';
-      reason: string;
-      metadata?: Record<string, unknown>;
-    }
-  ): Promise<void> {
-    if (!this.urlSecurity?.adminDb || !interaction.guildId) {
-      return;
-    }
-
-    await this.urlSecurity.adminDb.logUrlSecurityEvent({
-      guildId: interaction.guildId,
-      userId: interaction.user.id,
-      channelId: interaction.channelId,
-      url: payload.url,
-      domain: payload.domain,
-      action: payload.action,
-      reason: payload.reason,
-      metadata: payload.metadata
-    });
-  }
 
   private async collectReferenceImages(
     interaction: ChatInputCommandInteraction
@@ -132,16 +104,7 @@ export class VideoCommand implements Command {
     }
 
     for (const ref of references) {
-      const screening = await screenExternalUrl(ref, {
-        policy: this.urlSecurity?.policy
-      });
-
-      await this.logUrlScreening(interaction, {
-        url: ref,
-        domain: screening.domain,
-        action: screening.allowed ? 'allowed' : 'blocked',
-        reason: screening.reason
-      });
+      const screening = await screenMediaReference(interaction, ref, this.urlSecurity);
 
       if (!screening.allowed) {
         return {
@@ -177,7 +140,8 @@ export class VideoCommand implements Command {
       signal.throwIfAborted();
       if (!promptDecision.allowed) {
         await interaction.editReply({
-          content: promptDecision.userMessage || '⚠️ Prompt blocked by content policy.'
+          content: promptDecision.userMessage || '⚠️ Prompt blocked by content policy.',
+          allowedMentions: { parse: [] }
         });
         return;
       }
@@ -188,7 +152,8 @@ export class VideoCommand implements Command {
       signal.throwIfAborted();
       if (!refsResult.valid) {
         await interaction.editReply({
-          content: `Unable to process references: ${refsResult.reason}`
+          content: `Unable to process references: ${refsResult.reason}`,
+          allowedMentions: { parse: [] }
         });
         return;
       }
@@ -200,7 +165,10 @@ export class VideoCommand implements Command {
 
       const provider = this.registry.getVideoProvider('xai');
       if (!provider) {
-        await interaction.editReply('No video provider configured for grok-imagine-video.');
+        await interaction.editReply({
+          content: 'No video provider configured for grok-imagine-video.',
+          allowedMentions: { parse: [] }
+        });
         return;
       }
 
@@ -287,7 +255,8 @@ export class VideoCommand implements Command {
       if (inlineVideo.uploaded) {
         await interaction.editReply({
           embeds: [],
-          files: inlineVideo.files
+          files: inlineVideo.files,
+          allowedMentions: { parse: [] }
         });
       } else {
         logger.warn('Video inline upload unavailable', {
@@ -298,13 +267,17 @@ export class VideoCommand implements Command {
         await interaction.editReply({
           content:
             inlineVideo.content || 'Could not upload video inline. Please try again in a moment.',
-          embeds: []
+          embeds: [],
+          allowedMentions: { parse: [] }
         });
       }
     } catch (error) {
       if (signal.aborted) {
         if (!this.shutdownSignal?.aborted)
-          await interaction.editReply('Video generation timed out. Please try again in a moment.');
+          await interaction.editReply({
+            content: 'Video generation timed out. Please try again in a moment.',
+            allowedMentions: { parse: [] }
+          });
         return;
       }
       logger.error('Video generation failed', {
@@ -312,13 +285,15 @@ export class VideoCommand implements Command {
         userId: interaction.user.id,
         error
       });
-      await interaction.editReply(
-        error instanceof MediaQuotaDeniedError ||
+      await interaction.editReply({
+        content:
+          error instanceof MediaQuotaDeniedError ||
           (error instanceof Error &&
             [classifierUnavailable, classifierDenied].includes(error.message))
-          ? error.message
-          : 'Video generation failed. Please try again in a moment.'
-      );
+            ? error.message
+            : 'Video generation failed. Please try again in a moment.',
+        allowedMentions: { parse: [] }
+      });
     }
   }
 }
