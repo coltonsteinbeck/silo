@@ -44,6 +44,6 @@
     "@types/bun": "latest",
     "@types/pg": "^8.11.10",
     "@types/ws": "^8.18.2",
-    "typescript": "^6.0.2"
+    "typescript": "^7.1.2"
   }
 }
