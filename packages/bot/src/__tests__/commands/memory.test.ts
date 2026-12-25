@@ -169,6 +169,37 @@ describe('ViewMemoryCommand', () => {
       // Should complete without error and truncate content
       expect(interaction._getReplies().length).toBeGreaterThan(0);
     });
+
+    test('neutralizes mass mentions in stored memory before Discord display', async () => {
+      mockDb.getUserMemories = mock(async () => [
+        {
+          id: '12345678-1234-1234-1234-123456789012',
+          userId: '111222333',
+          memoryContent: 'Ping @everyone and @here from this memory',
+          contextType: 'preference',
+          createdAt: new Date()
+        }
+      ]);
+
+      const interaction = createMockInteraction({
+        options: {}
+      });
+
+      await command.execute(interaction as any);
+
+      const reply = interaction._getReplies()[0] as {
+        embeds: Array<{
+          data?: { fields?: Array<{ value: string }> };
+          fields?: Array<{ value: string }>;
+        }>;
+      };
+      const embed = reply.embeds[0].data ?? reply.embeds[0];
+      const value = embed.fields?.[0]?.value ?? '';
+      expect(value).toContain('everyone');
+      expect(value).toContain('here');
+      expect(value).not.toContain('@everyone');
+      expect(value).not.toContain('@here');
+    });
   });
 });
 
