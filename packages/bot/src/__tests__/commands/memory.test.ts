@@ -193,8 +193,8 @@ describe('ViewMemoryCommand', () => {
           fields?: Array<{ value: string }>;
         }>;
       };
-      const embed = reply.embeds[0].data ?? reply.embeds[0];
-      const value = embed.fields?.[0]?.value ?? '';
+      const embed = reply.embeds[0]?.data ?? reply.embeds[0];
+      const value = embed?.fields?.[0]?.value ?? '';
       expect(value).toContain('everyone');
       expect(value).toContain('here');
       expect(value).not.toContain('@everyone');
