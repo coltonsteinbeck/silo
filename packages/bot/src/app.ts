@@ -101,7 +101,7 @@ import { settleVoiceQuotaOnLeaseLoss, VoiceQuotaJournal } from './voice/quota-jo
 import { ScopedQuotaJournalReplay } from './database/local-quota-journal';
 import { voiceSessionManager } from './voice';
 import { CostAggregator } from './services/cost-aggregator';
-import { selectMemoryContext } from './services/memory-selector';
+import { formatLoreMemoryFacts, selectMemoryContext } from './services/memory-selector';
 import {
   createCurrentStatusSearch,
   isCurrentStatusSearchRequest,
@@ -2533,17 +2533,7 @@ export async function startBot(): Promise<void> {
             return memoryType === 'lore' || memoryType === 'persona';
           });
           const hasLoreMemorySelected = selectedLoreMemories.length > 0;
-          const loreMemoryFactsBlock = hasLoreMemorySelected
-            ? `\n\nCanonical lore facts for this server (apply unless they conflict with immutable safety rules):\n${selectedLoreMemories
-                .slice(0, 4)
-                .map(
-                  memory =>
-                    `- ${(memory.memoryContent || '').replace(/\s+/g, ' ').trim().slice(0, 240)}`
-                )
-                .join(
-                  '\n'
-                )}\nWhen asked directly about these facts (identity, role, backstory), answer consistently with them.`
-            : '';
+          const loreMemoryFactsBlock = formatLoreMemoryFacts(selectedLoreMemories);
           const memoryMentionInstruction = memorySelection.shouldMention
             ? hasLoreMemorySelected
               ? '\n\nMemory usage rule: If lore memory context is relevant, prioritize it as canonical and answer consistently with it. Do not contradict the provided lore.'
