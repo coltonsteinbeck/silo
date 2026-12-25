@@ -7,6 +7,12 @@ import {
 import { Command } from '../types';
 import { DatabaseAdapter } from '@silo/core';
 import { PermissionManager } from '../../permissions/manager';
+import { sanitizeDiscordMassMentions } from '../../security/output-sanitizer';
+
+function formatStoredMemoryField(content: string): string {
+  const truncated = `${content.slice(0, 200)}${content.length > 200 ? '...' : ''}`;
+  return sanitizeDiscordMassMentions(truncated);
+}
 
 export class ViewMemoryCommand implements Command {
   data = new SlashCommandBuilder()
@@ -85,9 +91,10 @@ export class ViewMemoryCommand implements Command {
         const expiresText = memory.expiresAt
           ? `\nExpires: <t:${Math.floor(new Date(memory.expiresAt).getTime() / 1000)}:R>`
           : '';
+        const storedText = formatStoredMemoryField(memory.memoryContent);
         embed.addFields({
           name: `${memory.contextType} - ${memory.id.slice(0, 8)}`,
-          value: `${memory.memoryContent.slice(0, 200)}${memory.memoryContent.length > 200 ? '...' : ''}${expiresText}`,
+          value: `${storedText}${expiresText}`,
           inline: false
         });
       }
@@ -116,9 +123,10 @@ export class ViewMemoryCommand implements Command {
       const expiresText = memory.expiresAt
         ? `\nExpires: <t:${Math.floor(new Date(memory.expiresAt).getTime() / 1000)}:R>`
         : '';
+      const storedText = formatStoredMemoryField(memory.memoryContent);
       embed.addFields({
         name: `${memory.contextType} - ${memory.id.slice(0, 8)}`,
-        value: `${memory.memoryContent.slice(0, 200)}${memory.memoryContent.length > 200 ? '...' : ''}${expiresText}`,
+        value: `${storedText}${expiresText}`,
         inline: false
       });
     }
