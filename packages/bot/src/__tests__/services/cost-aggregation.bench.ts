@@ -35,6 +35,8 @@ try {
   `);
   for (const [guilds, events, delay] of [
     [1, 10, 0],
+    [5, 10, 0],
+    [5, 10, 5],
     [100, 10, 0],
     [100, 10, 5],
     [1000, 10, 0],
@@ -53,11 +55,17 @@ try {
     );
     await db.query('ANALYZE analytics_events');
     let calls = 0;
+    let loseWriteAck = false;
     const pool = {
       async query(sql: string, params: unknown[]) {
         calls++;
         if (delay) await Bun.sleep(delay);
-        return db.query(sql, params);
+        const result = await db.query(sql, params);
+        if (loseWriteAck && sql.includes('INSERT INTO guild_cost_summary')) {
+          loseWriteAck = false;
+          throw new Error('Synthetic disconnect after PostgreSQL committed the summary');
+        }
+        return result;
       }
     } as unknown as Pool;
     const job = new CostAggregator(new AdminAdapter(pool));
@@ -68,9 +76,11 @@ try {
       await job['aggregateAll']('startup');
       if (i) times.push(performance.now() - start);
     }
-    const result = await db.query(
-      `SELECT count(*) AS summaries, md5(jsonb_agg(to_jsonb(s)-'last_updated_at' ORDER BY guild_id)::text) AS fingerprint FROM guild_cost_summary s`
-    );
+    const snapshot = () =>
+      db.query(
+        `SELECT count(*) AS summaries, md5(jsonb_agg(to_jsonb(s)-'last_updated_at' ORDER BY guild_id)::text) AS fingerprint FROM guild_cost_summary s`
+      );
+    const result = await snapshot();
     if (Number(result.rows[0].summaries) !== guilds) throw new Error('Unexpected summary count');
     console.info({
       guilds,
@@ -80,6 +90,17 @@ try {
       medianMs: times.sort((a, b) => a - b)[1],
       ...result.rows[0]
     });
+    if (guilds === 100 && !delay) {
+      await db.query('TRUNCATE guild_cost_summary');
+      loseWriteAck = true;
+      calls = 0;
+      await job['aggregateAll']('interval');
+      const replay = await snapshot();
+      if (loseWriteAck || replay.rows[0].fingerprint !== result.rows[0].fingerprint) {
+        throw new Error('Lost acknowledgement changed cost accounting');
+      }
+      console.info('Verified costs after lost acknowledgement', { calls });
+    }
   }
   // Prove a failing summary cannot prevent its neighbors from being refreshed.
   await db.query(`TRUNCATE analytics_events, guild_cost_summary;

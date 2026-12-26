@@ -40,18 +40,18 @@ describe('CostAggregator', () => {
   });
 
   test('bounds batches and continues after a dropped connection and a failed individual retry', async () => {
-    const rows = Array.from({ length: 201 }, (_, i) => ({ guild_id: String(i) }));
+    const rows = Array.from({ length: 51 }, (_, i) => ({ guild_id: String(i) }));
     pool.query.mockResolvedValueOnce({ rows });
     adminDb.upsertGuildCostSummaries.mockRejectedValueOnce(new Error('connection reset'));
     adminDb.upsertGuildCostSummary.mockRejectedValueOnce(new Error('bad row'));
     await new CostAggregator(adminDb)['aggregateAll']('interval');
     const ids = rows.map(row => row.guild_id);
     expect(adminDb.upsertGuildCostSummaries.mock.calls).toEqual([
-      [ids.slice(0, 100)],
-      [ids.slice(100, 200)]
+      [ids.slice(0, 25)],
+      [ids.slice(25, 50)]
     ]);
     expect(adminDb.upsertGuildCostSummary.mock.calls).toEqual(
-      [...ids.slice(0, 100), '200'].map(id => [id])
+      [...ids.slice(0, 25), '50'].map(id => [id])
     );
   });
 
@@ -77,6 +77,20 @@ describe('CostAggregator', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  test('skips overlapping ticks and resumes after a failed run', async () => {
+    const blocked = Promise.withResolvers<{ rows: [] }>();
+    pool.query.mockReturnValueOnce(blocked.promise);
+    const aggregator = new CostAggregator(adminDb);
+    const startup = aggregator['run']('startup');
+    await aggregator['run']('interval');
+    expect(pool.query).toHaveBeenCalledTimes(1);
+    blocked.reject(new Error('synthetic disconnect'));
+    await startup;
+    await aggregator['run']('interval');
+    expect(pool.query).toHaveBeenCalledTimes(2);
+    expect(adminDb.upsertGuildCostSummaries).toHaveBeenCalledTimes(1);
   });
 
   test('an empty period does no summary work', async () => {

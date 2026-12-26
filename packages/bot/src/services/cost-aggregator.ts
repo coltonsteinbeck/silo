@@ -4,11 +4,13 @@ import { AdminAdapter } from '../database/admin-adapter';
 import { withLangfuseRootTrace, withLangfuseSpan } from '../telemetry/langfuse-client';
 import { buildLangfuseTags, buildLangfuseTraceMetadata } from '../telemetry/langfuse-metadata';
 
-const GUILD_BATCH_SIZE = 100;
+// A blocked or rejected row shares locks and individual fallback with this group only.
+const GUILD_BATCH_SIZE = 25;
 
 // Periodically aggregates 30-day costs per guild into guild_cost_summary
 export class CostAggregator {
   private interval: ReturnType<typeof setInterval> | null = null;
+  private running = false;
   private admin: AdminAdapter;
   private pool: Pool;
 
@@ -36,12 +38,22 @@ export class CostAggregator {
 
   start(intervalMs = 60 * 60 * 1000): void {
     if (this.interval) return;
-    this.interval = setInterval(() => {
-      this.aggregateAll('interval').catch(err => logger.error('Cost aggregation failed:', err));
-    }, intervalMs);
-    // Run immediately on start
-    this.aggregateAll('startup').catch(err => logger.error('Cost aggregation failed:', err));
+    this.interval = setInterval(() => void this.run('interval'), intervalMs);
+    void this.run('startup');
     logger.info(`CostAggregator started (interval ${intervalMs / 1000}s)`);
+  }
+
+  private async run(trigger: 'startup' | 'interval'): Promise<void> {
+    // Never let a delayed older snapshot overwrite a later tick's totals.
+    if (this.running) return;
+    this.running = true;
+    try {
+      await this.aggregateAll(trigger);
+    } catch (error) {
+      logger.error('Cost aggregation failed:', error);
+    } finally {
+      this.running = false;
+    }
   }
 
   stop(): void {
