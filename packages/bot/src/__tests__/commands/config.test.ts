@@ -8,6 +8,7 @@ import { describe, test, expect, mock, beforeEach, spyOn } from 'bun:test';
 import { logger } from '@silo/core';
 import {
   createMockInteraction,
+  createMockPool,
   createMockAdminAdapter,
   createMockPermissionManager,
   createMockGuildMember
@@ -15,6 +16,7 @@ import {
 import { GuildMember, MessageFlags } from 'discord.js';
 import { initializeManagedGuildPolicyRegistry } from '../../security/guild-persona-policy';
 import { managedPolicyFixture } from '../fixtures/guild-policy';
+import { AdminAdapter } from '../../database/admin-adapter';
 import { ConfigCommand } from '../../commands/config';
 
 function installPromptGuild(
@@ -122,6 +124,7 @@ describe('ConfigCommand', () => {
 
     describe('view subcommand', () => {
       test('acknowledges privately before a delayed permission denial', async () => {
+        mockAdminDb.getConfigView = mock();
         const permission = Promise.withResolvers<boolean>();
         mockPermissions.isAdmin.mockImplementation(() => permission.promise);
         const interaction = createMockInteraction({
@@ -140,19 +143,30 @@ describe('ConfigCommand', () => {
           content: 'You need admin permissions to use this command.'
         });
         expect(interaction.reply).not.toHaveBeenCalled();
-        expect(mockAdminDb.getServerConfig).not.toHaveBeenCalled();
+        expect(mockAdminDb.getConfigView).not.toHaveBeenCalled();
       });
 
-      test('displays current configuration', async () => {
-        mockAdminDb.getServerConfig.mockImplementation(async () => ({
-          defaultProvider: 'anthropic',
-          autoThread: true,
-          memoryRetentionDays: 60,
-          rateLimitMultiplier: 1.5
-        }));
-        mockAdminDb.getAlertsChannel = mock(async () => '123456789');
-        mockAdminDb.getSavedSystemPrompt = mock(async () => ({ prompt: null, enabled: false }));
-
+      test.each(['unlocked', 'locked', 'missing'])('shows %s settings in two reads', async mode => {
+        const pool = createMockPool();
+        const guildId = '100000000000000001';
+        const rows =
+          mode === 'missing'
+            ? []
+            : [
+                {
+                  auto_thread: true,
+                  memory_retention_days: 60,
+                  rate_limit_multiplier: 1.5,
+                  system_prompt: 'private text fixture',
+                  voice_system_prompt: mode === 'locked' ? 'private voice fixture' : null,
+                  system_prompt_enabled: false
+                }
+              ];
+        pool._setQueryResults([
+          { rows, rowCount: rows.length },
+          { rows: [{ warning_channel_id: '123456789' }], rowCount: 1 }
+        ]);
+        command = new ConfigCommand(new AdminAdapter(pool as never), mockPermissions);
         const mockMember = {
           id: '111222333',
           permissions: { has: () => true },
@@ -160,6 +174,7 @@ describe('ConfigCommand', () => {
         };
 
         const interaction = createMockInteraction({
+          guildId,
           options: { subcommand: 'view' },
           member: mockMember as any
         });
@@ -167,8 +182,26 @@ describe('ConfigCommand', () => {
         // Make it look like a GuildMember
         Object.setPrototypeOf(interaction.member, GuildMember.prototype);
 
-        await command.execute(interaction as any);
-
+        if (mode === 'locked') {
+          await initializeManagedGuildPolicyRegistry({
+            query: async () => ({ rows: [{ guild_id: guildId, policy: managedPolicyFixture }] })
+          } as never);
+        }
+        try {
+          await command.execute(interaction as never);
+        } finally {
+          if (mode === 'locked') {
+            await initializeManagedGuildPolicyRegistry({
+              query: async () => ({ rows: [] })
+            } as never);
+          }
+        }
+        expect(pool.query).toHaveBeenCalledTimes(2);
+        expect(pool.query.mock.calls[0]![0]).toMatchObject({
+          values: [guildId],
+          query_timeout: 5000,
+          text: expect.stringContaining('WHERE guild_id = $1')
+        });
         expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
         expect(interaction.editReply).toHaveBeenCalledTimes(1);
         expect(interaction.reply).not.toHaveBeenCalled();
@@ -176,7 +209,22 @@ describe('ConfigCommand', () => {
           content: string;
           components: Array<{ toJSON: () => { components: Array<{ custom_id: string }> } }>;
         };
-        expect(settings.content).toContain('No override');
+        expect(JSON.stringify(settings)).not.toContain('private');
+        expect(settings.content).toContain('Alerts Channel: <#123456789>');
+        expect(settings.content).toContain(mode === 'missing' ? '30 days' : '60 days');
+        if (mode === 'locked') {
+          expect(settings.content.match(/Managed by server policy/g)).toHaveLength(2);
+          expect(settings.components).toEqual([]);
+          return;
+        }
+        expect(settings.content).toContain(
+          'Voice System Prompt: No override · text fallback when eligible'
+        );
+        expect(settings.content).toContain(
+          mode === 'missing'
+            ? 'Text System Prompt: No override'
+            : 'Text System Prompt: Saved · Disabled'
+        );
         expect(settings.components[0]!.toJSON().components.map(button => button.custom_id)).toEqual(
           ['text', 'voice'].map(
             kind => `prompt_edit:${kind}:${interaction.guildId}:${interaction.user.id}`
