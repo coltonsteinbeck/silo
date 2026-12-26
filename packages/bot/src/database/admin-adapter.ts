@@ -782,7 +782,7 @@ export class AdminAdapter {
     return (await this.getGuildCostAggregates([guildId]))[0]!;
   }
 
-  private async getGuildCostAggregates(guildIds: string[]) {
+  private async getGuildCostAggregates(guildIds: string[], db: Pick<Pool, 'query'> = this.pool) {
     // Keep the plain equality plan for /analytics and single-guild refreshes.
     const single = guildIds.length === 1;
     const aggregate = `SELECT
@@ -816,8 +816,8 @@ export class AdminAdapter {
           GROUP BY provider
        ) AS per_provider`;
     const result = single
-      ? await this.pool.query(aggregate, guildIds)
-      : await this.pool.query(
+      ? await db.query(aggregate, guildIds)
+      : await db.query(
           `SELECT requested.id AS guild_id, summary.*
            FROM unnest($1::text[]) AS requested(id)
            CROSS JOIN LATERAL (${aggregate}) AS summary`,
@@ -853,9 +853,39 @@ export class AdminAdapter {
     await this.upsertGuildCostSummaries([guildId]);
   }
 
-  async upsertGuildCostSummaries(guildIds: string[]): Promise<void> {
+  // The scheduled job owns this transaction. Keep the read and write on one
+  // snapshot so a concurrent update aborts the write instead of overwriting newer totals.
+  async refreshGuildCostSummaries(guildIds: string[]): Promise<void> {
+    const client = await this.pool.connect();
+    let discard = false;
+    try {
+      // Bound lock waits and release locks if the worker disappears before COMMIT.
+      // Respect shorter operator settings. PostgreSQL reports unlimited waits as zero.
+      await client.query(`BEGIN ISOLATION LEVEL REPEATABLE READ;
+        SELECT set_config(name, cap, true)
+        FROM (VALUES ('lock_timeout', '500ms'), ('idle_in_transaction_session_timeout', '30s'))
+          AS limits(name, cap)
+        WHERE current_setting(name)::interval NOT BETWEEN interval '1ms' AND cap::interval`);
+      await this.upsertGuildCostSummaries(guildIds, client);
+      await client.query('COMMIT');
+    } catch (error) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        discard = true;
+      }
+      throw error;
+    } finally {
+      client.release(discard);
+    }
+  }
+
+  async upsertGuildCostSummaries(
+    guildIds: string[],
+    db: Pick<Pool, 'query'> = this.pool
+  ): Promise<void> {
     if (!guildIds.length) return;
-    const aggregates = await this.getGuildCostAggregates(guildIds);
+    const aggregates = await this.getGuildCostAggregates(guildIds, db);
     const periodStart = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     const periodEnd = new Date();
 
@@ -879,7 +909,7 @@ export class AdminAdapter {
       return `(${placeholders.join(', ')}, NOW())`;
     });
 
-    const written = await this.pool.query(
+    const written = await db.query(
       `INSERT INTO guild_cost_summary (
          guild_id, period_start, period_end, total_input_tokens, total_output_tokens,
          total_images, total_voice_minutes, text_cost_usd, image_cost_usd, voice_cost_usd,

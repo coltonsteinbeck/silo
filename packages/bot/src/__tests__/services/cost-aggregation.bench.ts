@@ -56,12 +56,22 @@ try {
     await db.query('ANALYZE analytics_events');
     let calls = 0;
     let loseWriteAck = false;
+    let inTransaction = false;
     const pool = {
+      async connect() {
+        return { query: pool.query, release() {} };
+      },
       async query(sql: string, params: unknown[]) {
         calls++;
         if (delay) await Bun.sleep(delay);
         const result = await db.query(sql, params);
-        if (loseWriteAck && sql.includes('INSERT INTO guild_cost_summary')) {
+        if (sql.startsWith('BEGIN')) inTransaction = true;
+        if (sql === 'COMMIT' || sql === 'ROLLBACK') inTransaction = false;
+        if (
+          loseWriteAck &&
+          !inTransaction &&
+          (sql === 'COMMIT' || sql.includes('INSERT INTO guild_cost_summary'))
+        ) {
           loseWriteAck = false;
           throw new Error('Synthetic disconnect after PostgreSQL committed the summary');
         }
@@ -107,7 +117,12 @@ try {
     ALTER TABLE guild_cost_summary ADD CONSTRAINT reject_bad CHECK (guild_id <> 'bad');
     INSERT INTO analytics_events (guild_id, created_at, input_tokens) VALUES
       ('a',now(),1),('bad',now(),2),('b',now(),3),('a',now()-interval '31 days',99)`);
-  const job = new CostAggregator(new AdminAdapter(db as unknown as Pool));
+  const job = new CostAggregator(
+    new AdminAdapter({
+      query: db.query.bind(db),
+      connect: async () => ({ query: db.query.bind(db), release() {} })
+    } as unknown as Pool)
+  );
   await job['aggregateAll']('interval');
   const survivors = await db.query(
     'SELECT guild_id, total_input_tokens FROM guild_cost_summary ORDER BY guild_id'

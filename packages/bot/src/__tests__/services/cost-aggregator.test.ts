@@ -16,8 +16,7 @@ describe('CostAggregator', () => {
     };
 
     adminDb = {
-      upsertGuildCostSummaries: mock(async () => {}),
-      upsertGuildCostSummary: mock(async () => {}),
+      refreshGuildCostSummaries: mock(async () => {}),
       pool
     };
   });
@@ -28,8 +27,7 @@ describe('CostAggregator', () => {
     aggregator.start(50);
     await new Promise(resolve => setTimeout(resolve, 0));
 
-    expect(adminDb.upsertGuildCostSummaries).toHaveBeenCalledWith(['g1', 'g2']);
-    expect(adminDb.upsertGuildCostSummary).not.toHaveBeenCalled();
+    expect(adminDb.refreshGuildCostSummaries).toHaveBeenCalledWith(['g1', 'g2']);
     expect(pool.query).toHaveBeenCalledTimes(1);
 
     // Ensure interval is set
@@ -42,24 +40,23 @@ describe('CostAggregator', () => {
   test('bounds batches and continues after a dropped connection and a failed individual retry', async () => {
     const rows = Array.from({ length: 51 }, (_, i) => ({ guild_id: String(i) }));
     pool.query.mockResolvedValueOnce({ rows });
-    adminDb.upsertGuildCostSummaries.mockRejectedValueOnce(new Error('connection reset'));
-    adminDb.upsertGuildCostSummary.mockRejectedValueOnce(new Error('bad row'));
+    adminDb.refreshGuildCostSummaries.mockRejectedValueOnce(new Error('connection reset'));
+    adminDb.refreshGuildCostSummaries.mockRejectedValueOnce(new Error('bad row'));
     await new CostAggregator(adminDb)['aggregateAll']('interval');
     const ids = rows.map(row => row.guild_id);
-    expect(adminDb.upsertGuildCostSummaries.mock.calls).toEqual([
+    expect(adminDb.refreshGuildCostSummaries.mock.calls).toEqual([
       [ids.slice(0, 25)],
-      [ids.slice(25, 50)]
+      ...ids.slice(0, 25).map(id => [[id]]),
+      [ids.slice(25, 50)],
+      [['50']]
     ]);
-    expect(adminDb.upsertGuildCostSummary.mock.calls).toEqual(
-      [...ids.slice(0, 25), '50'].map(id => [id])
-    );
   });
 
   test('reports exact failure and recovery counts without exposing rejected summary data', async () => {
     const warn = spyOn(logger, 'warn').mockImplementation(() => {});
     try {
-      adminDb.upsertGuildCostSummaries.mockRejectedValueOnce(new Error('private batch'));
-      adminDb.upsertGuildCostSummary.mockRejectedValueOnce(new Error('private row'));
+      adminDb.refreshGuildCostSummaries.mockRejectedValueOnce(new Error('private batch'));
+      adminDb.refreshGuildCostSummaries.mockRejectedValueOnce(new Error('private row'));
       await new CostAggregator(adminDb)['aggregateAll']('interval');
       expect(warn.mock.calls).toEqual([
         [
@@ -90,14 +87,13 @@ describe('CostAggregator', () => {
     await startup;
     await aggregator['run']('interval');
     expect(pool.query).toHaveBeenCalledTimes(2);
-    expect(adminDb.upsertGuildCostSummaries).toHaveBeenCalledTimes(1);
+    expect(adminDb.refreshGuildCostSummaries).toHaveBeenCalledTimes(1);
   });
 
   test('an empty period does no summary work', async () => {
     pool.query.mockResolvedValueOnce({ rows: [] });
     await new CostAggregator(adminDb)['aggregateAll']('startup');
-    expect(adminDb.upsertGuildCostSummaries).not.toHaveBeenCalled();
-    expect(adminDb.upsertGuildCostSummary).not.toHaveBeenCalled();
+    expect(adminDb.refreshGuildCostSummaries).not.toHaveBeenCalled();
   });
 
   test('start is idempotent and does not double schedule', async () => {

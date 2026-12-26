@@ -78,8 +78,7 @@ export class CostAggregator {
         },
         async span => {
           try {
-            if (single) await this.admin.upsertGuildCostSummary(guilds[0]!);
-            else await this.admin.upsertGuildCostSummaries(guilds);
+            await this.admin.refreshGuildCostSummaries(guilds);
           } catch {
             // PostgreSQL errors can contain a complete rejected summary. Keep
             // those details out of logs and automatic span exception recording.
