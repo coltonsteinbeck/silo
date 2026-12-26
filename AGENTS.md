@@ -37,6 +37,9 @@ For each behavior or dependency change, update the relevant headless scenario
 or explain why the existing contract checks cover it in PR validation. Use
 synthetic provider inputs and responses for recurring regression.
 
+Use `bun run style:local` for repeated lint and formatting checks while editing.
+Run the uncached checks in CONTRIBUTING.md before submission.
+
 Common gates:
 
 ```bash

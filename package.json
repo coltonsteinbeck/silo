@@ -49,6 +49,7 @@
     "db:refresh:branch": "bash scripts/refresh-prod-to-branch.sh",
     "type-check": "bun run --filter '*' type-check",
     "lint": "eslint packages --ext .ts",
+    "style:local": "bun scripts/check-style-local.ts",
     "lint:fix": "eslint packages --ext .ts --fix",
     "hygiene:check": "bun scripts/check-repo-hygiene.ts",
     "format": "prettier --write \"packages/**/*.ts\"",
