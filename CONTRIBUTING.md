@@ -21,6 +21,12 @@ bun run build
 git diff --check
 ```
 
+While iterating, `bun run style:local` runs ESLint and Prettier in parallel. Both
+tools recheck changed files by content and store results under
+`node_modules/.cache/silo-style/`. The first run and changes to the lockfile,
+package manifests, TypeScript projects, style configuration or ignore files
+start with fresh caches. Keep the uncached checks above for submission.
+
 For schema, quota, ingress, or provider SDK changes, run the database suite with a local Docker daemon and the PostgreSQL client. It starts a disposable PostgreSQL container, replays the migrations, and removes that container afterward.
 
 ```sh
