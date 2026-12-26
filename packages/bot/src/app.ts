@@ -2981,7 +2981,13 @@ export async function startBot(): Promise<void> {
               const graphActive =
                 agentGraphConfig.enabled &&
                 ['active', 'on', 'staging'].includes(agentGraphConfig.mode);
+              const previousUser = historyForPrompt
+                .slice(-2)
+                .reverse()
+                .find(item => item.role === 'user');
               const intentRouting = await routeAgentIntent({
+                previousUserText:
+                  previousUser?.userId === message.author.id ? previousUser.content : undefined,
                 text:
                   effectiveUserPrompt || conversationContext.mergedUserContent || processedContent,
                 hasImageAttachments: conversationContext.visionTargets.length > 0,
@@ -3283,6 +3289,17 @@ export async function startBot(): Promise<void> {
                   recoveryReason = 'safety';
                 }
                 providerResponse = activeGraphResult.current.response;
+              } else if (
+                intentRouting.intent === 'image_generate' ||
+                intentRouting.intent === 'image_edit' ||
+                intentRouting.reason === 'ambiguous_generation_request'
+              ) {
+                // Text-only mode cannot deliver a generated attachment.
+                providerResponse = {
+                  content:
+                    intentRouting.clarificationReason ?? 'Please use /draw to request an image.',
+                  model: textProvider.name
+                };
               } else {
                 const latestUserText = mergedUserPrompt || processedContent;
                 const primaryResponse = await withLangfuseGeneration(

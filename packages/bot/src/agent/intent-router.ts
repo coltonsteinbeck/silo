@@ -22,6 +22,7 @@ export interface IntentRoutingResult {
 }
 
 export interface IntentRouterInput {
+  previousUserText?: string;
   text: string;
   hasImageAttachments?: boolean;
   textProvider?: TextProvider;
@@ -183,6 +184,25 @@ export async function routeAgentIntent(input: IntentRouterInput): Promise<Intent
   }
 
   if (direct) {
+    const prior = latestUserText(input.previousUserText ?? '');
+    if (
+      /^(?:another(?: one)?|one)(?: please)?[.!?]*$/i.test(
+        text.replace(DIRECT_GENERATE, '').trim()
+      ) &&
+      /^(?:please )?(?:draw|generate|create|render|illustrate)\b/i.test(prior) &&
+      IMAGE_GENERATE.test(prior) &&
+      !TEXT_REQUEST.test(prior) &&
+      !IMAGE_FALSE_POSITIVE.test(prior) &&
+      !VIDEO_GENERATE.test(prior)
+    ) {
+      return {
+        intent: 'image_generate',
+        confidence: 0.9,
+        reason: 'image_generation_followup',
+        requestedTools: [createTool('image_generation', { prompt: prior, action: 'generate' })]
+      };
+    }
+
     return {
       intent: 'clarify',
       confidence: 0.6,

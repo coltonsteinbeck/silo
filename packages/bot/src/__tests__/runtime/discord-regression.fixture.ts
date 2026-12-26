@@ -534,7 +534,7 @@ export async function runDiscordRegression({
     assert(channel?.isTextBased() && !channel.isDMBased());
     const originalId = syntheticDiscordId(19);
     const survivingId = syntheticDiscordId(20);
-    const originalText = 'My imaginary garden grows cobalt lilies.';
+    const originalText = 'Draw an image of my imaginary garden with cobalt lilies.';
     const original = Reflect.get(channel.messages, '_add').call(channel.messages, {
       ...packet,
       id: originalId,
@@ -605,6 +605,22 @@ export async function runDiscordRegression({
       'cross-member history must use the current source revision'
     );
     if (editedHandoff) assert(!JSON.stringify(persisted.at(-1)).includes(originalText));
+
+    if (!editedHandoff) {
+      for (const [author, id, expected] of [
+        [speaker, 43, /\/draw/],
+        [alice, 44, /image or a written response/]
+      ] as const) {
+        sdkIngress.handle({
+          ...handoff,
+          id: syntheticDiscordId(id),
+          author,
+          content: `<@${appId}> Generate me another one.`
+        });
+        await Promise.all(pending);
+        assert.match(responses.at(-1)?.content ?? '', expected);
+      }
+    }
 
     const deleted = new discord.Collection([
       [originalId, original],
@@ -720,6 +736,36 @@ export async function runDiscordRegression({
       'No image is attached. You can request one with /draw.'
     );
     assert(!JSON.stringify(persisted).includes('Here’s your image of a fox.'));
+    const beforeImage = modelInputs.length;
+    nextTextResponses.push({
+      content: 'https://example.invalid/fabricated.png',
+      model: 'fixture-text'
+    });
+    sdkIngress.handle({
+      ...packet,
+      id: syntheticDiscordId(40),
+      content: `<@${appId}> Generate me an image of a fox.`,
+      mentions: [bot]
+    });
+    await Promise.all(pending);
+    assert.match(responses.at(-1)?.content ?? '', /\/draw/);
+    sdkIngress.handle({
+      ...packet,
+      id: syntheticDiscordId(41),
+      content: `<@${appId}> Generate me one.`,
+      mentions: [bot]
+    });
+    await Promise.all(pending);
+    assert.match(responses.at(-1)?.content ?? '', /image or a written response/);
+    assert.equal(modelInputs.length, beforeImage);
+    sdkIngress.handle({
+      ...packet,
+      id: syntheticDiscordId(42),
+      content: `<@${appId}> What is the example URL?`,
+      mentions: [bot]
+    });
+    await Promise.all(pending);
+    assert.equal(responses.at(-1)?.content, 'https://example.invalid/fabricated.png');
     const requestsBeforeOutage = modelInputs.length;
     const repliesBeforeOutage = responses.length;
     disableModeration();

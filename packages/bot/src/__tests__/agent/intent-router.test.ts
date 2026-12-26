@@ -3,6 +3,25 @@ import type { TextProvider } from '@silo/core';
 import { routeAgentIntent } from '../../agent/intent-router';
 
 describe('agent intent router', () => {
+  test('only resolves a short follow-up to an explicit prior image request', async () => {
+    const text = 'Generate me another one';
+    const previousUserText = 'Draw an image of a fox';
+    const route = await routeAgentIntent({ text, previousUserText });
+    expect(route.intent).toBe('image_generate');
+    expect(route.requestedTools[0]?.input?.prompt).toContain(previousUserText);
+    for (const prior of [
+      'Describe an image',
+      'Generate me an image prompt',
+      'Do not draw an image',
+      'Write a story'
+    ]) {
+      expect((await routeAgentIntent({ text, previousUserText: prior })).intent).toBe('clarify');
+    }
+    expect((await routeAgentIntent({ text: 'Generate me a story', previousUserText })).intent).toBe(
+      'answer'
+    );
+  });
+
   test.each([
     ['Can you generate me a portrait of a fox?', 'image_generate'],
     ['Generate me a watercolor of a lighthouse', 'image_generate'],
