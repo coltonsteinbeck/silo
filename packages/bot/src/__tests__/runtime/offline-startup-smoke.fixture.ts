@@ -195,7 +195,14 @@ mock.module(source('runtime/leader-lease.ts'), () => ({
     static async acquire(_client: unknown, value: string) {
       assert.equal(value, appId);
       calls.push('leader-lease-mocked');
-      return { verify: async () => true, isHeld: () => true, release: async () => {} };
+      return {
+        verify: async () => {
+          calls.push('leader-lease-verify');
+          return true;
+        },
+        isHeld: () => true,
+        release: async () => {}
+      };
     }
   }
 }));

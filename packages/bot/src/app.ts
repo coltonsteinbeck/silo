@@ -1457,6 +1457,7 @@ export async function startBot(): Promise<void> {
     if (!admitsEvent(message.guildId)) return;
     void captures
       .run(message.id, async () => {
+        if (message.author?.bot === true) return;
         if (
           (await verifyCommunityEvent(message.guildId)) &&
           (await guildManager.admitsGuild(message.guildId!))

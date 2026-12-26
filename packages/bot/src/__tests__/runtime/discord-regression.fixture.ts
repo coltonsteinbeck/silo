@@ -126,6 +126,21 @@ export async function runDiscordRegression({
   const admission = spyOn(guildManager, 'admitsGuild').mockResolvedValue(false);
   const promotion = spyOn(guildManager, 'acceptWaitlistPromotion').mockResolvedValue(true);
   try {
+    const edit = { id: syntheticDiscordId(7), guildId, channelId };
+    const start = calls.length;
+    const leaseChecks = () => calls.slice(start).filter(call => call === 'leader-lease-verify');
+    appClient.emit(discord.Events.MessageUpdate, null, { ...edit, author: { bot: true } });
+    await yieldToEvents();
+    assert.equal(leaseChecks().length, 0, 'known bot edits should skip lease verification');
+    assert.equal(admission.mock.calls.length, 0, 'known bot edits should skip guild admission');
+
+    appClient.emit(discord.Events.MessageUpdate, null, { ...edit, partial: true, author: null });
+    appClient.emit(discord.Events.MessageUpdate, null, { ...edit, author: { bot: false } });
+    await yieldToEvents();
+    assert.equal(leaseChecks().length, 2);
+    assert.deepEqual(admission.mock.calls, [[guildId], [guildId]]);
+    admission.mockClear();
+
     await onMessage({
       guildId,
       author: { bot: false },
