@@ -32,6 +32,19 @@ export async function replySourcesVisible(
   if (!targets.size) return false;
   const missing = new Set(targets);
 
+  // Validate the wire fields before the SDK can fill gaps from cached messages
+  // or hydrate unrelated nested replies, even on single-message reads.
+  const matches = (source: unknown, id: string) =>
+    typeof source === 'object' &&
+    source !== null &&
+    'id' in source &&
+    source.id === id &&
+    'channel_id' in source &&
+    source.channel_id === channelId &&
+    (!('guild_id' in source) || source.guild_id === guildId) &&
+    'edited_timestamp' in source &&
+    source.edited_timestamp === null;
+
   // For a single turn, avoid retrieving neighbours. Longer chains share one
   // fresh check. Raw REST avoids populating SDK caches with unrelated messages.
   if (rows.length >= 4) {
@@ -47,13 +60,7 @@ export async function replySourcesVisible(
       for (const item of batch) {
         if (!validId(item?.id)) return false;
         if (!targets.has(item.id)) continue;
-        if (
-          !missing.delete(item.id) ||
-          item.channel_id !== channelId ||
-          ('guild_id' in item && item.guild_id !== guildId) ||
-          item.edited_timestamp !== null
-        )
-          return false;
+        if (!missing.delete(item.id) || !matches(item, item.id)) return false;
       }
     } catch (error) {
       // Retry transient server failures via individual reads. Never retry a denial.
@@ -63,13 +70,8 @@ export async function replySourcesVisible(
 
   const checks = Array.from(missing, async message => {
     try {
-      const source = await channel.messages.fetch({ message, force: true, cache: false });
-      return (
-        source.id === message &&
-        source.channelId === channelId &&
-        source.guildId === guildId &&
-        source.editedTimestamp === null
-      );
+      const source = await channel.client.rest.get(Routes.channelMessage(channelId, message));
+      return matches(source, message);
     } catch {
       return false;
     }

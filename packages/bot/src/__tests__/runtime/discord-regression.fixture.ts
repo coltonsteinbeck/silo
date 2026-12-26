@@ -5,6 +5,8 @@ import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import type { AnalyticsEvent, TextGenerationResponse } from '@silo/core';
 import type * as Discord from 'discord.js';
 
+export const unrelatedMessage = 'UNRELATED_MESSAGE_OUTSIDE_CHAIN';
+
 export function syntheticDiscordId(sequence: number): string {
   return (10n ** 17n + BigInt(sequence)).toString();
 }
@@ -601,9 +603,8 @@ export async function runDiscordRegression({
           turnId: 'earlier'
         }))
       );
-      const sentinel = 'UNRELATED_MESSAGE_OUTSIDE_CHAIN';
       const batch = spyOn(sdk.rest, 'get').mockResolvedValue([
-        { ...packet, id: syntheticDiscordId(88), content: sentinel },
+        { ...packet, id: syntheticDiscordId(88), content: unrelatedMessage },
         ...previousRows.map(row => ({ ...packet, id: row.discordMessageId }))
       ]);
       sdkIngress.handle({ ...handoff, id: syntheticDiscordId(30), author: speaker });
@@ -618,7 +619,7 @@ export async function runDiscordRegression({
       assert.equal(batch.mock.calls.length, 1);
       assert.deepEqual(checked.splice(0), directReads);
       assert(JSON.stringify(modelInputs.at(-1)).includes(originalText));
-      assert(!JSON.stringify([modelInputs, persisted]).includes(sentinel));
+      assert(!JSON.stringify([modelInputs, persisted]).includes(unrelatedMessage));
       assert(!channel.messages.cache.has(syntheticDiscordId(88)));
 
       Object.defineProperty(channel, 'permissionsFor', { value: () => ({ has: () => false }) });
@@ -636,12 +637,28 @@ export async function runDiscordRegression({
         edited_timestamp: new Date().toISOString()
       });
     }
+    const exactRoutes = [originalId, survivingId].map(id =>
+      discord.Routes.channelMessage(channelId, id)
+    );
+    const exact = spyOn(sdk.rest, 'get').mockImplementation(async route => {
+      if (route === exactRoutes[0]) {
+        if (!sourceExists) throw new Error('Unknown message');
+        return {
+          ...packet,
+          id: originalId,
+          edited_timestamp: editedHandoff ? '2026-01-01T00:00:00Z' : null
+        };
+      }
+      assert.equal(route, exactRoutes[1]);
+      return { ...packet, id: survivingId };
+    });
     sdkIngress.handle({ ...handoff, id: syntheticDiscordId(21) });
     await Promise.all(pending);
-    assert(
-      checked.includes(originalId),
-      'a cross-member handoff must check the original at Discord'
+    assert.deepEqual(
+      exact.mock.calls.map(([route]) => route),
+      exactRoutes
     );
+    assert.deepEqual(checked, [survivingId, originalId]);
     assert.equal(
       JSON.stringify(modelInputs.at(-1)).includes(originalText),
       !editedHandoff,
@@ -662,9 +679,15 @@ export async function runDiscordRegression({
     // Keep the persisted and SDK snapshots stale to exercise the read-time privacy boundary independently.
     sourceExists = false;
     checked.length = 0;
+    exact.mockClear();
     sdkIngress.handle({ ...handoff, id: syntheticDiscordId(22) });
     await Promise.all(pending);
-    assert(checked.includes(originalId));
+    assert.deepEqual(
+      exact.mock.calls.map(([route]) => route),
+      exactRoutes
+    );
+    exact.mockRestore();
+    assert.deepEqual(checked, [survivingId, originalId]);
     assert.equal(modelInputs.length, editedHandoff ? 7 : 4);
     assert(
       !JSON.stringify(modelInputs.at(-1)).includes(originalText),

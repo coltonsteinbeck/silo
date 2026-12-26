@@ -157,3 +157,32 @@ test('a temporary server failure falls back to exact reads', async () => {
   expect(await replySourcesVisible(channel, guildId, channelId, history(4))).toBe(true);
   expect(requests).toHaveLength(5);
 });
+
+for (const [reason, override] of Object.entries({
+  missingEditTimestamp: { edited_timestamp: undefined },
+  wrongChannel: { channel_id: id(99) },
+  wrongGuild: { guild_id: id(99) },
+  wrongMessage: { id: id(99) }
+})) {
+  test(`a cached match cannot hide ${reason} in an exact response`, async () => {
+    const { channel, requests } = fixture(
+      () => Response.json(ids.slice(1, 4).map(packet)),
+      messageId => Response.json({ ...packet(messageId), ...override })
+    );
+    Reflect.get(channel.messages, '_add').call(channel.messages, packet(ids[0]!));
+    expect(await replySourcesVisible(channel, guildId, channelId, history(4))).toBe(false);
+    expect(requests).toHaveLength(2);
+  });
+}
+
+test('exact reads never hydrate nested unrelated replies or their authors', async () => {
+  const nested = { ...packet(id(88)), author: { ...first.author, id: id(89) } };
+  const { channel, requests } = fixture(
+    () => Response.json(ids.slice(1, 4).map(packet)),
+    messageId => Response.json({ ...packet(messageId), referenced_message: nested })
+  );
+  expect(await replySourcesVisible(channel, guildId, channelId, history(4))).toBe(true);
+  expect(requests).toHaveLength(2);
+  expect(channel.messages.cache.has(nested.id)).toBe(false);
+  expect(sdk.users.cache.has(nested.author.id)).toBe(false);
+});

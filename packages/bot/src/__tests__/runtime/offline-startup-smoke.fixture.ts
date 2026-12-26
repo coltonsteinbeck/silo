@@ -5,7 +5,11 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mock } from 'bun:test';
 import { strict as assert } from 'node:assert';
 import type { AnalyticsEvent, TextGenerationResponse } from '@silo/core';
-import { runDiscordRegression, syntheticDiscordId } from './discord-regression.fixture';
+import {
+  runDiscordRegression,
+  syntheticDiscordId,
+  unrelatedMessage
+} from './discord-regression.fixture';
 
 // Run with: bun --no-env-file packages/bot/src/__tests__/runtime/offline-startup-smoke.fixture.ts
 // This runs the real startBot wiring with fake transports and synthetic configuration.
@@ -67,7 +71,7 @@ Object.assign(process.env, {
 });
 
 // Exercise the installed Langfuse processor and production masking without sending any data.
-const captureTraces = startupMembershipChange === 'regression' || delivery;
+const captureTraces = startupMembershipChange === 'regression' || editedHandoff || delivery;
 const { InMemorySpanExporter } = await import('@opentelemetry/sdk-trace-node');
 const exporter = new InMemorySpanExporter();
 let flushTraces: (() => Promise<void>) | undefined;
@@ -536,6 +540,18 @@ try {
       });
       assert.equal(timings.filter(row => 'url' in row).length, delivery ? 0 : 1);
       if (!delivery) assert(timings.filter(row => 'discordVisibility' in row).length >= 2);
+      if (editedHandoff) {
+        assert(
+          !JSON.stringify(
+            spans.map(span => [span.name, span.attributes, span.events, span.status])
+          ).includes(unrelatedMessage)
+        );
+        // Same requester, batched handoff, denied history, edited source, deleted source.
+        assert.deepEqual(
+          timings.slice(2, 7).map(row => 'discordVisibility' in row),
+          [false, true, false, true, true]
+        );
+      }
     }
     process.stdout.write('offline-discord-regression-passed\n');
     assert.equal(unexpectedFetchCount, 0, 'a network request was attempted');
