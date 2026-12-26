@@ -5,10 +5,17 @@ if (( $# > 1 )) || [[ $# = 1 && "$1" != --pr ]]; then
   exit 1
 fi
 head=$(git rev-parse HEAD)
-bun run test:regression
 if [[ $# = 1 ]]; then
-  bash scripts/run-regression-postgres.sh --pr
+  # The disposable database is isolated from the environment-free Bun suite.
+  # Always wait for database teardown, including when the suite fails.
+  bash scripts/run-regression-postgres.sh --pr &
+  database=$!
+  status=0
+  bun run test:regression || status=$?
+  wait "$database" || status=$?
+  if (( status != 0 )); then exit "$status"; fi
 else
+  bun run test:regression
   receipt=$(node scripts/verify-postgres.mjs) || { echo 'PostgreSQL verification failed.' >&2; exit 1; }
 fi
 env -i PATH="$PATH" HOME="$HOME" bun --no-env-file scripts/validate-radio-playback.ts --offline
