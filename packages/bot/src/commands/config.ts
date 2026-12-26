@@ -463,7 +463,7 @@ export class ConfigCommand implements Command {
         }
 
         case 'view': {
-          const config = await this.adminDb.getServerConfig(interaction.guildId);
+          const config = await this.adminDb.getConfigView(interaction.guildId);
           const alertsChannelId = await this.adminDb.getAlertsChannel(interaction.guildId);
           const alertsChannel = alertsChannelId ? `<#${alertsChannelId}>` : 'Not set';
           const buttons = new ActionRowBuilder<ButtonBuilder>();
@@ -478,7 +478,7 @@ export class ConfigCommand implements Command {
                   .setCustomId(`prompt_edit:${kind}:${guildId}:${requesterId}`)
               );
             }
-            const { prompt, enabled } = await this.adminDb.getSavedSystemPrompt(guildId, voice);
+            const { prompt, enabled } = config.savedPrompt(voice);
             return prompt
               ? promptStatus(prompt, enabled, await usesManagedPromptApproval(guildId, voice))
               : voice && !resolveManagedGuildPersonaPolicy(guildId)
