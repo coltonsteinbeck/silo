@@ -470,14 +470,21 @@ export async function runDiscordRegression({
     await onMessage({ ...firstEvent, id: syntheticDiscordId(8), guildId: 'other-guild' });
     assert.equal(claims.size, 1, 'an out-of-scope guild must not claim or read state');
 
+    const urlContext = await import('../../services/url-context');
+    const fetchContext = spyOn(urlContext, 'fetchUrlContextBlock').mockResolvedValue({
+      items: [],
+      block: ''
+    });
     sdkIngress.handle({
       ...packet,
       id: syntheticDiscordId(9),
       author: alice,
-      content: `<@${appId}> Describe how a bell works.`,
+      content: `<@${appId}> Describe how a bell works. https://example.invalid/bell`,
       mentions: [bot]
     });
     await Promise.all(pending);
+    assert.equal(fetchContext.mock.calls.length, 1);
+    fetchContext.mockRestore();
     assert.equal(modelInputs.length, 2, 'a distinct member and event must be processed');
     assert.match(JSON.stringify(modelInputs[1]), /Describe how a bell works/);
     assert(!JSON.stringify(modelInputs[1]).includes('Explain how a bicycle chain works'));

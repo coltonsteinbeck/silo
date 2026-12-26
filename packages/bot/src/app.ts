@@ -1479,6 +1479,7 @@ export async function startBot(): Promise<void> {
 
   // Handle mentions for conversational AI
   client.on(Events.MessageCreate, async message => {
+    const messageStart = performance.now();
     if (message.author.bot) return;
     if (!message.guildId) return;
     const botUserId = client.user?.id;
@@ -1614,6 +1615,8 @@ export async function startBot(): Promise<void> {
             tags: buildLangfuseTags(rootTraceMetadataInput)
           },
       async (messageTrace, langfuseTraceId) => {
+        const elapsed = (start: number) => Math.round(performance.now() - start);
+        const mentionTimingsMs: Record<string, number> = { admission: elapsed(messageStart) };
         const report = exportReply(langfuseTraceId);
         let deliveryStarted = false;
         const sendReply = (
@@ -1668,6 +1671,7 @@ export async function startBot(): Promise<void> {
           const inputModerationMode = deterministicRangeRequest
             ? ('deterministic_only' as const)
             : ('required' as const);
+          const replyConfigStart = performance.now();
           const memberPromise = message.member
             ? Promise.resolve(message.member)
             : message.guild!.members.cache.get(message.author.id)
@@ -1680,6 +1684,7 @@ export async function startBot(): Promise<void> {
             memberPromise,
             adminDb.getServerRuntimeConfig(guildId)
           ]);
+          mentionTimingsMs.replyMemberConfig = elapsed(replyConfigStart);
           const auxiliaryQuota = {
             middleware: quotaMiddleware,
             guildId,
@@ -1701,6 +1706,7 @@ export async function startBot(): Promise<void> {
             hasVisionInput ||
             (!deterministicRangeRequest && !isCurrentDateQuestion(userContent))
           ) {
+            const admissionQuotaStart = performance.now();
             const admission = await quotaMiddleware.checkQuota(
               guildId,
               message.author.id,
@@ -1708,6 +1714,7 @@ export async function startBot(): Promise<void> {
               hasVisionInput ? 'vision_tokens' : 'text_tokens',
               1
             );
+            mentionTimingsMs.admissionQuota = elapsed(admissionQuotaStart);
             if (!admission.allowed || admission.remaining <= 0) {
               await quotaMiddleware.markForResetNotification(
                 guildId,
@@ -1889,6 +1896,7 @@ export async function startBot(): Promise<void> {
             );
           }
 
+          const sentimentStart = performance.now();
           const promptSentiment =
             deterministicRangeRequest ||
             deterministicDateRequest ||
@@ -1896,6 +1904,7 @@ export async function startBot(): Promise<void> {
             isCurrentStatusFollowup(processedContent)
               ? classifyPromptDeterministic(processedContent)
               : await sentimentClassifier.classifyPrompt(processedContent, auxiliaryQuota);
+          mentionTimingsMs.sentiment = elapsed(sentimentStart);
           const sentimentApplied = shouldApplySentiment(promptSentiment);
           logger.info('Sentiment classification for prompt', {
             guildId,
@@ -1932,6 +1941,7 @@ export async function startBot(): Promise<void> {
 
           // === Phase 2: Config lookups (parallel — both are independent DB reads) ===
           const configStart = Date.now();
+          const quotaConfigStart = performance.now();
           const preferredProvider = managedPersona?.textProvider;
           const textWorkload = classifyTextWorkload(effectiveUserPrompt || processedContent);
           const textRoute = providers.getTextRoute(textWorkload, managedPersona || undefined, {
@@ -2035,6 +2045,7 @@ export async function startBot(): Promise<void> {
             runtimeCustomPrompt,
             runtimeCustomPromptGuardrails
           } = await resolveRuntimePrompt(guildId, systemPromptResult);
+          mentionTimingsMs.quotaConfig = elapsed(quotaConfigStart);
           const baseSystemPrompt = composeSystemPromptWithSafety(
             promptPolicy.effectivePrompt,
             managedSafeguardsEnabled
@@ -2175,6 +2186,16 @@ export async function startBot(): Promise<void> {
             deterministicDateRequest ||
             isCurrentStatusQuestion(processedContent) ||
             statusFollowup;
+          // Observe each completion independently. Promise.all still owns the original
+          // promises, including failures, and the overlapping times are not additive.
+          const observeStage = (key: string, start: number, task: Promise<unknown>) => {
+            if (!messageTrace) return;
+            const finish = () => {
+              mentionTimingsMs[key] = elapsed(start);
+            };
+            void task.then(finish, finish);
+          };
+          const memoryStart = performance.now();
           const memoryPromise = skipMemoryForCurrentInformation
             ? Promise.resolve({
                 context: '',
@@ -2221,12 +2242,15 @@ export async function startBot(): Promise<void> {
                 }
               })();
 
-          // Run history fetch and memory retrieval in parallel
+          if (!skipMemoryForCurrentInformation) observeStage('memory', memoryStart, memoryPromise);
+
+          let urlStart: number | undefined;
           const urlContextPromise = (async () => {
             if (!hasUrlContextCandidate(contentWithoutBotMention)) {
               return { items: [], block: '' };
             }
 
+            urlStart = performance.now();
             const urlSafety = await evaluatePromptSafety(conversationContext.mergedUserContent, {
               profile: 'strict_tool_input',
               source: 'url_context',
@@ -2268,6 +2292,8 @@ export async function startBot(): Promise<void> {
             });
           })();
 
+          if (urlStart !== undefined) observeStage('url', urlStart, urlContextPromise);
+          const historyStart = performance.now();
           const promptContextPromise = contextReuseDisabledForTurn
             ? Promise.resolve({
                 messages: [],
@@ -2294,6 +2320,8 @@ export async function startBot(): Promise<void> {
                 maxAgeMs: 30 * 60 * 1000
               });
 
+          if (!contextReuseDisabledForTurn)
+            observeStage('promptHistory', historyStart, promptContextPromise);
           const [promptContext, fetchedMemorySelection, urlContext] = await Promise.all([
             promptContextPromise,
             memoryPromise,
@@ -2303,6 +2331,7 @@ export async function startBot(): Promise<void> {
             promptContext.scope === 'reply_chain' &&
             promptContext.messages.some(row => row.requesterUserId !== message.author.id)
           ) {
+            const visibilityStart = performance.now();
             const channel = message.channel;
             const canRead =
               member &&
@@ -2333,6 +2362,7 @@ export async function startBot(): Promise<void> {
                   })
                 )
               ).every(Boolean);
+            if (canRead) mentionTimingsMs.discordVisibility = elapsed(visibilityStart);
             if (!visible) {
               promptContext.messages = [];
               promptContext.scope = 'none';
@@ -4006,6 +4036,7 @@ export async function startBot(): Promise<void> {
             textRoute.options.signal
           );
           if (!deliveredReply) return;
+          mentionTimingsMs.eventToReply = elapsed(messageStart);
 
           const outputWasReplaced =
             responseContent !== response.content ||
@@ -4039,6 +4070,7 @@ export async function startBot(): Promise<void> {
               totalResponseTimeMs: Date.now() - requestStart
             },
             metadata: {
+              mentionTimingsMs,
               ...buildLangfuseTraceMetadata({
                 ...generationMetadataInput,
                 provider: response.provider || generationMetadataInput.provider,

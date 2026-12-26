@@ -1,3 +1,4 @@
+import type { LangfuseSpanProcessorParams } from '@langfuse/otel';
 import { managedPolicyFixture } from '../fixtures/guild-policy';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -64,6 +65,26 @@ Object.assign(process.env, {
   AGENT_SEARCH_ENABLED: String(searchEnabled),
   LANGFUSE_ENABLED: 'false'
 });
+
+// Exercise the installed Langfuse processor and production masking without sending any data.
+const captureTraces = startupMembershipChange === 'regression' || delivery;
+const { InMemorySpanExporter } = await import('@opentelemetry/sdk-trace-node');
+const exporter = new InMemorySpanExporter();
+let flushTraces: (() => Promise<void>) | undefined;
+if (captureTraces) {
+  process.env.LANGFUSE_PUBLIC_KEY = 'fixture-public';
+  process.env.LANGFUSE_SECRET_KEY = 'fixture-secret';
+  process.env.LANGFUSE_BASE_URL = 'http://127.0.0.1:1';
+  const { LangfuseSpanProcessor } = await import('@langfuse/otel');
+  mock.module('@langfuse/otel', () => ({
+    LangfuseSpanProcessor: class extends LangfuseSpanProcessor {
+      constructor(options: LangfuseSpanProcessorParams) {
+        super({ ...options, exporter });
+        flushTraces = () => this.forceFlush();
+      }
+    }
+  }));
+}
 
 const discord = await import('discord.js');
 const SdkClient = discord.Client;
@@ -480,6 +501,40 @@ try {
         moderationUnavailable = true;
       }
     });
+    if (captureTraces) {
+      assert(flushTraces);
+      await flushTraces();
+      const spans = exporter.getFinishedSpans();
+      const timingKey = 'langfuse.observation.metadata.mentionTimingsMs';
+      const timed = spans.filter(span => timingKey in span.attributes);
+      assert(spans.some(span => span.name === 'discord.message.mention'));
+      // Denied sends, lost acknowledgments, early exits and recall replies have no timing sample.
+      assert.equal(timed.length, delivery ? 0 : 5);
+      const required = [
+        'admission',
+        'replyMemberConfig',
+        'admissionQuota',
+        'sentiment',
+        'quotaConfig',
+        'memory',
+        'promptHistory',
+        'eventToReply'
+      ];
+      const timings = timed.map(span => {
+        assert.equal(span.name, 'discord.message.mention');
+        const values = JSON.parse(String(span.attributes[timingKey]));
+        for (const key of required) assert(key in values, key);
+        for (const [key, ms] of Object.entries(values)) {
+          assert(required.includes(key) || key === 'discordVisibility' || key === 'url');
+          assert(
+            typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 && ms <= values.eventToReply
+          );
+        }
+        return values;
+      });
+      assert.equal(timings.filter(row => 'url' in row).length, delivery ? 0 : 1);
+      assert.equal(timings.filter(row => 'discordVisibility' in row).length, delivery ? 0 : 2);
+    }
     process.stdout.write('offline-discord-regression-passed\n');
     assert.equal(unexpectedFetchCount, 0, 'a network request was attempted');
   }
