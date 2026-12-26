@@ -413,22 +413,25 @@ test.each(['shutdown', 'deadline'])(
     const adapter = Object.assign(Object.create(PostgresAdapter.prototype), {
       pool
     }) as PostgresAdapter;
-    const control = new AbortController();
+    const shutdown = new AbortController();
+    const deadline = new AbortController();
+    const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
     try {
-      const pending = adapter.healthCheck(mode === 'shutdown' ? control.signal : undefined);
+      const pending = adapter.healthCheck(mode === 'shutdown' ? shutdown.signal : undefined);
       await started.promise;
-      if (mode === 'shutdown') control.abort();
-      const outcome = await Promise.race([
-        pending,
-        Bun.sleep(mode === 'shutdown' ? 100 : 3_500).then(() => 'stalled')
-      ]);
-      expect(outcome).toBe(false);
+      expect(timeout).toHaveBeenCalledWith(2_000);
+      expect(stalled.release).not.toHaveBeenCalled();
+      if (mode === 'shutdown') shutdown.abort();
+      else deadline.abort(new globalThis.DOMException('Health probe expired', 'TimeoutError'));
+      expect(await Promise.race([pending, Bun.sleep(100).then(() => 'stalled')])).toBe(false);
       expect(stalled.release).toHaveBeenCalledWith(true);
-      expect(await adapter.healthCheck()).toBe(true);
-      expect(healthy.release).toHaveBeenCalledTimes(1);
     } finally {
+      timeout.mockRestore();
       unresponsive.resolve({ rows: [] });
     }
+
+    expect(await adapter.healthCheck()).toBe(true);
+    expect(healthy.release).toHaveBeenCalledTimes(1);
   }
 );
 

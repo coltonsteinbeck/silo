@@ -310,28 +310,16 @@ describe('DigestCommand', () => {
       expect(history).not.toHaveBeenCalled();
     });
 
-    test('defers reply on execution', async () => {
+    test('defers and reports an empty period without requesting a summary', async () => {
       const interaction = createMockInteraction();
       interaction.options.getString = mock(() => '1h');
       interaction.options.getBoolean = mock(() => false);
-      // @ts-expect-error - mock channel
-      interaction.channel = { type: 0, messages: { fetch: mock(async () => new Map()) } };
 
       await command.execute(interaction as any);
 
-      expect(interaction.deferReply).toHaveBeenCalled();
-    });
-
-    test('handles no messages in period', async () => {
-      const interaction = createMockInteraction();
-      interaction.options.getString = mock(() => '1h');
-      interaction.options.getBoolean = mock(() => false);
-      // @ts-expect-error - mock channel
-      interaction.channel = { type: 0, messages: { fetch: mock(async () => new Map()) } };
-
-      await command.execute(interaction as any);
-
-      expect(interaction.deferReply).toHaveBeenCalled();
+      expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+      expect(interaction.editReply).toHaveBeenCalledWith('No messages found in the last hour.');
+      expect(mockRegistry.getTextRoute).not.toHaveBeenCalled();
     });
 
     test('generates digest with messages', async () => {
