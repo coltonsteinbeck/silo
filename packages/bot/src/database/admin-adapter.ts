@@ -779,8 +779,13 @@ export class AdminAdapter {
     totalVoiceMinutes: number;
     providerBreakdown: Record<string, number>;
   }> {
-    const result = await this.pool.query(
-      `SELECT
+    return (await this.getGuildCostAggregates([guildId]))[0]!;
+  }
+
+  private async getGuildCostAggregates(guildIds: string[]) {
+    // Keep the plain equality plan for /analytics and single-guild refreshes.
+    const single = guildIds.length === 1;
+    const aggregate = `SELECT
          COALESCE(SUM(input_tokens), 0) AS input_tokens,
          COALESCE(SUM(output_tokens), 0) AS output_tokens,
          COALESCE(SUM(images), 0) AS images,
@@ -806,39 +811,74 @@ export class AdminAdapter {
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) AS voice_cost,
                 COALESCE(SUM(CASE WHEN command = 'speak' THEN COALESCE(duration_ms, 0) / 60000.0 ELSE 0 END), 0) AS voice_minutes
            FROM analytics_events
-          WHERE guild_id = $1
+          WHERE guild_id = ${single ? '$1' : 'requested.id'}
             AND created_at >= NOW() - INTERVAL '30 days'
           GROUP BY provider
-       ) AS per_provider;`,
-      [guildId]
-    );
+       ) AS per_provider`;
+    const result = single
+      ? await this.pool.query(aggregate, guildIds)
+      : await this.pool.query(
+          `SELECT requested.id AS guild_id, summary.*
+           FROM unnest($1::text[]) AS requested(id)
+           CROSS JOIN LATERAL (${aggregate}) AS summary`,
+          [guildIds]
+        );
 
-    const row = result.rows[0] || {};
-    return {
-      inputTokens: Number(row.input_tokens) || 0,
-      outputTokens: Number(row.output_tokens) || 0,
-      images: Number(row.images) || 0,
-      totalCost: Number(row.total_cost) || 0,
-      textCostUsd: Number(row.text_cost) || 0,
-      imageCostUsd: Number(row.image_cost) || 0,
-      voiceCostUsd: Number(row.voice_cost) || 0,
-      unknownCostEvents: Number(row.unknown_cost_events) || 0,
-      totalVoiceMinutes: Number(row.voice_minutes) || 0,
-      providerBreakdown: row.provider_breakdown || {}
-    };
+    // Never rely on PostgreSQL row order to associate totals with a guild.
+    const byGuild = new Map(result.rows.map(row => [single ? guildIds[0] : row.guild_id, row]));
+    return guildIds.map(guildId => {
+      const row = byGuild.get(guildId) ?? {};
+      return {
+        inputTokens: Number(row.input_tokens) || 0,
+        outputTokens: Number(row.output_tokens) || 0,
+        images: Number(row.images) || 0,
+        totalCost: Number(row.total_cost) || 0,
+        textCostUsd: Number(row.text_cost) || 0,
+        imageCostUsd: Number(row.image_cost) || 0,
+        voiceCostUsd: Number(row.voice_cost) || 0,
+        unknownCostEvents: Number(row.unknown_cost_events) || 0,
+        totalVoiceMinutes: Number(row.voice_minutes) || 0,
+        providerBreakdown: row.provider_breakdown || {}
+      };
+    });
   }
 
   async upsertGuildCostSummary(guildId: string): Promise<void> {
-    const agg = await this.getGuildCostAggregate(guildId);
+    await this.upsertGuildCostSummaries([guildId]);
+  }
+
+  async upsertGuildCostSummaries(guildIds: string[]): Promise<void> {
+    if (!guildIds.length) return;
+    const aggregates = await this.getGuildCostAggregates(guildIds);
     const periodStart = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     const periodEnd = new Date();
+
+    const parameters: unknown[] = [];
+    const tuples = aggregates.map((agg, index) => {
+      const fields = [
+        guildIds[index],
+        periodStart,
+        periodEnd,
+        agg.inputTokens,
+        agg.outputTokens,
+        agg.images,
+        agg.totalVoiceMinutes,
+        agg.textCostUsd,
+        agg.imageCostUsd,
+        agg.voiceCostUsd,
+        JSON.stringify(agg.providerBreakdown),
+        agg.unknownCostEvents
+      ];
+      const placeholders = fields.map(field => '$' + parameters.push(field));
+      return `(${placeholders.join(', ')}, NOW())`;
+    });
 
     await this.pool.query(
       `INSERT INTO guild_cost_summary (
          guild_id, period_start, period_end, total_input_tokens, total_output_tokens,
          total_images, total_voice_minutes, text_cost_usd, image_cost_usd, voice_cost_usd,
          provider_breakdown, unknown_cost_events, last_updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+       ) VALUES ${tuples.join(', ')}
        ON CONFLICT (guild_id)
        DO UPDATE SET
          period_start = EXCLUDED.period_start,
@@ -853,20 +893,7 @@ export class AdminAdapter {
          provider_breakdown = EXCLUDED.provider_breakdown,
          unknown_cost_events = EXCLUDED.unknown_cost_events,
          last_updated_at = NOW()`,
-      [
-        guildId,
-        periodStart,
-        periodEnd,
-        agg.inputTokens,
-        agg.outputTokens,
-        agg.images,
-        agg.totalVoiceMinutes,
-        agg.textCostUsd,
-        agg.imageCostUsd,
-        agg.voiceCostUsd,
-        JSON.stringify(agg.providerBreakdown),
-        agg.unknownCostEvents
-      ]
+      parameters
     );
   }
 

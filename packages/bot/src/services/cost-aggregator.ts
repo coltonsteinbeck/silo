@@ -4,6 +4,8 @@ import { AdminAdapter } from '../database/admin-adapter';
 import { withLangfuseRootTrace, withLangfuseSpan } from '../telemetry/langfuse-client';
 import { buildLangfuseTags, buildLangfuseTraceMetadata } from '../telemetry/langfuse-metadata';
 
+const GUILD_BATCH_SIZE = 100;
+
 // Periodically aggregates 30-day costs per guild into guild_cost_summary
 export class CostAggregator {
   private interval: ReturnType<typeof setInterval> | null = null;
@@ -80,43 +82,63 @@ export class CostAggregator {
           let succeededGuilds = 0;
           const failedGuilds: string[] = [];
 
-          for (const guildId of guilds) {
-            const guildTraceContext = {
-              metadata: buildLangfuseTraceMetadata({
-                guildId,
-                messageType: 'scheduled-job',
-                commandName: 'cost-aggregation-guild'
-              }),
-              tags: buildLangfuseTags({
-                guildId,
-                messageType: 'scheduled-job',
-                commandName: 'cost-aggregation-guild'
-              })
-            };
-
-            try {
-              await withLangfuseSpan(
-                {
-                  name: 'cost-aggregation.upsert-guild-summary',
-                  metadata: {
-                    ...guildTraceContext.metadata,
-                    trigger
+          for (let offset = 0; offset < guilds.length; offset += GUILD_BATCH_SIZE) {
+            const batch = guilds.slice(offset, offset + GUILD_BATCH_SIZE);
+            if (batch.length > 1) {
+              try {
+                await withLangfuseSpan(
+                  {
+                    name: 'cost-aggregation.upsert-guild-summaries',
+                    metadata: { ...traceContext.metadata, trigger, guildCount: batch.length },
+                    tags: traceContext.tags
                   },
-                  tags: guildTraceContext.tags
-                },
-                async span => {
-                  await this.admin.upsertGuildCostSummary(guildId);
-                  span?.update({
-                    output: {
-                      status: 'completed'
-                    }
-                  });
-                }
-              );
-              succeededGuilds++;
-            } catch (error) {
-              logger.error(`Failed to aggregate costs for guild ${guildId}:`, error);
-              failedGuilds.push(guildId);
+                  async () => this.admin.upsertGuildCostSummaries(batch)
+                );
+                succeededGuilds += batch.length;
+                continue;
+              } catch (error) {
+                // One invalid row rolls back the whole statement. Keep healthy guilds independent.
+                logger.warn('Cost summary batch failed, retrying individually', error);
+              }
+            }
+            for (const guildId of batch) {
+              const guildTraceContext = {
+                metadata: buildLangfuseTraceMetadata({
+                  guildId,
+                  messageType: 'scheduled-job',
+                  commandName: 'cost-aggregation-guild'
+                }),
+                tags: buildLangfuseTags({
+                  guildId,
+                  messageType: 'scheduled-job',
+                  commandName: 'cost-aggregation-guild'
+                })
+              };
+
+              try {
+                await withLangfuseSpan(
+                  {
+                    name: 'cost-aggregation.upsert-guild-summary',
+                    metadata: {
+                      ...guildTraceContext.metadata,
+                      trigger
+                    },
+                    tags: guildTraceContext.tags
+                  },
+                  async span => {
+                    await this.admin.upsertGuildCostSummary(guildId);
+                    span?.update({
+                      output: {
+                        status: 'completed'
+                      }
+                    });
+                  }
+                );
+                succeededGuilds++;
+              } catch (error) {
+                logger.error(`Failed to aggregate costs for guild ${guildId}:`, error);
+                failedGuilds.push(guildId);
+              }
             }
           }
 
