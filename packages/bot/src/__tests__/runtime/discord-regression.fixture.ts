@@ -594,6 +594,42 @@ export async function runDiscordRegression({
       message_reference: { message_id: survivingId, channel_id: channelId, guild_id: guildId }
     };
     if (editedHandoff) {
+      previousRows.unshift(
+        ...previousRows.map((row, index) => ({
+          ...row,
+          discordMessageId: syntheticDiscordId(17 + index),
+          turnId: 'earlier'
+        }))
+      );
+      const sentinel = 'UNRELATED_MESSAGE_OUTSIDE_CHAIN';
+      const batch = spyOn(sdk.rest, 'get').mockResolvedValue([
+        { ...packet, id: syntheticDiscordId(88), content: sentinel },
+        ...previousRows.map(row => ({ ...packet, id: row.discordMessageId }))
+      ]);
+      sdkIngress.handle({ ...handoff, id: syntheticDiscordId(30), author: speaker });
+      await Promise.all(pending);
+      assert.equal(batch.mock.calls.length, 0, 'same requester skips visibility reads');
+      // Resolving the direct Discord reply still checks its two messages separately.
+      const directReads = checked.splice(0);
+      assert.equal(directReads.length, 2);
+
+      sdkIngress.handle({ ...handoff, id: syntheticDiscordId(31) });
+      await Promise.all(pending);
+      assert.equal(batch.mock.calls.length, 1);
+      assert.deepEqual(checked.splice(0), directReads);
+      assert(JSON.stringify(modelInputs.at(-1)).includes(originalText));
+      assert(!JSON.stringify([modelInputs, persisted]).includes(sentinel));
+      assert(!channel.messages.cache.has(syntheticDiscordId(88)));
+
+      Object.defineProperty(channel, 'permissionsFor', { value: () => ({ has: () => false }) });
+      sdkIngress.handle({ ...handoff, id: syntheticDiscordId(32) });
+      await Promise.all(pending);
+      assert.equal(batch.mock.calls.length, 1, 'denied history must not reach Discord');
+      assert.deepEqual(checked.splice(0), directReads);
+      assert(!JSON.stringify(modelInputs.at(-1)).includes(originalText));
+      Object.defineProperty(channel, 'permissionsFor', { value: () => ({ has: () => true }) });
+      batch.mockRestore();
+      previousRows.splice(0, 2);
       original._patch({
         id: originalId,
         content: 'Updated garden description.',
@@ -629,7 +665,7 @@ export async function runDiscordRegression({
     sdkIngress.handle({ ...handoff, id: syntheticDiscordId(22) });
     await Promise.all(pending);
     assert(checked.includes(originalId));
-    assert.equal(modelInputs.length, 4);
+    assert.equal(modelInputs.length, editedHandoff ? 7 : 4);
     assert(
       !JSON.stringify(modelInputs.at(-1)).includes(originalText),
       'a surviving bot reply must not restore the deleted prompt'

@@ -102,6 +102,7 @@ import { ScopedQuotaJournalReplay } from './database/local-quota-journal';
 import { voiceSessionManager } from './voice';
 import { CostAggregator } from './services/cost-aggregator';
 import { selectMemoryContext } from './services/memory-selector';
+import { replySourcesVisible } from './services/reply-visibility';
 import {
   createCurrentStatusSearch,
   isCurrentStatusSearchRequest,
@@ -2341,27 +2342,12 @@ export async function startBot(): Promise<void> {
                 ?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory]);
             const visible =
               canRead &&
-              (
-                await Promise.all(
-                  promptContext.messages.map(async row => {
-                    if (!row.discordMessageId || row.channelId !== message.channelId) return false;
-                    try {
-                      const source = await channel.messages.fetch({
-                        message: row.discordMessageId,
-                        force: true
-                      });
-                      return (
-                        source.id === row.discordMessageId &&
-                        source.channelId === row.channelId &&
-                        source.guildId === guildId &&
-                        source.editedTimestamp === null
-                      );
-                    } catch {
-                      return false;
-                    }
-                  })
-                )
-              ).every(Boolean);
+              (await replySourcesVisible(
+                channel,
+                guildId,
+                message.channelId,
+                promptContext.messages
+              ));
             if (canRead) mentionTimingsMs.discordVisibility = elapsed(visibilityStart);
             if (!visible) {
               promptContext.messages = [];
