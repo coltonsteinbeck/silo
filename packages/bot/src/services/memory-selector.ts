@@ -502,10 +502,14 @@ export async function selectMemoryContext(params: {
     /\bare\s+you\s+(?:a|an|the)?\s*\w+\b/i.test(content);
   const allowFallback = hasCue || isIdentityQuery;
 
-  const [semanticCandidates, serverLexicalCandidates, userLexicalCandidates] = await Promise.all([
+  const [semanticCandidates, [serverLexicalCandidates, userLexicalCandidates]] = await Promise.all([
     loadSemanticCandidates(db, registry, serverId, userId, content, candidateLimit, params.quota),
-    db.searchServerMemories(serverId, content, candidateLimit),
-    db.searchUserMemories(userId, content, candidateLimit)
+    db.searchLexicalMemories
+      ? db.searchLexicalMemories(serverId, userId, content, candidateLimit)
+      : Promise.all([
+          db.searchServerMemories(serverId, content, candidateLimit),
+          db.searchUserMemories(userId, content, candidateLimit)
+        ])
   ]);
 
   const semanticServerCount = semanticCandidates.filter(item => 'serverId' in item).length;

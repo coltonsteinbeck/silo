@@ -109,6 +109,13 @@ export interface DatabaseAdapter {
   disconnect(): Promise<void>;
   healthCheck(): Promise<boolean>;
 
+  searchLexicalMemories?(
+    serverId: string,
+    userId: string,
+    query: string,
+    limit: number
+  ): Promise<[ServerMemory[], UserMemory[]]>;
+
   // User Memory
   getUserMemoryCount(userId: string): Promise<number>;
   getAllMemoryCount(): Promise<number>;
