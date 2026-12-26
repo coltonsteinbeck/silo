@@ -30,7 +30,7 @@ function failureMessage(kind: AgentMediaResult['kind']): string {
 
 // A text-only fallback cannot vouch for an attachment.
 export function claimsImageDelivery(text: string): boolean {
-  return /(?:^|[.!?]\s+)(?:here(?:['’]s| is) (?:your|the) (?:generated )?(?:image|picture|photo)|image (?:generated|attached|sent)|i(?:['’]ve| have)? (?:attached|sent|uploaded|generated) (?:your|the|an) (?:image|picture|photo))(?=\s*(?:[.!:,]|$)| (?:of|successfully|for you)\b)/im.test(
+  return /(?:^|[.!?]\s+)(?:here(?:['’]s| is) (?:your|the) (?:generated )?(?:image|picture|photo)|(?:your )?image (?:is )?(?:generated|attached|sent)|i(?:['’]ve| have)? (?:attached|sent|uploaded|generated) (?:your|the|an) (?:image|picture|photo))(?=\s*(?:[.!:,]|$)| (?:of|successfully|for you)\b)/im.test(
     text.trim()
   );
 }

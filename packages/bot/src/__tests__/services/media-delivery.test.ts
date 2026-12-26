@@ -13,6 +13,7 @@ describe('media delivery', () => {
   test('distinguishes attachment claims from text about images', () => {
     expect(claimsImageDelivery('Image generated successfully')).toBe(true);
     expect(claimsImageDelivery('I generated an image for you')).toBe(true);
+    expect(claimsImageDelivery('Your image is attached.')).toBe(true);
     expect(claimsImageDelivery('Here is your image!')).toBe(true);
     expect(claimsImageDelivery('I attached the photo.')).toBe(true);
     expect(claimsImageDelivery('Here is your image prompt: sunset')).toBe(false);

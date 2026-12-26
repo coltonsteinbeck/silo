@@ -9,7 +9,13 @@ describe('agent intent router', () => {
     const route = await routeAgentIntent({ text, previousUserText });
     expect(route.intent).toBe('image_generate');
     expect(route.requestedTools[0]?.input?.prompt).toContain(previousUserText);
+    const watercolor = 'Generate me a watercolor of a lighthouse';
+    const repeat = await routeAgentIntent({ text, previousUserText: watercolor });
+    expect(repeat.intent).toBe('image_generate');
+    expect(repeat.requestedTools[0]?.input?.prompt).toBe(watercolor);
     for (const prior of [
+      'Generate me a critique of this painting',
+      'Create a review of this image',
       'Describe an image',
       'Generate me an image prompt',
       'Do not draw an image',
@@ -26,6 +32,9 @@ describe('agent intent router', () => {
     ['Can you generate me a portrait of a fox?', 'image_generate'],
     ['Generate me a watercolor of a lighthouse', 'image_generate'],
     ['Generate me an image with text', 'image_generate'],
+    ['Generate me a critique of this painting', 'answer'],
+    ['Generate me a comparison of watercolor and oil', 'answer'],
+    ['Generate me a critique of this image', 'answer'],
     ['Generate me a dragon', 'clarify'],
     ['Generate me one', 'clarify'],
     ['Generate me a poem about a portrait', 'answer'],

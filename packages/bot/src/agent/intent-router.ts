@@ -35,9 +35,22 @@ const IMAGE_GENERATE =
   /\b(draw|generate|create|make|render|design|illustrate)\b.{0,80}\b(image|picture|photo|art|poster|thumbnail|banner|icon|avatar|logo|wallpaper|sticker|illustration)\b/i;
 const DIRECT_GENERATE = /^(?:(?:can|could|would|will) you )?(?:please )?generate me\b/i;
 const TEXT_REQUEST =
-  /\b(?:list|poem|story|password|code|script|prompt|caption|description|instructions|ideas?|names?|essay|plan|recipe|song|text|summary|joke|email|title|bio|lyrics)\b/i;
-const VISUAL_REQUEST =
-  /\b(?:portrait|watercolou?r|painting|sketch|drawing|photograph|pic|render)\b/i;
+  /\b(?:list|critique|comparison|poem|story|password|code|script|prompt|caption|description|instructions|ideas?|names?|essay|plan|recipe|song|text|summary|joke|email|title|bio|lyrics)\b/i;
+// Match the requested deliverable, not a visual subject after "of" or "about".
+function directImageRequest(text: string): boolean {
+  const object =
+    text
+      .replace(DIRECT_GENERATE, '')
+      .trim()
+      .split(/\b(?:of|with|showing|featuring|about|for|on)\b/i, 1)[0]
+      ?.trim() ?? '';
+  return (
+    /\b(?:portrait|watercolou?r|painting|sketch|drawing|photograph|pic|render|image|picture|photo|art|poster|thumbnail|banner|icon|avatar|logo|wallpaper|sticker|illustration)[.!?]*$/i.test(
+      object
+    ) && !TEXT_REQUEST.test(object)
+  );
+}
+
 const IMAGE_EDIT =
   /\b(edit|modify|change|transform|turn this into|replace|remove|add)\b.{0,80}\b(image|picture|photo|poster|avatar|logo)\b/i;
 const IMAGE_BACKGROUND_EDIT =
@@ -155,7 +168,7 @@ export async function routeAgentIntent(input: IntentRouterInput): Promise<Intent
     };
   }
 
-  if (IMAGE_GENERATE.test(text) || (direct && VISUAL_REQUEST.test(text))) {
+  if (direct ? directImageRequest(text) : IMAGE_GENERATE.test(text)) {
     return {
       intent: 'image_generate',
       confidence: 0.9,
@@ -189,9 +202,9 @@ export async function routeAgentIntent(input: IntentRouterInput): Promise<Intent
       /^(?:another(?: one)?|one)(?: please)?[.!?]*$/i.test(
         text.replace(DIRECT_GENERATE, '').trim()
       ) &&
-      /^(?:please )?(?:draw|generate|create|render|illustrate)\b/i.test(prior) &&
-      IMAGE_GENERATE.test(prior) &&
-      !TEXT_REQUEST.test(prior) &&
+      (DIRECT_GENERATE.test(prior) ||
+        /^(?:please )?(?:draw|generate|create|render|illustrate)\b/i.test(prior)) &&
+      directImageRequest(prior) &&
       !IMAGE_FALSE_POSITIVE.test(prior) &&
       !VIDEO_GENERATE.test(prior)
     ) {
