@@ -5,6 +5,11 @@ permissions:
 
 env:
   BUN_VERSION: '1.4.5'
+  RELEASE_REGRESSION: >-
+    ${{ startsWith(github.base_ref || github.ref_name, 'release/') ||
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         startsWith(github.head_ref, 'release/')) }}
 
 on:
   push:
@@ -70,6 +75,12 @@ jobs:
       - name: Safety Regression Gate
         run: bun test packages/bot/src/__tests__/security/safety-regression.integration.test.ts
 
+      # Keep the disposable database off the runner that exercises disk recovery.
+      # Release runs instead produce a full receipt in test:discord-regression.
+      - name: Disposable PostgreSQL regression
+        if: env.RELEASE_REGRESSION == 'false'
+        run: bash scripts/run-regression-postgres.sh --pr
+
   build:
     runs-on: ubuntu-latest
     steps:
@@ -107,12 +118,6 @@ jobs:
         run: bun run build
 
       - name: Static checks and offline Discord regression
-        env:
-          RELEASE_REGRESSION: >-
-            ${{ startsWith(github.base_ref || github.ref_name, 'release/') ||
-                (github.event_name == 'pull_request' &&
-                 github.event.pull_request.head.repo.full_name == github.repository &&
-                 startsWith(github.head_ref, 'release/')) }}
         run: |
           set -euo pipefail
           # Both branches consume the completed build. Keep each failure visible.
@@ -126,7 +131,9 @@ jobs:
             if [[ "$RELEASE_REGRESSION" == true ]]; then
               bun run test:discord-regression
             else
-              bun run test:discord-regression --pr
+              test "$RELEASE_REGRESSION" = false
+              bun run test:regression
+              env -i PATH="$PATH" HOME="$HOME" bun --no-env-file scripts/validate-radio-playback.ts --offline
             fi
           ) &
           regression=$!
