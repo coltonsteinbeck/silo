@@ -1,10 +1,15 @@
+import type { LangfuseSpanProcessorParams } from '@langfuse/otel';
 import { managedPolicyFixture } from '../fixtures/guild-policy';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mock } from 'bun:test';
 import { strict as assert } from 'node:assert';
 import type { AnalyticsEvent, TextGenerationResponse } from '@silo/core';
-import { runDiscordRegression, syntheticDiscordId } from './discord-regression.fixture';
+import {
+  runDiscordRegression,
+  syntheticDiscordId,
+  unrelatedMessage
+} from './discord-regression.fixture';
 
 // Run with: bun --no-env-file packages/bot/src/__tests__/runtime/offline-startup-smoke.fixture.ts
 // This runs the real startBot wiring with fake transports and synthetic configuration.
@@ -64,6 +69,26 @@ Object.assign(process.env, {
   AGENT_SEARCH_ENABLED: String(searchEnabled),
   LANGFUSE_ENABLED: 'false'
 });
+
+// Exercise the installed Langfuse processor and production masking without sending any data.
+const captureTraces = startupMembershipChange === 'regression' || editedHandoff || delivery;
+const { InMemorySpanExporter } = await import('@opentelemetry/sdk-trace-node');
+const exporter = new InMemorySpanExporter();
+let flushTraces: (() => Promise<void>) | undefined;
+if (captureTraces) {
+  process.env.LANGFUSE_PUBLIC_KEY = 'fixture-public';
+  process.env.LANGFUSE_SECRET_KEY = 'fixture-secret';
+  process.env.LANGFUSE_BASE_URL = 'http://127.0.0.1:1';
+  const { LangfuseSpanProcessor } = await import('@langfuse/otel');
+  mock.module('@langfuse/otel', () => ({
+    LangfuseSpanProcessor: class extends LangfuseSpanProcessor {
+      constructor(options: LangfuseSpanProcessorParams) {
+        super({ ...options, exporter });
+        flushTraces = () => this.forceFlush();
+      }
+    }
+  }));
+}
 
 const discord = await import('discord.js');
 const SdkClient = discord.Client;
@@ -480,6 +505,54 @@ try {
         moderationUnavailable = true;
       }
     });
+    if (captureTraces) {
+      assert(flushTraces);
+      await flushTraces();
+      const spans = exporter.getFinishedSpans();
+      const timingKey = 'langfuse.observation.metadata.mentionTimingsMs';
+      const timed = spans.filter(span => timingKey in span.attributes);
+      assert(spans.some(span => span.name === 'discord.message.mention'));
+      // Denied sends, lost acknowledgments, early exits and recall replies have no timing sample.
+      const sent = analyticsEvents.filter(event => event.eventType === 'message_response');
+      assert.equal(timed.length, delivery ? 0 : sent.length);
+      if (!delivery) assert(sent.length >= 5);
+      const required = [
+        'admission',
+        'replyMemberConfig',
+        'admissionQuota',
+        'sentiment',
+        'quotaConfig',
+        'memory',
+        'promptHistory',
+        'eventToReply'
+      ];
+      const timings = timed.map(span => {
+        assert.equal(span.name, 'discord.message.mention');
+        const values = JSON.parse(String(span.attributes[timingKey]));
+        for (const key of required) assert(key in values, key);
+        for (const [key, ms] of Object.entries(values)) {
+          assert(required.includes(key) || key === 'discordVisibility' || key === 'url');
+          assert(
+            typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 && ms <= values.eventToReply
+          );
+        }
+        return values;
+      });
+      assert.equal(timings.filter(row => 'url' in row).length, delivery ? 0 : 1);
+      if (!delivery) assert(timings.filter(row => 'discordVisibility' in row).length >= 2);
+      if (editedHandoff) {
+        assert(
+          !JSON.stringify(
+            spans.map(span => [span.name, span.attributes, span.events, span.status])
+          ).includes(unrelatedMessage)
+        );
+        // Same requester, batched handoff, denied history, edited source, deleted source.
+        assert.deepEqual(
+          timings.slice(2, 7).map(row => 'discordVisibility' in row),
+          [false, true, false, true, true]
+        );
+      }
+    }
     process.stdout.write('offline-discord-regression-passed\n');
     assert.equal(unexpectedFetchCount, 0, 'a network request was attempted');
   }
