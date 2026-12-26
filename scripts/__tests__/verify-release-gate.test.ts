@@ -51,3 +51,55 @@ test('release review uses same-repository PR metadata with label-only operations
   expect(job.steps[0]!.run).not.toContain('gh label create');
   expect(source).not.toContain('uses:');
 });
+
+test('parallel build checks propagate either failure and keep full release regression', async () => {
+  const workflow = await Bun.file(
+    new URL('../../.github/workflows/ci.yml', import.meta.url)
+  ).text();
+  const { jobs } = Bun.YAML.parse(workflow) as {
+    jobs: {
+      build: { needs?: string[]; steps: { run?: string }[] };
+      'release-gate': { needs: string[] };
+      'safety-regression': { steps: { run?: string; if?: string }[] };
+    };
+  };
+  expect(jobs.build.needs).toBeUndefined();
+  expect(jobs['release-gate'].needs).toContain('safety-regression');
+  const database = jobs['safety-regression'].steps.find(
+    step => step.run === 'bash scripts/run-regression-postgres.sh --pr'
+  );
+  expect(database?.if).toBe("env.RELEASE_REGRESSION == 'false'");
+  const script = jobs.build.steps.find(step => step.run?.includes('test:discord-regression'))!.run;
+  const run = (fail: string, release = false) =>
+    Bun.spawnSync(
+      [
+        '/bin/bash',
+        '-c',
+        `
+      bun() { echo "$*"; [[ "$*" != "$FAIL" ]]; }
+      env() { [[ "$*" == *"scripts/validate-radio-playback.ts --offline" && "$FAIL" != radio ]]; }
+      ${script}
+    `
+      ],
+      {
+        env: {
+          HOME: '/tmp',
+          PATH: '/usr/bin:/bin',
+          FAIL: fail,
+          RELEASE_REGRESSION: String(release)
+        }
+      }
+    ).exitCode;
+  expect(run('')).toBe(0);
+  for (const command of [
+    'run type-check',
+    'lint',
+    'run format:check',
+    'run test:regression',
+    'radio'
+  ]) {
+    expect(run(command)).not.toBe(0);
+  }
+  expect(run('', true)).toBe(0);
+  expect(run('run test:discord-regression', true)).not.toBe(0);
+});
