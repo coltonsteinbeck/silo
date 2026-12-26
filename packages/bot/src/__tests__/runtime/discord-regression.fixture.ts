@@ -5,6 +5,8 @@ import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import type { AnalyticsEvent, TextGenerationResponse } from '@silo/core';
 import type * as Discord from 'discord.js';
 
+export const unrelatedMessage = 'UNRELATED_MESSAGE_OUTSIDE_CHAIN';
+
 export function syntheticDiscordId(sequence: number): string {
   return (10n ** 17n + BigInt(sequence)).toString();
 }
@@ -470,14 +472,21 @@ export async function runDiscordRegression({
     await onMessage({ ...firstEvent, id: syntheticDiscordId(8), guildId: 'other-guild' });
     assert.equal(claims.size, 1, 'an out-of-scope guild must not claim or read state');
 
+    const urlContext = await import('../../services/url-context');
+    const fetchContext = spyOn(urlContext, 'fetchUrlContextBlock').mockResolvedValue({
+      items: [],
+      block: ''
+    });
     sdkIngress.handle({
       ...packet,
       id: syntheticDiscordId(9),
       author: alice,
-      content: `<@${appId}> Describe how a bell works.`,
+      content: `<@${appId}> Describe how a bell works. https://example.invalid/bell`,
       mentions: [bot]
     });
     await Promise.all(pending);
+    assert.equal(fetchContext.mock.calls.length, 1);
+    fetchContext.mockRestore();
     assert.equal(modelInputs.length, 2, 'a distinct member and event must be processed');
     assert.match(JSON.stringify(modelInputs[1]), /Describe how a bell works/);
     assert(!JSON.stringify(modelInputs[1]).includes('Explain how a bicycle chain works'));
@@ -587,18 +596,69 @@ export async function runDiscordRegression({
       message_reference: { message_id: survivingId, channel_id: channelId, guild_id: guildId }
     };
     if (editedHandoff) {
+      previousRows.unshift(
+        ...previousRows.map((row, index) => ({
+          ...row,
+          discordMessageId: syntheticDiscordId(17 + index),
+          turnId: 'earlier'
+        }))
+      );
+      const batch = spyOn(sdk.rest, 'get').mockResolvedValue([
+        { ...packet, id: syntheticDiscordId(88), content: unrelatedMessage },
+        ...previousRows.map(row => ({ ...packet, id: row.discordMessageId }))
+      ]);
+      sdkIngress.handle({ ...handoff, id: syntheticDiscordId(30), author: speaker });
+      await Promise.all(pending);
+      assert.equal(batch.mock.calls.length, 0, 'same requester skips visibility reads');
+      // Resolving the direct Discord reply still checks its two messages separately.
+      const directReads = checked.splice(0);
+      assert.equal(directReads.length, 2);
+
+      sdkIngress.handle({ ...handoff, id: syntheticDiscordId(31) });
+      await Promise.all(pending);
+      assert.equal(batch.mock.calls.length, 1);
+      assert.deepEqual(checked.splice(0), directReads);
+      assert(JSON.stringify(modelInputs.at(-1)).includes(originalText));
+      assert(!JSON.stringify([modelInputs, persisted]).includes(unrelatedMessage));
+      assert(!channel.messages.cache.has(syntheticDiscordId(88)));
+
+      Object.defineProperty(channel, 'permissionsFor', { value: () => ({ has: () => false }) });
+      sdkIngress.handle({ ...handoff, id: syntheticDiscordId(32) });
+      await Promise.all(pending);
+      assert.equal(batch.mock.calls.length, 1, 'denied history must not reach Discord');
+      assert.deepEqual(checked.splice(0), directReads);
+      assert(!JSON.stringify(modelInputs.at(-1)).includes(originalText));
+      Object.defineProperty(channel, 'permissionsFor', { value: () => ({ has: () => true }) });
+      batch.mockRestore();
+      previousRows.splice(0, 2);
       original._patch({
         id: originalId,
         content: 'Updated garden description.',
         edited_timestamp: new Date().toISOString()
       });
     }
+    const exactRoutes = [originalId, survivingId].map(id =>
+      discord.Routes.channelMessage(channelId, id)
+    );
+    const exact = spyOn(sdk.rest, 'get').mockImplementation(async route => {
+      if (route === exactRoutes[0]) {
+        if (!sourceExists) throw new Error('Unknown message');
+        return {
+          ...packet,
+          id: originalId,
+          edited_timestamp: editedHandoff ? '2026-01-01T00:00:00Z' : null
+        };
+      }
+      assert.equal(route, exactRoutes[1]);
+      return { ...packet, id: survivingId };
+    });
     sdkIngress.handle({ ...handoff, id: syntheticDiscordId(21) });
     await Promise.all(pending);
-    assert(
-      checked.includes(originalId),
-      'a cross-member handoff must check the original at Discord'
+    assert.deepEqual(
+      exact.mock.calls.map(([route]) => route),
+      exactRoutes
     );
+    assert.deepEqual(checked, [survivingId, originalId]);
     assert.equal(
       JSON.stringify(modelInputs.at(-1)).includes(originalText),
       !editedHandoff,
@@ -635,10 +695,16 @@ export async function runDiscordRegression({
     // Keep the persisted and SDK snapshots stale to exercise the read-time privacy boundary independently.
     sourceExists = false;
     checked.length = 0;
+    exact.mockClear();
     sdkIngress.handle({ ...handoff, id: syntheticDiscordId(22) });
     await Promise.all(pending);
-    assert(checked.includes(originalId));
-    assert.equal(modelInputs.length, 4);
+    assert.deepEqual(
+      exact.mock.calls.map(([route]) => route),
+      exactRoutes
+    );
+    exact.mockRestore();
+    assert.deepEqual(checked, [survivingId, originalId]);
+    assert.equal(modelInputs.length, editedHandoff ? 7 : 4);
     assert(
       !JSON.stringify(modelInputs.at(-1)).includes(originalText),
       'a surviving bot reply must not restore the deleted prompt'
