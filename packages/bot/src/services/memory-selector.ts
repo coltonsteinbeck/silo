@@ -529,11 +529,14 @@ export async function selectMemoryContext(params: {
     candidateMap.set(memory.id, memory);
   }
 
+  let serverPoolEmpty = false;
   if (candidateMap.size === 0 && allowFallback) {
     const [recentServer, recentUser] = await Promise.all([
       db.getServerMemories(serverId, undefined, candidateLimit),
       db.getUserMemories(userId, undefined, candidateLimit)
     ]);
+    // Only an empty unfiltered read rules out older persona and lore rows this turn.
+    serverPoolEmpty = recentServer.length === 0;
     for (const memory of [...recentServer, ...recentUser]) {
       candidateMap.set(memory.id, memory);
     }
@@ -682,7 +685,7 @@ export async function selectMemoryContext(params: {
     };
   }
 
-  if (!allowFallback) {
+  if (!allowFallback || serverPoolEmpty) {
     return {
       context: '',
       selected: [],
