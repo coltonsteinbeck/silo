@@ -1,6 +1,6 @@
 import { Pool } from 'pg';
 import { logger } from '@silo/core';
-import { AdminAdapter } from '../database/admin-adapter';
+import { AdminAdapter, CostSummaryPoolUnavailable } from '../database/admin-adapter';
 import { withLangfuseRootTrace, withLangfuseSpan } from '../telemetry/langfuse-client';
 import { buildLangfuseTags, buildLangfuseTraceMetadata } from '../telemetry/langfuse-metadata';
 
@@ -79,7 +79,10 @@ export class CostAggregator {
         async span => {
           try {
             await this.admin.refreshGuildCostSummaries(guilds);
-          } catch {
+          } catch (error) {
+            // No row can make progress without a connection. Leave the
+            // remaining summaries untouched until the next scheduled run.
+            if (error instanceof CostSummaryPoolUnavailable) throw error;
             // PostgreSQL errors can contain a complete rejected summary. Keep
             // those details out of logs and automatic span exception recording.
             span?.update({
@@ -92,7 +95,8 @@ export class CostAggregator {
           span?.update({ output: { status: 'completed' } });
         }
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof CostSummaryPoolUnavailable) throw error;
       // A failed trace export must not replay a successful write or stop later batches.
       logger.warn('Cost summary tracing failed', { guildCount: guilds.length, written });
     }

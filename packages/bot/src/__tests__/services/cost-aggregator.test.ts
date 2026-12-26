@@ -4,6 +4,8 @@
 
 import { describe, test, expect, beforeEach, mock, spyOn } from 'bun:test';
 import { logger } from '@silo/core';
+import { AdminAdapter } from '../../database/admin-adapter';
+import type { Pool } from 'pg';
 import { CostAggregator } from '../../services/cost-aggregator';
 
 describe('CostAggregator', () => {
@@ -50,6 +52,34 @@ describe('CostAggregator', () => {
       [ids.slice(25, 50)],
       [['50']]
     ]);
+  });
+
+  test('bounds failed pool acquisitions across all guilds and recovers next tick', async () => {
+    const rows = Array.from({ length: 1000 }, (_, i) => ({ guild_id: String(i) }));
+    pool.query.mockResolvedValueOnce({ rows });
+    const client = {
+      query: mock(async (sql: string) =>
+        sql.includes('analytics_events')
+          ? { rows: [{ guild_id: 'g1' }, { guild_id: 'g2' }] }
+          : { rowCount: 2 }
+      ),
+      release: mock(() => {})
+    };
+    const connect = mock(async () => client);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      connect.mockRejectedValueOnce(new Error('private connection details'));
+    }
+    const admin = new AdminAdapter({ ...pool, connect } as unknown as Pool);
+    const job = new CostAggregator(admin);
+    await expect(job['aggregateAll']('startup')).rejects.toThrow(
+      'Cost summary refresh could not acquire a database connection after two attempts'
+    );
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(client.query).not.toHaveBeenCalled();
+    await job['aggregateAll']('interval');
+    expect(connect).toHaveBeenCalledTimes(4);
+    expect(client.query).toHaveBeenLastCalledWith('COMMIT');
+    expect(client.release).toHaveBeenCalledWith(false);
   });
 
   test('reports exact failure and recovery counts without exposing rejected summary data', async () => {

@@ -132,6 +132,12 @@ function isUndefinedColumnError(error: unknown): error is { code: string; messag
   );
 }
 
+export class CostSummaryPoolUnavailable extends Error {
+  constructor() {
+    super('Cost summary refresh could not acquire a database connection after two attempts');
+  }
+}
+
 export class AdminAdapter {
   constructor(private pool: Pool) {}
 
@@ -856,7 +862,14 @@ export class AdminAdapter {
   // The scheduled job owns this transaction. Keep the read and write on one
   // snapshot so a concurrent update aborts the write instead of overwriting newer totals.
   async refreshGuildCostSummaries(guildIds: string[]): Promise<void> {
-    const client = await this.pool.connect();
+    // Acquisition fails before any guild-specific work. Retry once for the
+    // whole batch without exposing connection details to logs or traces.
+    const client = await this.pool
+      .connect()
+      .catch(() => this.pool.connect())
+      .catch(() => {
+        throw new CostSummaryPoolUnavailable();
+      });
     let discard = false;
     try {
       // Bound lock waits and release locks if the worker disappears before COMMIT.
