@@ -40,10 +40,10 @@ export default [
         module: 'readonly',
         require: 'readonly'
       },
+      // Recommended rules only need syntax. The type-check script checks both workspaces.
       parserOptions: {
         ecmaVersion: 2022,
-        sourceType: 'module',
-        project: ['./packages/*/tsconfig.json']
+        sourceType: 'module'
       }
     },
     plugins: {
