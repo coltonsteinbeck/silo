@@ -278,6 +278,38 @@ export class AdminAdapter {
     return this.mapServerConfigRow(row);
   }
 
+  async getConfigView(guildId: string) {
+    const query = {
+      text: `SELECT auto_thread, memory_retention_days, rate_limit_multiplier,
+                    system_prompt, voice_system_prompt, system_prompt_enabled
+             FROM server_config WHERE guild_id = $1`,
+      values: [guildId],
+      query_timeout: PERMISSIONS_QUERY_TIMEOUT_MS
+    };
+    const { rows } = await this.pool.query<{
+      auto_thread: boolean | null;
+      memory_retention_days: number | null;
+      rate_limit_multiplier: string | null;
+      system_prompt: string | null;
+      voice_system_prompt: string | null;
+      system_prompt_enabled: boolean | null;
+    }>(query);
+    const row = rows[0];
+    return {
+      autoThread: row?.auto_thread,
+      memoryRetentionDays: row?.memory_retention_days,
+      rateLimitMultiplier: row?.rate_limit_multiplier,
+      // Keep prompt bodies out of serializable settings. Voice overrides never inherit text here.
+      savedPrompt(voice: boolean) {
+        if (isManagedGuildCustomPromptDisabled(guildId)) return { prompt: null, enabled: false };
+        return {
+          prompt: (voice ? row?.voice_system_prompt : row?.system_prompt) ?? null,
+          enabled: row?.system_prompt_enabled ?? true
+        };
+      }
+    };
+  }
+
   async getServerRuntimeConfig(
     guildId: string,
     forVoice = false

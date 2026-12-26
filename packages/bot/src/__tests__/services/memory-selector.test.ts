@@ -1,4 +1,5 @@
 import { describe, test, expect, mock } from 'bun:test';
+import { PostgresAdapter } from '../../database/postgres';
 import {
   isLoreMemoryExplicitlyReferenced,
   selectMemoryContext
@@ -32,6 +33,65 @@ const admittedQuota = {
 } as any;
 
 describe('selectMemoryContext', () => {
+  test('PostgreSQL searches both lexical scopes once and propagates query failures', async () => {
+    const db = new PostgresAdapter('postgresql://fixture:fixture@example.invalid/test_db');
+    const query = mock(async (_sql: string, _values: unknown[]) => ({ rows: [] }));
+    Object.defineProperty(db, 'pool', { value: { query } });
+    const select = () =>
+      selectMemoryContext({
+        db,
+        registry: { hasEmbeddingProvider: () => false } as any,
+        config: baseConfig,
+        serverId: 'guild-1',
+        userId: 'user-1',
+        content: 'coffee'
+      });
+
+    expect((await select()).selected).toEqual([]);
+    expect(query).toHaveBeenCalledTimes(1);
+    const [sql, values] = query.mock.calls[0]!;
+    expect(values).toEqual(['guild-1', 'user-1', '%coffee%', 12]);
+    expect(sql).not.toMatch(/SELECT \*|embedding/i);
+    const [server, user] = sql.split('UNION ALL');
+    expect(server).toContain('server_id = $1');
+    expect(server).toContain('expires_at IS NULL OR expires_at > NOW()');
+    expect(user).toContain('user_id = $2');
+    expect(user).toContain('AND expires_at > NOW()');
+    for (const scope of [server, user]) {
+      expect(scope).toContain('memory_content ILIKE $3');
+      expect(scope).toContain('ORDER BY created_at DESC LIMIT $4');
+    }
+
+    query.mockRejectedValueOnce(new Error('timeout'));
+    await expect(select()).rejects.toThrow('timeout');
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  test('combined lexical results keep server titles and personal rows distinct', async () => {
+    const db = new PostgresAdapter('postgresql://fixture:fixture@example.invalid/test_db');
+    const created = new Date('2026-01-01T00:00:00Z');
+    const row = {
+      user_id: 'u',
+      memory_content: 'coffee',
+      context_type: 'preference',
+      metadata: {},
+      expires_at: null,
+      created_at: created,
+      updated_at: created
+    };
+    const rows = [
+      { ...row, id: 's1', server_id: 'g', title: 'coffee menu' },
+      { ...row, id: 'u1', server_id: null, title: null, expires_at: created }
+    ];
+    Object.defineProperty(db, 'pool', { value: { query: async () => ({ rows }) } });
+    const [server, user] = await db.searchLexicalMemories('g', 'u', 'coffee', 1);
+    expect(server).toHaveLength(1);
+    expect(server[0]).toMatchObject({ id: 's1', serverId: 'g', title: 'coffee menu' });
+    expect(user).toHaveLength(1);
+    expect(user[0]).toMatchObject({ id: 'u1', userId: 'u', expiresAt: created });
+    expect(user[0]).not.toHaveProperty('serverId');
+  });
+
   test('requires the latest user message to explicitly reference selected lore', () => {
     const lore = {
       memoryContent: 'The third egg belongs to the screaming worm council.',

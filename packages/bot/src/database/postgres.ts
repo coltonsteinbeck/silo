@@ -225,6 +225,34 @@ interface ServerMemoryRow {
   updated_at: string;
 }
 
+function mapUserMemory(row: UserMemoryRow): UserMemory {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    memoryContent: row.memory_content,
+    contextType: row.context_type as UserMemory['contextType'],
+    metadata: row.metadata,
+    expiresAt: row.expires_at ? new Date(row.expires_at) : undefined,
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at)
+  };
+}
+
+function mapServerMemory(row: ServerMemoryRow): ServerMemory {
+  return {
+    id: row.id,
+    serverId: row.server_id,
+    userId: row.user_id,
+    memoryContent: row.memory_content,
+    title: row.title,
+    contextType: row.context_type as ServerMemory['contextType'],
+    metadata: row.metadata,
+    expiresAt: row.expires_at ? new Date(row.expires_at) : undefined,
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at)
+  };
+}
+
 interface ConversationMessageRow {
   id: string;
   guild_id: string;
@@ -1041,6 +1069,39 @@ export class PostgresAdapter implements DatabaseAdapter {
     };
   }
 
+  async searchLexicalMemories(
+    serverId: string,
+    userId: string,
+    query: string,
+    limit: number
+  ): Promise<[ServerMemory[], UserMemory[]]> {
+    // Limit each scope separately. Only server memories can have no expiry.
+    const result = await this.pool.query<ServerMemoryRow | (UserMemoryRow & { server_id: null })>(
+      `(SELECT id, server_id, user_id, title, memory_content, context_type, metadata,
+               expires_at, created_at, updated_at
+          FROM server_memory
+         WHERE server_id = $1 AND memory_content ILIKE $3
+           AND (expires_at IS NULL OR expires_at > NOW())
+         ORDER BY created_at DESC LIMIT $4)
+       UNION ALL
+       (SELECT id, NULL, user_id, NULL, memory_content, context_type, metadata,
+               expires_at, created_at, updated_at
+          FROM user_memory
+         WHERE user_id = $2 AND memory_content ILIKE $3 AND expires_at > NOW()
+         ORDER BY created_at DESC LIMIT $4)
+       ORDER BY server_id NULLS LAST, created_at DESC`,
+      [serverId, userId, `%${query}%`, limit]
+    );
+
+    const server: ServerMemory[] = [];
+    const user: UserMemory[] = [];
+    for (const row of result.rows) {
+      if (row.server_id === null) user.push(mapUserMemory(row));
+      else server.push(mapServerMemory(row));
+    }
+    return [server, user];
+  }
+
   async searchUserMemories(userId: string, query: string, limit = 20): Promise<UserMemory[]> {
     const result = await this.pool.query<UserMemoryRow>(
       `SELECT * FROM user_memory 
@@ -1049,16 +1110,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       [userId, `%${query}%`, limit]
     );
 
-    return result.rows.map(row => ({
-      id: row.id,
-      userId: row.user_id,
-      memoryContent: row.memory_content,
-      contextType: row.context_type as UserMemory['contextType'],
-      metadata: row.metadata,
-      expiresAt: row.expires_at ? new Date(row.expires_at) : undefined,
-      createdAt: new Date(row.created_at),
-      updatedAt: new Date(row.updated_at)
-    }));
+    return result.rows.map(mapUserMemory);
   }
 
   /**
@@ -1217,18 +1269,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       [serverId, `%${query}%`, limit]
     );
 
-    return result.rows.map(row => ({
-      id: row.id,
-      serverId: row.server_id,
-      userId: row.user_id,
-      memoryContent: row.memory_content,
-      title: row.title,
-      contextType: row.context_type as ServerMemory['contextType'],
-      metadata: row.metadata,
-      expiresAt: row.expires_at ? new Date(row.expires_at) : undefined,
-      createdAt: new Date(row.created_at),
-      updatedAt: new Date(row.updated_at)
-    }));
+    return result.rows.map(mapServerMemory);
   }
 
   async searchServerMemoriesByEmbedding(
