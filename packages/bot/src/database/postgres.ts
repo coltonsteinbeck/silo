@@ -1572,6 +1572,12 @@ export class PostgresAdapter implements DatabaseAdapter {
       WHERE d.guild_id = message.guild_id AND d.channel_id = message.channel_id
         AND d.message_id = message.discord_message_id)`;
     // Replies fetch references from Discord. Stored quotations can outlive an edit or deletion.
+    // Project before the same-user JSON aggregation and the direct reply read.
+    const promptRows =
+      '(SELECT id,guild_id,channel_id,user_id,discord_message_id,prompt_hash,role,content,' +
+      'reply_to_message_id,reply_to_user_id,NULL::text AS referenced_content,image_summary,' +
+      'turn_id,turn_sequence,requester_user_id,prompt_eligible,safety_state,safety_categories,' +
+      'created_at FROM conversation_messages)';
     const promptMessage = (row: ConversationMessageRow) => ({
       ...this.mapConversationMessageRow(row),
       referencedContent: null
@@ -1665,7 +1671,7 @@ export class PostgresAdapter implements DatabaseAdapter {
              ELSE NULL
            END AS reply_ancestor_exclusion_reason
          FROM selected_turns
-         JOIN conversation_messages message ON message.turn_id = selected_turns.turn_id
+         JOIN ${promptRows} message ON message.turn_id = selected_turns.turn_id
          WHERE message.prompt_eligible = TRUE
          ORDER BY selected_turns.depth DESC, message.turn_sequence ASC`,
         [
@@ -1802,7 +1808,7 @@ export class PostgresAdapter implements DatabaseAdapter {
            '[]'::jsonb
          ) AS messages
          FROM selected_turns selected
-         JOIN conversation_messages message ON message.turn_id = selected.turn_id
+         JOIN ${promptRows} message ON message.turn_id = selected.turn_id
        ),
        exclusion_counts AS (
          SELECT exclusion_reason, COUNT(*)::int AS reason_count
