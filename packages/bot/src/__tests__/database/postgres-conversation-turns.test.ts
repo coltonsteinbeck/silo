@@ -335,84 +335,87 @@ describe('PostgresAdapter prompt context', () => {
 });
 
 describe('PostgresAdapter storeConversationTurn', () => {
-  test('stores user then assistant atomically with explicit sequence and one transaction timestamp', async () => {
+  function fixture(insert: readonly ConversationRow[] | Error, allowed = true) {
     const calls: Array<{ sql: string; params?: unknown[] }> = [];
     const client = {
-      query: mock(async (sql: string, params?: unknown[]) => {
+      query: async (sql: string, params?: unknown[]) => {
         calls.push({ sql, params });
-        if (sql.includes('conversation_write_allowed'))
-          return { rows: [{ allowed: true }], rowCount: 1 };
-        if (!sql.includes('INSERT INTO conversation_messages')) {
-          return { rows: [], rowCount: 0 };
-        }
-
-        const sequence = params?.[12] as 0 | 1;
-        const role = params?.[5] as 'user' | 'assistant';
-        return {
-          rows: [
-            conversationRow({
-              id:
-                sequence === 0
-                  ? '00000000-0000-4000-8000-000000000001'
-                  : '00000000-0000-4000-8000-000000000002',
-              user_id: params?.[2] as string,
-              discord_message_id: params?.[3] as string,
-              role,
-              content: params?.[6] as string,
-              turn_sequence: sequence
-            })
-          ],
-          rowCount: 1
-        };
-      }),
-      release: mock(() => {})
-    };
-    const connect = mock(async () => client);
-    const adapter = adapterWithPool({ connect });
-
-    const stored = await adapter.storeConversationTurn(conversationTurn());
-
-    expect(calls.map(call => call.sql.trim().split(/\s+/)[0])).toEqual([
-      'BEGIN',
-      'SELECT',
-      'INSERT',
-      'INSERT',
-      'COMMIT'
-    ]);
-    const inserts = calls.filter(call => call.sql.includes('INSERT INTO conversation_messages'));
-    expect(inserts.map(call => call.params?.[5])).toEqual(['user', 'assistant']);
-    expect(inserts.map(call => call.params?.[12])).toEqual([0, 1]);
-    expect(inserts.every(call => call.sql.includes('transaction_timestamp()'))).toBe(true);
-    expect(stored.map(message => message.role)).toEqual(['user', 'assistant']);
-    expect(client.release).toHaveBeenCalledTimes(1);
-  });
-
-  test('rolls back both rows when the assistant insert fails', async () => {
-    let insertCount = 0;
-    const client = {
-      query: mock(async (sql: string) => {
-        if (sql.includes('conversation_write_allowed'))
-          return { rows: [{ allowed: true }], rowCount: 1 };
+        if (sql.includes('conversation_write_allowed')) return { rows: [{ allowed }] };
         if (sql.includes('INSERT INTO conversation_messages')) {
-          insertCount += 1;
-          if (insertCount === 2) {
-            throw new Error('assistant insert failed');
-          }
-          return { rows: [conversationRow()], rowCount: 1 };
+          if (insert instanceof Error) throw insert;
+          return { rows: insert };
         }
-        return { rows: [], rowCount: 0 };
-      }),
+        return { rows: [] };
+      },
       release: mock(() => {})
     };
-    const adapter = adapterWithPool({ connect: mock(async () => client) });
+    return {
+      adapter: adapterWithPool({ connect: async () => client }),
+      release: client.release,
+      calls,
+      statements: () => calls.map(call => call.sql.trim().split(/\s+/)[0])
+    };
+  }
 
-    await expect(adapter.storeConversationTurn(conversationTurn())).rejects.toThrow(
-      'assistant insert failed'
-    );
+  test('inserts both messages once and restores turn order even if RETURNING is reversed', async () => {
+    const assistant = conversationRow({
+      id: '00000000-0000-4000-8000-000000000002',
+      user_id: 'assistant-1',
+      discord_message_id: 'discord-assistant-1',
+      role: 'assistant',
+      content: 'Hi there',
+      turn_sequence: 1
+    });
+    const { adapter, calls, statements, release } = fixture([assistant, conversationRow()]);
+    const turn = conversationTurn();
+    turn.assistantMessage.replyToMessageId = turn.userMessage.discordMessageId;
+    const stored = await adapter.storeConversationTurn(turn);
 
-    expect(client.query.mock.calls.some(call => call[0] === 'ROLLBACK')).toBe(true);
-    expect(client.release).toHaveBeenCalledTimes(1);
+    expect(statements()).toEqual(['BEGIN', 'SELECT', 'INSERT', 'COMMIT']);
+    expect(calls[1]?.params).toEqual([
+      'guild-1',
+      'channel-1',
+      ['discord-user-1', 'discord-assistant-1', 'discord-user-1'],
+      turn.sourceCreatedAt
+    ]);
+    expect(calls[2]?.sql.match(/transaction_timestamp\(\)/g)).toHaveLength(2);
+    const params = calls[2]?.params;
+    expect(params?.slice(0, 4)).toEqual(['guild-1', 'channel-1', 'prompt-hash-1', turn.turnId]);
+    expect(params?.slice(4, 8)).toEqual(['requester-1', true, 'allowed', '[]']);
+    expect(params?.slice(8, 12)).toEqual(['requester-1', 'discord-user-1', 'user', 'Hello']);
+    expect(params?.slice(12, 16)).toEqual([null, null, null, null]);
+    expect(params?.slice(16, 20)).toEqual([
+      'assistant-1',
+      'discord-assistant-1',
+      'assistant',
+      'Hi there'
+    ]);
+    expect(params?.slice(20)).toEqual(['discord-user-1', null, null, null]);
+    expect(stored.map(message => message.role)).toEqual(['user', 'assistant']);
+    expect(release).toHaveBeenCalledTimes(1);
   });
+
+  test('commits without inserting when admission is denied', async () => {
+    const { adapter, statements, release } = fixture([], false);
+    expect(await adapter.storeConversationTurn(conversationTurn())).toEqual([]);
+    expect(statements()).toEqual(['BEGIN', 'SELECT', 'COMMIT']);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  for (const [reason, result] of [
+    ['insert failure', new Error('insert failed')],
+    ['missing row', [conversationRow()]],
+    ['duplicate sequence', [conversationRow(), conversationRow()]]
+  ] as const) {
+    test(`rolls back both messages on ${reason}`, async () => {
+      const { adapter, statements, release } = fixture(result);
+      await expect(adapter.storeConversationTurn(conversationTurn())).rejects.toThrow(
+        result instanceof Error ? 'insert failed' : 'Incomplete conversation turn'
+      );
+      expect(statements()).toEqual(['BEGIN', 'SELECT', 'INSERT', 'ROLLBACK']);
+      expect(release).toHaveBeenCalledTimes(1);
+    });
+  }
 
   test('rejects unsafe eligible state before opening a transaction', async () => {
     const connect = mock(async () => {

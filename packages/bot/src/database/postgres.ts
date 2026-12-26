@@ -1857,10 +1857,8 @@ export class PostgresAdapter implements DatabaseAdapter {
     }
 
     const client = await this.pool.connect();
-    const rows = [
-      { ...turn.userMessage, turnSequence: 0 },
-      { ...turn.assistantMessage, turnSequence: 1 }
-    ];
+    const userMessage = { ...turn.userMessage };
+    const rows = [userMessage, { ...turn.assistantMessage }];
 
     let transactionStarted = false;
     try {
@@ -1869,77 +1867,61 @@ export class PostgresAdapter implements DatabaseAdapter {
       const admission = await client.query<{ allowed: boolean }>(
         'SELECT app_private.conversation_write_allowed($1,$2,$3::text[],$4) AS allowed',
         [
-          turn.userMessage.guildId,
-          turn.userMessage.channelId,
+          userMessage.guildId,
+          userMessage.channelId,
           rows
             .flatMap(message => [message.discordMessageId, message.replyToMessageId])
             .filter(Boolean),
-          turn.sourceCreatedAt ?? discordSourceCreatedAt(turn.userMessage.discordMessageId)
+          turn.sourceCreatedAt ?? discordSourceCreatedAt(userMessage.discordMessageId)
         ]
       );
       if (admission.rows[0]?.allowed !== true) {
         await client.query('COMMIT');
         return [];
       }
-      const stored: ConversationMessageRow[] = [];
-
-      for (const message of rows) {
-        const result = await client.query<ConversationMessageRow>(
-          `INSERT INTO conversation_messages (
-             guild_id,
-             channel_id,
-             user_id,
-             discord_message_id,
-             prompt_hash,
-             role,
-             content,
-             reply_to_message_id,
-             reply_to_user_id,
-             referenced_content,
-             image_summary,
-             turn_id,
-             turn_sequence,
-             requester_user_id,
-             prompt_eligible,
-             safety_state,
-             safety_categories,
-             created_at
-           )
-           VALUES (
-             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-             $12, $13, $14, $15, $16, $17::jsonb, transaction_timestamp()
-           )
-           RETURNING *`,
-          [
-            message.guildId,
-            message.channelId,
+      const result = await client.query<ConversationMessageRow>(
+        `INSERT INTO conversation_messages (
+           guild_id, channel_id, prompt_hash, turn_id, requester_user_id,
+           prompt_eligible, safety_state, safety_categories, created_at, turn_sequence,
+           user_id, discord_message_id, role, content, reply_to_message_id,
+           reply_to_user_id, referenced_content, image_summary
+         ) VALUES
+           ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, transaction_timestamp(), 0,
+            $9, $10, $11, $12, $13, $14, $15, $16),
+           ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, transaction_timestamp(), 1,
+            $17, $18, $19, $20, $21, $22, $23, $24)
+         RETURNING *`,
+        [
+          userMessage.guildId,
+          userMessage.channelId,
+          userMessage.promptHash,
+          turn.turnId,
+          turn.requesterUserId,
+          turn.promptEligible,
+          turn.safetyState,
+          JSON.stringify(turn.safetyCategories),
+          ...rows.flatMap(message => [
             message.userId,
             message.discordMessageId ?? null,
-            message.promptHash,
             message.role,
             message.content,
             message.replyToMessageId ?? null,
             message.replyToUserId ?? null,
             message.referencedContent ?? null,
-            message.imageSummary ?? null,
-            turn.turnId,
-            message.turnSequence,
-            turn.requesterUserId,
-            turn.promptEligible,
-            turn.safetyState,
-            JSON.stringify(turn.safetyCategories)
-          ]
-        );
+            message.imageSummary ?? null
+          ])
+        ]
+      );
 
-        const row = result.rows[0];
-        if (!row) {
-          throw new Error(`Failed to store conversation turn sequence ${message.turnSequence}`);
-        }
-        stored.push(row);
+      // RETURNING does not guarantee row order.
+      const user = result.rows.find(row => row.turn_sequence === 0);
+      const assistant = result.rows.find(row => row.turn_sequence === 1);
+      if (result.rows.length !== 2 || !user || !assistant) {
+        throw new Error('Incomplete conversation turn');
       }
 
       await client.query('COMMIT');
-      return stored.map(row => this.mapConversationMessageRow(row));
+      return [this.mapConversationMessageRow(user), this.mapConversationMessageRow(assistant)];
     } catch (error) {
       if (transactionStarted) {
         await client.query('ROLLBACK');
