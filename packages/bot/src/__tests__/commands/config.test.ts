@@ -48,21 +48,6 @@ describe('ConfigCommand', () => {
     command = new ConfigCommand(mockAdminDb, mockPermissions);
   });
 
-  describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('config');
-    });
-
-    test('has correct description', () => {
-      expect(command.data.description).toBe('Configure server settings');
-    });
-
-    test('is not allowed in DMs', () => {
-      const json = command.data.toJSON();
-      expect(json.dm_permission).toBe(false);
-    });
-  });
-
   describe('execute', () => {
     test('rejects non-guild usage', async () => {
       const interaction = createMockInteraction({

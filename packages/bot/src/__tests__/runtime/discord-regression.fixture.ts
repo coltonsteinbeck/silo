@@ -67,7 +67,7 @@ export async function runDiscordRegression({
     search: ['search'],
     'server-memory-set': ['memory'],
     speak: ['speak'],
-    stopspeaking: ['stopspeaking'],
+    stopspeaking: ['speak', 'index'],
     thread: ['thread'],
     'user-memory-set': ['memory', 'user-memory-set.sentiment'],
     video: ['video']

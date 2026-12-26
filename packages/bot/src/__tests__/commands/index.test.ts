@@ -61,13 +61,14 @@ describe('createCommands', () => {
       'help'
     ];
 
-    expect(commands.size).toBeGreaterThanOrEqual(expectedCommands.length);
-    for (const cmdName of expectedCommands) {
-      expect(commands.has(cmdName)).toBe(true);
-    }
+    expect([...commands.keys()].sort()).toEqual(expectedCommands.sort());
     for (const [name, cmd] of commands) {
-      expect(cmd.data).toBeDefined();
-      expect(cmd.data.name).toBe(name);
+      const json = cmd.data.toJSON();
+      expect(json.name).toBe(name);
+      expect(json.description.trim().length).toBeGreaterThan(0);
+      if (['admin', 'analytics', 'config', 'mod'].includes(name))
+        expect(json.dm_permission).toBe(false);
+      if (name === 'stopspeaking') expect(json.options ?? []).toEqual([]);
       expect(typeof cmd.execute).toBe('function');
     }
   });

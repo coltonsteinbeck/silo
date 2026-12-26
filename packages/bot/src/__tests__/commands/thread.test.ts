@@ -69,14 +69,6 @@ describe('ThreadCommand', () => {
   });
 
   describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('thread');
-    });
-
-    test('has correct description', () => {
-      expect(command.data.description).toContain('thread');
-    });
-
     test('has name option', () => {
       const json = command.data.toJSON();
       const nameOption = json.options?.find(opt => opt.name === 'name');

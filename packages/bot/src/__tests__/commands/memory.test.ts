@@ -62,16 +62,6 @@ describe('ViewMemoryCommand', () => {
     command = new ViewMemoryCommand(mockDb, mockPermissions);
   });
 
-  describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('memory-view');
-    });
-
-    test('has correct description', () => {
-      expect(command.data.description).toBe('View your stored memories');
-    });
-  });
-
   describe('execute', () => {
     test('defers reply with ephemeral', async () => {
       const interaction = createMockInteraction({
@@ -201,12 +191,6 @@ describe('UserMemorySetCommand', () => {
       ORIGINAL_USER_SAFETY_GATES.hasUnsafeSexualContext;
 
     command = new UserMemorySetCommand(mockDb, mockRegistry, admittedQuota);
-  });
-
-  describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('user-memory-set');
-    });
   });
 
   describe('execute', () => {
@@ -463,12 +447,6 @@ describe('ServerMemorySetCommand', () => {
       ORIGINAL_SERVER_SAFETY_GATES.hasUnsafeSexualContext;
 
     command = new ServerMemorySetCommand(mockDb, mockPermissions, mockRegistry, admittedQuota);
-  });
-
-  describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('server-memory-set');
-    });
   });
 
   describe('execute', () => {
@@ -876,12 +854,6 @@ describe('ClearMemoryCommand', () => {
       canModerate: mock(async () => true)
     };
     command = new ClearMemoryCommand(mockDb, mockPermissions);
-  });
-
-  describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('memory-clear');
-    });
   });
 
   describe('execute', () => {

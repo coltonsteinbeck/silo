@@ -67,14 +67,6 @@ describe('DigestCommand', () => {
   });
 
   describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('digest');
-    });
-
-    test('has correct description', () => {
-      expect(command.data.description).toContain('digest');
-    });
-
     test('has period option', () => {
       const json = command.data.toJSON();
       const periodOption = json.options?.find(opt => opt.name === 'period');

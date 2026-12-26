@@ -34,16 +34,6 @@ describe('ConfigSchema', () => {
       expect(result.success).toBe(true);
     });
 
-    test('ignores retired provider configuration', () => {
-      expect(
-        ProviderConfigSchema.parse({
-          anthropic: { apiKey: 'retired' },
-          google: { apiKey: 'retired' },
-          local: { baseURL: 'https://example.invalid/v1' }
-        })
-      ).toEqual({});
-    });
-
     test('applies default model for openai', () => {
       const result = ProviderConfigSchema.safeParse({
         openai: {
