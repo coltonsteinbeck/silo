@@ -98,6 +98,7 @@ describe('PostgresAdapter prompt context', () => {
           turn_id: turnId,
           discord_message_id: `discord-user-${index + 1}`,
           content: `User ${index + 1}`,
+          referenced_content: 'stale quotation',
           created_at: `2026-07-09T12:0${index}:00.000Z`
         }),
         conversationRow({
@@ -136,6 +137,8 @@ describe('PostgresAdapter prompt context', () => {
 
     const [sql, params] = query.mock.calls[0] as unknown as [string, unknown[]];
     expect(sql).toContain('WHERE message.guild_id = $1');
+    expect(sql).toContain('NULL::text AS referenced_content');
+    expect(result.messages[0]?.referencedContent).toBeNull();
     expect(sql).toContain('AND message.requester_user_id = $4');
     expect(sql).toContain("COUNT(*) FILTER (WHERE turn_sequence = 0 AND role = 'user')");
     expect(sql).toContain("COUNT(*) FILTER (WHERE turn_sequence = 1 AND role = 'assistant')");
@@ -205,7 +208,7 @@ describe('PostgresAdapter prompt context', () => {
     const olderTurnId = '00000000-0000-4000-8000-000000000020';
     const newerTurnId = '00000000-0000-4000-8000-000000000030';
     const rows = [
-      conversationRow({ turn_id: olderTurnId }),
+      conversationRow({ turn_id: olderTurnId, referenced_content: 'stale quotation' }),
       conversationRow({
         id: '00000000-0000-4000-8000-000000000021',
         turn_id: olderTurnId,
@@ -243,6 +246,8 @@ describe('PostgresAdapter prompt context', () => {
 
     const [sql, params] = query.mock.calls[0] as unknown as [string, unknown[]];
     expect(sql).toContain('WITH RECURSIVE eligible_turns AS');
+    expect(sql).toContain('NULL::text AS referenced_content');
+    expect(result.messages[0]?.referencedContent).toBeNull();
     expect(sql).toContain('JOIN eligible_turns eligible ON eligible.turn_id = candidate.turn_id');
     expect(sql).toContain("created_at >= NOW() - ($6 * INTERVAL '1 millisecond')");
     expect(sql).toContain('JOIN conversation_messages current_user_message');
