@@ -707,6 +707,19 @@ export async function runDiscordRegression({
       quotaAccuracy.slice(accuracyStart).map(args => args.at(-1)),
       [7, 4]
     );
+    nextTextResponses.push({ content: 'Done! Here’s your image of a fox.', model: 'fixture-text' });
+    sdkIngress.handle({
+      ...packet,
+      id: syntheticDiscordId(39),
+      content: `<@${appId}> Tell me about a fox.`,
+      mentions: [bot]
+    });
+    await Promise.all(pending);
+    assert.equal(
+      responses.at(-1)?.content,
+      'No image is attached. You can request one with /draw.'
+    );
+    assert(!JSON.stringify(persisted).includes('Here’s your image of a fox.'));
     const requestsBeforeOutage = modelInputs.length;
     const repliesBeforeOutage = responses.length;
     disableModeration();

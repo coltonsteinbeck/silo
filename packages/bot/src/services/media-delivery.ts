@@ -28,6 +28,13 @@ function failureMessage(kind: AgentMediaResult['kind']): string {
   return `Could not upload ${kind} inline. Please try again in a moment.`;
 }
 
+// A text-only fallback cannot vouch for an attachment.
+export function claimsImageDelivery(text: string): boolean {
+  return /(?:^|[.!?]\s+)(?:here(?:['’]s| is) (?:your|the) (?:generated )?(?:image|picture|photo)|image (?:generated|attached|sent)|i(?:['’]ve| have)? (?:attached|sent|uploaded|generated) (?:your|the|an) (?:image|picture|photo))(?=\s*(?:[.!:,]|$)| of\b)/im.test(
+    text.trim()
+  );
+}
+
 export function resolveDeliverableMediaResult(
   media: AgentMediaResult | null | undefined,
   outputBlockedBySafety: boolean

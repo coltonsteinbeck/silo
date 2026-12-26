@@ -4,6 +4,27 @@ import { routeAgentIntent } from '../../agent/intent-router';
 
 describe('agent intent router', () => {
   test.each([
+    ['Can you generate me a portrait of a fox?', 'image_generate'],
+    ['Generate me a watercolor of a lighthouse', 'image_generate'],
+    ['Generate me an image with text', 'image_generate'],
+    ['Generate me a dragon', 'clarify'],
+    ['Generate me one', 'clarify'],
+    ['Generate me a poem about a portrait', 'answer'],
+    ['Generate me a list of image models', 'answer'],
+    ['Generate me a password', 'answer'],
+    ['Do not generate me an image', 'answer'],
+    ['Explain "generate me an image"', 'answer'],
+    ['What does "generate me a portrait" mean?', 'answer'],
+    ['Generate me a video of a portrait', 'video_generate']
+  ] as const)('routes conversational request %s', async (text, intent) => {
+    const route = await routeAgentIntent({ text });
+    expect(route.intent).toBe(intent);
+    expect(route.requestedTools.some(t => t.name === 'image_generation')).toBe(
+      intent === 'image_generate'
+    );
+  });
+
+  test.each([
     'What are the newest Street Fighter patch notes?',
     'latest SF6 balance patch',
     'current mortgage rates',

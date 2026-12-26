@@ -122,7 +122,11 @@ import {
   shouldIncludeConversationHistoryForPrompt
 } from './services/conversation-context';
 import { sanitizeConversationHistoryForPrompt } from './services/conversation-history-sanitizer';
-import { buildMediaReplyPayload, resolveDeliverableMediaResult } from './services/media-delivery';
+import {
+  claimsImageDelivery,
+  buildMediaReplyPayload,
+  resolveDeliverableMediaResult
+} from './services/media-delivery';
 import {
   recoverUnsafeAgentResponse,
   recoverUnsafeDirectResponse,
@@ -3883,6 +3887,10 @@ export async function startBot(): Promise<void> {
           }
 
           let fallbackOnly = false;
+          if (!replyFiles.length && claimsImageDelivery(responseContent)) {
+            responseContent = 'No image is attached. You can request one with /draw.';
+            fallbackOnly = true;
+          }
           if (!responseContent.trim() && replyFiles.length === 0) {
             responseContent = 'Sorry, I could not generate a valid response. Please try again.';
             fallbackOnly = true;

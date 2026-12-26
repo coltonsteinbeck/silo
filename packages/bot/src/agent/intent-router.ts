@@ -32,6 +32,11 @@ const IMAGE_FALSE_POSITIVE =
   /\b(describe|analy[sz]e|what(?:'s| is)|which|find|search|show me|look up|model|url|link)\b.{0,40}\b(image|picture|photo|art|poster|thumbnail|avatar|logo)\b/i;
 const IMAGE_GENERATE =
   /\b(draw|generate|create|make|render|design|illustrate)\b.{0,80}\b(image|picture|photo|art|poster|thumbnail|banner|icon|avatar|logo|wallpaper|sticker|illustration)\b/i;
+const DIRECT_GENERATE = /^(?:(?:can|could|would|will) you )?(?:please )?generate me\b/i;
+const TEXT_REQUEST =
+  /\b(?:list|poem|story|password|code|script|prompt|caption|description|instructions|ideas?|names?|essay|plan|recipe|song|text|summary|joke|email|title|bio|lyrics)\b/i;
+const VISUAL_REQUEST =
+  /\b(?:portrait|watercolou?r|painting|sketch|drawing|photograph|pic|render)\b/i;
 const IMAGE_EDIT =
   /\b(edit|modify|change|transform|turn this into|replace|remove|add)\b.{0,80}\b(image|picture|photo|poster|avatar|logo)\b/i;
 const IMAGE_BACKGROUND_EDIT =
@@ -94,6 +99,20 @@ export async function routeAgentIntent(input: IntentRouterInput): Promise<Intent
     };
   }
 
+  const direct = DIRECT_GENERATE.test(text);
+  if (
+    (direct &&
+      TEXT_REQUEST.test(text.split(/\b(?:of|with|showing|featuring|about)\b/i, 1)[0] ?? '')) ||
+    /(?:["“`]|\b(?:don['’]t|do not|never) )generate me\b/i.test(text)
+  ) {
+    return {
+      intent: 'answer',
+      confidence: 0.9,
+      reason: 'explicit_text_request',
+      requestedTools: []
+    };
+  }
+
   if (VIDEO_FALSE_POSITIVE.test(text)) {
     return {
       intent: 'answer',
@@ -135,7 +154,7 @@ export async function routeAgentIntent(input: IntentRouterInput): Promise<Intent
     };
   }
 
-  if (IMAGE_GENERATE.test(text)) {
+  if (IMAGE_GENERATE.test(text) || (direct && VISUAL_REQUEST.test(text))) {
     return {
       intent: 'image_generate',
       confidence: 0.9,
@@ -160,6 +179,16 @@ export async function routeAgentIntent(input: IntentRouterInput): Promise<Intent
       reason: 'explicit_url_context_without_search',
       requestedTools: [],
       falsePositiveGuard: 'url_context_request'
+    };
+  }
+
+  if (direct) {
+    return {
+      intent: 'clarify',
+      confidence: 0.6,
+      reason: 'ambiguous_generation_request',
+      requestedTools: [],
+      clarificationReason: 'Would you like an image or a written response?'
     };
   }
 
