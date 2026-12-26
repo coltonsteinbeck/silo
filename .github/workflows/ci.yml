@@ -62,10 +62,9 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Install dependencies
-        run: bash scripts/install-locked.sh
-        env:
-          YOUTUBE_DL_HOST: https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp
+      # The build job installs and verifies the native voice and radio binaries.
+      - name: Install safety test dependencies
+        run: bash scripts/install-locked.sh --ignore-scripts
 
       - name: Safety Regression Gate
         run: bun test packages/bot/src/__tests__/security/safety-regression.integration.test.ts
