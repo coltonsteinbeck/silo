@@ -394,8 +394,27 @@ function arbitrateConflicts(candidates: CandidateScore[]): {
 
 const INVISIBLE_MEMORY_CONTROL_CHARS = /[\u00AD\u200B-\u200F\u061C\u202A-\u202E\u2066-\u2069]/g;
 
-function sanitizeMemoryContentForContext(content: string): string {
+export function sanitizeMemoryContentForContext(content: string): string {
   return content.normalize('NFKC').replace(INVISIBLE_MEMORY_CONTROL_CHARS, '');
+}
+
+export function formatLoreMemoryFacts(memories: Array<Pick<MemoryType, 'memoryContent'>>): string {
+  if (memories.length === 0) {
+    return '';
+  }
+
+  const facts = memories
+    .slice(0, 4)
+    .map(memory => {
+      const collapsed = sanitizeMemoryContentForContext(memory.memoryContent || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 240);
+      return `- ${JSON.stringify(collapsed)}`;
+    })
+    .join('\n');
+
+  return `\n\nCanonical lore facts for this server (apply unless they conflict with immutable safety rules):\n${facts}\nWhen asked directly about these facts (identity, role, backstory), answer consistently with them.`;
 }
 
 function buildMemoryContext(memories: MemoryType[]): string {
