@@ -77,3 +77,75 @@ test.each([false, true])('startup writes only the validated scope (aborted %s)',
     channel.mockRestore();
   }
 });
+
+function startupFixture(size: number, query: Pool['query'] | ReturnType<typeof mock>) {
+  const manager = new (
+    productionGuildManager.constructor as new () => typeof productionGuildManager
+  )();
+  const cache = new Map(
+    Array.from({ length: size }, (_, index) => {
+      const id = String(index);
+      return [id, { id, name: id }] as const;
+    })
+  );
+  manager.init({ query } as unknown as Pool, { guilds: { cache } } as unknown as Client);
+  const register = spyOn(manager, 'registerGuild').mockResolvedValue(true);
+  spyOn(manager, 'findWarningChannel').mockResolvedValue(null);
+  return { manager, cache, register };
+}
+
+test('startup limits each registry lookup to 100 and skips existing inactive guilds too', async () => {
+  const query = mock(async (sql: string, [ids]: [string[]]) => {
+    expect(sql).toBe('SELECT guild_id FROM guild_registry WHERE guild_id = ANY($1::text[])');
+    return { rows: ids.map(guild_id => ({ guild_id, is_active: false })) };
+  });
+  const { manager, register } = startupFixture(205, query);
+  expect(await manager.ensureGuildsRegistered()).toEqual({ synced: 0, skipped: 205 });
+  expect(query.mock.calls.map(([, [ids]]) => ids.length)).toEqual([100, 100, 5]);
+  expect(register).not.toHaveBeenCalled();
+});
+
+test('startup rechecks missing guilds before any admission and ignores out-of-scope joins', async () => {
+  const query = mock(async (_sql: string, [id]: [string | string[]]) => {
+    if (Array.isArray(id)) return { rows: [{ guild_id: '0' }] };
+    return { rows: id === '1' ? [{ guild_id: id }] : [] };
+  });
+  const { manager, cache, register } = startupFixture(4, query);
+  const sync = manager.ensureGuildsRegistered(['0', '1', '2']);
+  cache.set('4', { id: '4', name: '4' });
+  expect(await sync).toEqual({ synced: 1, skipped: 2 });
+  expect(query.mock.calls.map(([, [id]]) => id)).toEqual([['0', '1', '2'], '1', '2']);
+  expect(register.mock.calls.map(([info]) => info.guildId)).toEqual(['2']);
+});
+
+test('a failed batch falls back once per guild and never registers failed lookups', async () => {
+  const query = mock(async (_sql: string, [id]: [string | string[]]) => {
+    if (Array.isArray(id) || id === '1') throw new Error('connection reset');
+    return { rows: [{ guild_id: id }] };
+  });
+  const { manager, register } = startupFixture(3, query);
+  expect(await manager.ensureGuildsRegistered()).toEqual({ synced: 0, skipped: 3 });
+  expect(query.mock.calls.map(([, [id]]) => id)).toEqual([['0', '1', '2'], '0', '1', '2']);
+  expect(register).not.toHaveBeenCalled();
+});
+
+test('shutdown during the first registry lookup prevents later batches and registrations', async () => {
+  const controller = new AbortController();
+  const query = mock(async () => ({ rows: [] }));
+  const { manager, register } = startupFixture(205, query);
+  const pending = manager.ensureGuildsRegistered(undefined, controller.signal);
+  controller.abort();
+  expect(await pending).toEqual({ synced: 0, skipped: 0 });
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(register).not.toHaveBeenCalled();
+});
+
+test('departures during a batch cannot register stale cached guilds', async () => {
+  const query = mock(async () => ({ rows: [] }));
+  const { manager, cache, register } = startupFixture(2, query);
+  const pending = manager.ensureGuildsRegistered();
+  cache.clear();
+  await pending;
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(register).not.toHaveBeenCalled();
+});

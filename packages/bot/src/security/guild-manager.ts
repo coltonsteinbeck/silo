@@ -42,6 +42,18 @@ export interface JoinResult {
   waitlistPosition?: number;
 }
 
+function* startupBatches(guilds: Iterable<Guild>) {
+  let batch: Guild[] = [];
+  for (const guild of guilds) {
+    batch.push(guild);
+    if (batch.length === 100) {
+      yield batch;
+      batch = [];
+    }
+  }
+  if (batch.length) yield batch;
+}
+
 class GuildManager {
   private client: Client | null = null;
   private pool: Pool | null = null;
@@ -681,35 +693,59 @@ class GuildManager {
     let synced = 0;
     let skipped = 0;
 
-    for (const guild of guilds) {
+    for (const batch of startupBatches(guilds)) {
       if (signal?.aborted) break;
-      try {
-        // Check if guild already exists in registry
-        const existing = await this.query<{ guild_id: string }>(
-          `SELECT guild_id FROM guild_registry WHERE guild_id = $1`,
-          [guild.id]
-        );
+      const known = new Set<string>();
+      if (batch.length > 1) {
+        try {
+          const rows = await this.query<{ guild_id: string }>(
+            'SELECT guild_id FROM guild_registry WHERE guild_id = ANY($1::text[])',
+            [batch.map(guild => guild.id)]
+          );
+          for (const row of rows) known.add(row.guild_id);
+        } catch {
+          logger.warn('[GuildSync] Registry batch read failed, checking individually');
+        }
+      }
 
-        if (existing.length > 0) {
+      for (const guild of batch) {
+        if (signal?.aborted) break;
+        if (cache.get(guild.id) !== guild) continue;
+        if (known.has(guild.id)) {
           skipped++;
           continue;
         }
+        try {
+          // Only a fresh individual check can lead to registration. Another
+          // worker may have registered this guild since the batch lookup.
+          const existing = await this.query<{ guild_id: string }>(
+            `SELECT guild_id FROM guild_registry WHERE guild_id = $1`,
+            [guild.id]
+          );
 
-        // Guild is missing — register it
-        if (signal?.aborted) break;
-        const info = await this.extractGuildInfo(guild);
-        if (signal?.aborted) break;
-        const mode = deploymentDetector.getConfig().isSelfHosted ? 'self-hosted' : 'hosted';
-        if (!(await this.registerGuild(info, mode))) {
-          if (!(await this.isOnWaitlist(guild.id))) await this.addToWaitlist(info);
+          if (existing.length > 0) {
+            skipped++;
+            continue;
+          }
+
+          // Guild is missing — register it
+          if (signal?.aborted) break;
+          if (cache.get(guild.id) !== guild) continue;
+          const info = await this.extractGuildInfo(guild);
+          if (signal?.aborted) break;
+          if (cache.get(guild.id) !== guild) continue;
+          const mode = deploymentDetector.getConfig().isSelfHosted ? 'self-hosted' : 'hosted';
+          if (!(await this.registerGuild(info, mode))) {
+            if (!(await this.isOnWaitlist(guild.id))) await this.addToWaitlist(info);
+            skipped++;
+            continue;
+          }
+          synced++;
+          logger.info(`[GuildSync] Registered missing guild: ${guild.name} (${guild.id})`);
+        } catch (error) {
+          logger.warn(`[GuildSync] Failed to sync guild ${guild.name}:`, error);
           skipped++;
-          continue;
         }
-        synced++;
-        logger.info(`[GuildSync] Registered missing guild: ${guild.name} (${guild.id})`);
-      } catch (error) {
-        logger.warn(`[GuildSync] Failed to sync guild ${guild.name}:`, error);
-        skipped++;
       }
     }
 
