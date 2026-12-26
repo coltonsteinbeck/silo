@@ -155,6 +155,23 @@ describe('ProviderRegistry', () => {
       expect(available).toEqual({ text: [], image: [], video: [], webSearch: [] });
     });
 
+    test.each(['anthropic', 'google', 'local'])('rejects retired provider %s', name => {
+      const config = createMinimalConfig({
+        providers: {
+          [name]: { apiKey: 'retired', model: 'retired', baseURL: 'https://example.invalid/v1' }
+        },
+        features: { enableLocalModels: true }
+      });
+      const registry = new ProviderRegistry(config as any);
+      expect(registry.getAvailableProviders()).toEqual({
+        text: [],
+        image: [],
+        video: [],
+        webSearch: []
+      });
+      expect(() => registry.getTextProvider(name)).toThrow('No text provider configured');
+    });
+
     test('returns configured providers', () => {
       const config = createMinimalConfig({
         providers: {

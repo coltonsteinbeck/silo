@@ -68,6 +68,11 @@ describe('createCommands', () => {
       expect(json.description.trim().length).toBeGreaterThan(0);
       if (['admin', 'analytics', 'config', 'mod'].includes(name))
         expect(json.dm_permission).toBe(false);
+      if (name === 'admin') {
+        const options = json.options?.map(option => option.name) ?? [];
+        expect(options).not.toContain('safety-toggle');
+        expect(options).not.toContain('safety-status');
+      }
       if (name === 'stopspeaking') expect(json.options ?? []).toEqual([]);
       expect(typeof cmd.execute).toBe('function');
     }
