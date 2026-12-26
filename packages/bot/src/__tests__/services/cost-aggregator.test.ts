@@ -2,7 +2,8 @@
  * Tests for CostAggregator scheduling and aggregation
  */
 
-import { describe, test, expect, beforeEach, mock } from 'bun:test';
+import { describe, test, expect, beforeEach, mock, spyOn } from 'bun:test';
+import { logger } from '@silo/core';
 import { CostAggregator } from '../../services/cost-aggregator';
 
 describe('CostAggregator', () => {
@@ -52,6 +53,30 @@ describe('CostAggregator', () => {
     expect(adminDb.upsertGuildCostSummary.mock.calls).toEqual(
       [...ids.slice(0, 100), '200'].map(id => [id])
     );
+  });
+
+  test('reports exact failure and recovery counts without exposing rejected summary data', async () => {
+    const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      adminDb.upsertGuildCostSummaries.mockRejectedValueOnce(new Error('private batch'));
+      adminDb.upsertGuildCostSummary.mockRejectedValueOnce(new Error('private row'));
+      await new CostAggregator(adminDb)['aggregateAll']('interval');
+      expect(warn.mock.calls).toEqual([
+        [
+          'Cost aggregation encountered failures',
+          {
+            status: 'incomplete',
+            trigger: 'interval',
+            guildCount: 2,
+            succeededGuilds: 1,
+            failedGuildCount: 1,
+            retriedGuildCount: 2
+          }
+        ]
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test('an empty period does no summary work', async () => {

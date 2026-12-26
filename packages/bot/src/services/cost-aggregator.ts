@@ -51,6 +51,43 @@ export class CostAggregator {
     }
   }
 
+  private async refresh(guilds: string[], trigger: 'startup' | 'interval'): Promise<boolean> {
+    const single = guilds.length === 1;
+    const context = this.buildTraceContext(single ? 'cost-aggregation-guild' : 'cost-aggregation');
+    let written = false;
+    try {
+      await withLangfuseSpan(
+        {
+          name: single
+            ? 'cost-aggregation.upsert-guild-summary'
+            : 'cost-aggregation.upsert-guild-summaries',
+          metadata: { ...context.metadata, trigger, guildCount: guilds.length },
+          tags: context.tags
+        },
+        async span => {
+          try {
+            if (single) await this.admin.upsertGuildCostSummary(guilds[0]!);
+            else await this.admin.upsertGuildCostSummaries(guilds);
+          } catch {
+            // PostgreSQL errors can contain a complete rejected summary. Keep
+            // those details out of logs and automatic span exception recording.
+            span?.update({
+              level: 'ERROR',
+              output: { status: 'failed', retryIndividually: !single }
+            });
+            return;
+          }
+          written = true;
+          span?.update({ output: { status: 'completed' } });
+        }
+      );
+    } catch {
+      // A failed trace export must not replay a successful write or stop later batches.
+      logger.warn('Cost summary tracing failed', { guildCount: guilds.length, written });
+    }
+    return written;
+  }
+
   private async aggregateAll(trigger: 'startup' | 'interval'): Promise<void> {
     const traceContext = this.buildTraceContext('cost-aggregation');
 
@@ -79,85 +116,32 @@ export class CostAggregator {
             async () => this.getActiveGuilds()
           );
 
-          let succeededGuilds = 0;
-          const failedGuilds: string[] = [];
-
+          let failedGuildCount = 0;
+          let retriedGuildCount = 0;
           for (let offset = 0; offset < guilds.length; offset += GUILD_BATCH_SIZE) {
             const batch = guilds.slice(offset, offset + GUILD_BATCH_SIZE);
             if (batch.length > 1) {
-              try {
-                await withLangfuseSpan(
-                  {
-                    name: 'cost-aggregation.upsert-guild-summaries',
-                    metadata: { ...traceContext.metadata, trigger, guildCount: batch.length },
-                    tags: traceContext.tags
-                  },
-                  async () => this.admin.upsertGuildCostSummaries(batch)
-                );
-                succeededGuilds += batch.length;
-                continue;
-              } catch (error) {
-                // One invalid row rolls back the whole statement. Keep healthy guilds independent.
-                logger.warn('Cost summary batch failed, retrying individually', error);
-              }
+              if (await this.refresh(batch, trigger)) continue;
+              // A single bad row can roll back all its neighbors.
+              retriedGuildCount += batch.length;
             }
             for (const guildId of batch) {
-              const guildTraceContext = {
-                metadata: buildLangfuseTraceMetadata({
-                  guildId,
-                  messageType: 'scheduled-job',
-                  commandName: 'cost-aggregation-guild'
-                }),
-                tags: buildLangfuseTags({
-                  guildId,
-                  messageType: 'scheduled-job',
-                  commandName: 'cost-aggregation-guild'
-                })
-              };
-
-              try {
-                await withLangfuseSpan(
-                  {
-                    name: 'cost-aggregation.upsert-guild-summary',
-                    metadata: {
-                      ...guildTraceContext.metadata,
-                      trigger
-                    },
-                    tags: guildTraceContext.tags
-                  },
-                  async span => {
-                    await this.admin.upsertGuildCostSummary(guildId);
-                    span?.update({
-                      output: {
-                        status: 'completed'
-                      }
-                    });
-                  }
-                );
-                succeededGuilds++;
-              } catch (error) {
-                logger.error(`Failed to aggregate costs for guild ${guildId}:`, error);
-                failedGuilds.push(guildId);
-              }
+              if (!(await this.refresh([guildId], trigger))) failedGuildCount++;
             }
           }
 
-          if (failedGuilds.length > 0) {
-            logger.warn(
-              `Cost aggregation failed for ${failedGuilds.length} guild(s): ${failedGuilds.join(', ')}`
-            );
+          const output = {
+            status: failedGuildCount ? 'incomplete' : 'completed',
+            trigger,
+            guildCount: guilds.length,
+            succeededGuilds: guilds.length - failedGuildCount,
+            failedGuildCount,
+            retriedGuildCount
+          };
+          if (failedGuildCount || retriedGuildCount) {
+            logger.warn('Cost aggregation encountered failures', output);
           }
-
-          observation?.update({
-            output: {
-              status: 'completed',
-              trigger,
-              guildCount: guilds.length,
-              succeededGuilds,
-              failedGuildCount: failedGuilds.length,
-              failedGuildIds: failedGuilds.slice(0, 20)
-            }
-          });
+          observation?.update({ level: failedGuildCount ? 'ERROR' : 'DEFAULT', output });
         } catch (error) {
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
           observation?.update({
@@ -177,7 +161,8 @@ export class CostAggregator {
 
   private async getActiveGuilds(): Promise<string[]> {
     const res = await this.pool.query(
-      `SELECT DISTINCT guild_id FROM analytics_events WHERE created_at >= NOW() - INTERVAL '30 days'`
+      // Concurrent schedulers should acquire summary locks in the same order.
+      `SELECT DISTINCT guild_id FROM analytics_events WHERE created_at >= NOW() - INTERVAL '30 days' ORDER BY guild_id`
     );
     return res.rows.map(r => r.guild_id as string);
   }

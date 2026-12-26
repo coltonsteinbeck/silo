@@ -826,8 +826,14 @@ export class AdminAdapter {
 
     // Never rely on PostgreSQL row order to associate totals with a guild.
     const byGuild = new Map(result.rows.map(row => [single ? guildIds[0] : row.guild_id, row]));
+    // An empty event set still produces one aggregate row. A missing row is a
+    // broken result contract and must never clear an existing summary.
+    if (result.rows.length !== guildIds.length || byGuild.size !== guildIds.length) {
+      throw new Error('Unexpected guild aggregate count');
+    }
     return guildIds.map(guildId => {
-      const row = byGuild.get(guildId) ?? {};
+      const row = byGuild.get(guildId);
+      if (!row) throw new Error('Missing guild aggregate');
       return {
         inputTokens: Number(row.input_tokens) || 0,
         outputTokens: Number(row.output_tokens) || 0,
@@ -873,7 +879,7 @@ export class AdminAdapter {
       return `(${placeholders.join(', ')}, NOW())`;
     });
 
-    await this.pool.query(
+    const written = await this.pool.query(
       `INSERT INTO guild_cost_summary (
          guild_id, period_start, period_end, total_input_tokens, total_output_tokens,
          total_images, total_voice_minutes, text_cost_usd, image_cost_usd, voice_cost_usd,
@@ -895,6 +901,7 @@ export class AdminAdapter {
          last_updated_at = NOW()`,
       parameters
     );
+    if (written.rowCount !== guildIds.length) throw new Error('Incomplete guild summary write');
   }
 
   // --- Cost helpers ---
