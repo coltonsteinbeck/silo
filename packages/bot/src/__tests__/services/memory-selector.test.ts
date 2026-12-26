@@ -178,6 +178,74 @@ describe('selectMemoryContext', () => {
     expect(result.usedFallback).toBe(false);
   });
 
+  const preference = {
+    id: 'recent',
+    userId: 'user-1',
+    contextType: 'preference' as const,
+    memoryContent: 'Short replies',
+    createdAt: new Date('2026-01-02T00:00:00Z'),
+    updatedAt: new Date('2026-01-02T00:00:00Z')
+  };
+
+  test.each(['Who are you?', 'Remember my preferences?'])(
+    'avoids repeat reads after an empty server pool for "%s" and refetches next turn',
+    async content => {
+      const db = {
+        searchServerMemories: mock(async () => []),
+        searchUserMemories: mock(async () => []),
+        getServerMemories: mock(async () => []),
+        getUserMemories: mock(async () => [preference]).mockResolvedValueOnce([])
+      };
+      const select = () =>
+        selectMemoryContext({
+          db: db as any,
+          registry: { hasEmbeddingProvider: () => false } as any,
+          config: baseConfig,
+          serverId: 'guild-1',
+          userId: 'user-1',
+          content
+        });
+
+      expect(await select()).toEqual({
+        context: '',
+        selected: [],
+        shouldMention: false,
+        mentionConfidence: 0,
+        usedFallback: false
+      });
+      for (const read of Object.values(db)) expect(read).toHaveBeenCalledTimes(1);
+      expect(db.getServerMemories).toHaveBeenCalledWith('guild-1', undefined, 12);
+      const nextTurn = await select();
+      expect(nextTurn.selected.map(memory => memory.id)).toEqual(
+        content === 'Who are you?' ? [] : [preference.id]
+      );
+      expect(db.getServerMemories).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  test('still checks older identity records when the recent pool contains only preferences', async () => {
+    const recent = { ...preference, serverId: 'guild-1' };
+    const lore = { ...recent, id: 'older', contextType: 'lore' as const, memoryContent: 'A guide' };
+    const db = {
+      searchServerMemories: async () => [],
+      searchUserMemories: async () => [],
+      getServerMemories: mock(async (_id: string, type?: string) =>
+        type === 'lore' ? [lore] : type === 'persona' ? [] : [recent]
+      ),
+      getUserMemories: async () => []
+    };
+    const result = await selectMemoryContext({
+      db: db as any,
+      registry: { hasEmbeddingProvider: () => false } as any,
+      config: baseConfig,
+      serverId: 'guild-1',
+      userId: 'user-1',
+      content: 'Who are you?'
+    });
+    expect(result.selected).toEqual([lore]);
+    expect(db.getServerMemories).toHaveBeenCalledWith('guild-1', 'persona', 1);
+  });
+
   test('resolves conflicting memories by trust and source priority deterministically', async () => {
     const serverMemory = {
       id: 'srv-1',
