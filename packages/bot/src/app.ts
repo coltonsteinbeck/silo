@@ -376,10 +376,10 @@ async function collectStartupCustomPrompts(
     try {
       // Never send this guild's saved text in speculative startup requests.
       if (isManagedPromptTarget(guildId)) continue;
-      const systemPrompt = await readRuntimeTextPrompt(adminDb, guildId);
+      const runtimeConfig = await adminDb.getServerRuntimeConfig(guildId);
       const promptConfig = systemPromptManager.getEffectivePrompt(
-        systemPrompt.prompt,
-        systemPrompt.enabled
+        runtimeConfig.systemPrompt.prompt,
+        runtimeConfig.systemPrompt.enabled
       );
 
       if (promptConfig.prompt) {
@@ -805,8 +805,9 @@ export async function startBot(): Promise<void> {
     quotaMiddleware,
     commandShutdown.signal,
     async guildId => {
-      const systemPrompt = await readRuntimeTextPrompt(adminDb, guildId);
-      return (await resolveRuntimePrompt(guildId, systemPrompt)).promptPolicy.promptHash;
+      const runtimeConfig = await adminDb.getServerRuntimeConfig(guildId);
+      return (await resolveRuntimePrompt(guildId, runtimeConfig.systemPrompt)).promptPolicy
+        .promptHash;
     },
     voiceQuotaJournal,
     searchLimiter

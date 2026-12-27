@@ -22,7 +22,9 @@ afterEach(async () => {
 test('locked text prompts skip settings, preserve the missing-row hash and still check each safeguard', async () => {
   const safeguards = mock(async () => true);
   await load(true, safeguards);
-  const query = mock(async () => ({ rows: [] }));
+  const query = mock(async (): Promise<{ rows: object[] }> => {
+    throw new Error('settings unavailable');
+  }).mockResolvedValueOnce({ rows: [] });
   const adapter = new AdminAdapter({ query } as never);
   const previous = (await adapter.getServerRuntimeConfig(guild)).systemPrompt;
   expect(previous).toEqual({ prompt: null, enabled: true });

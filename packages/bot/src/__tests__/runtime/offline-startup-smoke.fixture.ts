@@ -485,6 +485,7 @@ try {
     );
   }
   if (regression) {
+    const beforeMessages = calls.length;
     await runDiscordRegression({
       discord,
       SdkClient,
@@ -509,9 +510,8 @@ try {
       }
     });
     if (managedMode) {
-      const reads = calls.filter(call => call === 'stored-prompt-read').length;
-      if (customMode) assert(reads >= 3);
-      else assert.equal(reads, 0);
+      const reads = calls.slice(beforeMessages).filter(call => call === 'stored-prompt-read');
+      assert.equal(reads.length, customMode ? 3 : 0);
     }
     if (captureTraces) {
       assert(flushTraces);
