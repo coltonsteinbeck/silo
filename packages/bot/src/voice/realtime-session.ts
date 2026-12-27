@@ -211,7 +211,7 @@ export class RealtimeSession {
         clearTimeout(timeout);
         this.outputGate.cancel();
         this.stopListening();
-        this.audioPlayer.stop();
+        this.closePlayback();
         reject(new Error('Voice connection closed before readiness'));
         this.options.onClose?.();
       });
@@ -630,17 +630,28 @@ export class RealtimeSession {
     const combinedAudio = Buffer.concat(this.audioQueue.map(c => c.data));
     this.audioQueue = [];
 
-    // Convert PCM16 to audio resource
-    // OpenAI outputs 24kHz mono PCM16, Discord expects 48kHz stereo PCM16
-    const convertedAudio = this.convertTo48kHzStereo(combinedAudio);
-
-    const audioStream = Readable.from(convertedAudio);
+    // A single PCM buffer makes the encoder process the entire reply before
+    // the player can read its first packet. Let the stream apply backpressure.
+    const audioStream = Readable.from(this.playbackChunks({ pcm: combinedAudio }));
     const resource = createAudioResource(audioStream, {
       inputType: StreamType.Raw
     });
 
     this.isPlaying = true;
     this.audioPlayer.play(resource);
+  }
+
+  private *playbackChunks(source: { pcm: Buffer }): Generator<Buffer> {
+    // Four 20 ms frames of 24 kHz mono PCM16. Keep any partial final frame.
+    const chunkBytes = 4 * 480 * 2;
+    try {
+      for (let offset = 0; offset < source.pcm.length; offset += chunkBytes) {
+        yield this.convertTo48kHzStereo(source.pcm.subarray(offset, offset + chunkBytes));
+      }
+    } finally {
+      // Bun can keep generator parameters alive through a closed stream.
+      source.pcm = Buffer.alloc(0);
+    }
   }
 
   /**
@@ -874,6 +885,13 @@ export class RealtimeSession {
     }
   }
 
+  private closePlayback(): void {
+    // Only on permanent session closure. A paused player without a subscriber
+    // cannot drain the usual silence padding and would retain the PCM stream.
+    this.audioQueue = [];
+    this.audioPlayer.stop(true);
+  }
+
   /**
    * Disconnect from the API and return session duration in milliseconds
    */
@@ -881,8 +899,7 @@ export class RealtimeSession {
     this.traceStage('disconnected');
     this.interruptPlayback();
     this.stopListening();
-    this.audioQueue = [];
-    this.audioPlayer.stop();
+    this.closePlayback();
 
     const durationMs = this.startTime ? Date.now() - this.startTime : 0;
 
