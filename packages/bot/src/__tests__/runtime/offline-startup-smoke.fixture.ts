@@ -356,7 +356,10 @@ if (regression) {
       async getVoiceQuotaDatabaseId() {
         return 'fixture-database-identity';
       }
-      async getServerRuntimeConfig() {
+      async getServerRuntimeConfig(id: string, forVoice = false) {
+        assert.equal(id, guildId);
+        assert.equal(forVoice, false);
+        calls.push('stored-prompt-read');
         return {
           systemPrompt: {
             prompt: managedMode ? 'SYNTHETIC_CUSTOM_OVERRIDE' : null,
@@ -505,6 +508,11 @@ try {
         moderationUnavailable = true;
       }
     });
+    if (managedMode) {
+      const reads = calls.filter(call => call === 'stored-prompt-read').length;
+      if (customMode) assert(reads >= 3);
+      else assert.equal(reads, 0);
+    }
     if (captureTraces) {
       assert(flushTraces);
       await flushTraces();
