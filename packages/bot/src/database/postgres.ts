@@ -1573,11 +1573,13 @@ export class PostgresAdapter implements DatabaseAdapter {
         AND d.message_id = message.discord_message_id)`;
     // Replies fetch references from Discord. Stored quotations can outlive an edit or deletion.
     // Project before the same-user JSON aggregation and the direct reply read.
+    // Migration 025 requires a sequence for every non-null turn ID. Make
+    // that explicit so both final joins can use idx_conversation_turn_sequence.
     const promptRows =
       '(SELECT id,guild_id,channel_id,user_id,discord_message_id,prompt_hash,role,content,' +
       'reply_to_message_id,reply_to_user_id,NULL::text AS referenced_content,image_summary,' +
       'turn_id,turn_sequence,requester_user_id,prompt_eligible,safety_state,safety_categories,' +
-      'created_at FROM conversation_messages)';
+      'created_at FROM conversation_messages WHERE turn_sequence IS NOT NULL)';
     const promptMessage = (row: ConversationMessageRow) => ({
       ...this.mapConversationMessageRow(row),
       referencedContent: null
