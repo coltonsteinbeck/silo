@@ -87,8 +87,8 @@ export class AnalyticsCommand implements Command {
       const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
       // Get analytics data
-      const [events, feedbackRaw, costAggregate] = await Promise.all([
-        this.adminDb.getAnalytics(interaction.guildId, since),
+      const [dashboardStats, feedbackRaw, costAggregate] = await Promise.all([
+        this.adminDb.getDashboardCommandStats(interaction.guildId, since),
         this.adminDb.getFeedbackStats(interaction.guildId, since),
         this.adminDb.getGuildCostAggregate(interaction.guildId)
       ]);
@@ -103,22 +103,30 @@ export class AnalyticsCommand implements Command {
       let totalResponseTime = 0;
       let responseTimeCount = 0;
 
-      for (const event of events) {
-        if (event.eventType === 'command_used' && event.command) {
-          const count = commandStats.get(event.command) || 0;
-          commandStats.set(event.command, count + 1);
-          totalCommands++;
+      if (dashboardStats) {
+        totalCommands = dashboardStats.totalCommands;
+        successfulCommands = dashboardStats.successfulCommands;
+        totalResponseTime = dashboardStats.totalResponseTime;
+        responseTimeCount = dashboardStats.responseTimeCount;
+        for (const [command, count] of dashboardStats.topCommands) commandStats.set(command, count);
+      } else {
+        for (const event of await this.adminDb.getAnalytics(interaction.guildId, since)) {
+          if (event.eventType === 'command_used' && event.command) {
+            const count = commandStats.get(event.command) || 0;
+            commandStats.set(event.command, count + 1);
+            totalCommands++;
 
-          if (event.success) successfulCommands++;
-          if (event.tokensUsed) totalTokens += event.tokensUsed;
-          if (event.estimatedCostUsd) totalCost += event.estimatedCostUsd;
-          if (event.responseTimeMs !== undefined && Number.isFinite(event.responseTimeMs)) {
-            totalResponseTime += event.responseTimeMs;
-            responseTimeCount++;
-          }
-          if (event.provider) {
-            const provCount = providerStats.get(event.provider) || 0;
-            providerStats.set(event.provider, provCount + 1);
+            if (event.success) successfulCommands++;
+            if (event.tokensUsed) totalTokens += event.tokensUsed;
+            if (event.estimatedCostUsd) totalCost += event.estimatedCostUsd;
+            if (event.responseTimeMs !== undefined && Number.isFinite(event.responseTimeMs)) {
+              totalResponseTime += event.responseTimeMs;
+              responseTimeCount++;
+            }
+            if (event.provider) {
+              const provCount = providerStats.get(event.provider) || 0;
+              providerStats.set(event.provider, provCount + 1);
+            }
           }
         }
       }
