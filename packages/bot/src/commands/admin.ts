@@ -416,15 +416,7 @@ export class AdminCommand implements Command {
 
     // Get user's usage history (last 7 days from analytics)
     const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-    const analytics = await this.adminDb.getAnalytics(guildId, weekAgo);
-
-    // Filter to this user's events
-    const userEvents = analytics.filter(e => e.userId === targetUser.id);
-
-    // Handler records count commands, not paid provider requests or delivered artifacts.
-    const commandEvents = userEvents.filter(e => e.eventType === 'command_used');
-    const imageCommands = commandEvents.filter(e => e.command === 'draw').length;
-    const voiceCommands = commandEvents.filter(e => e.command === 'speak').length;
+    const counts = await this.adminDb.getUserCommandCounts(guildId, targetUser.id, weekAgo);
 
     // Get current quota status
     const usage = await this.adminDb.getUserDailyUsage(guildId, targetUser.id);
@@ -437,9 +429,9 @@ export class AdminCommand implements Command {
         {
           name: '📊 Command Activity (7 Days)',
           value: [
-            `Commands: ${commandEvents.length}`,
-            `🎨 Draw Commands: ${imageCommands}`,
-            `🎤 Speak Commands: ${voiceCommands}`
+            `Commands: ${counts.total}`,
+            `🎨 Draw Commands: ${counts.draw}`,
+            `🎤 Speak Commands: ${counts.speak}`
           ].join('\n'),
           inline: true
         },

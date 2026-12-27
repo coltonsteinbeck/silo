@@ -1259,6 +1259,20 @@ export class AdminAdapter {
     };
   }
 
+  // Count handler records, including failures and unnamed commands, not provider requests.
+  async getUserCommandCounts(guildId: string, userId: string, since: Date) {
+    const result = await this.pool.query(
+      `SELECT COUNT(*) AS total,
+              COUNT(*) FILTER (WHERE command = 'draw') AS draw,
+              COUNT(*) FILTER (WHERE command = 'speak') AS speak
+       FROM analytics_events
+       WHERE guild_id = $1 AND user_id = $2 AND created_at >= $3 AND event_type = 'command_used'`,
+      [guildId, userId, since]
+    );
+    const row = result.rows[0];
+    return { total: Number(row.total), draw: Number(row.draw), speak: Number(row.speak) };
+  }
+
   async getUserDailyUsage(
     guildId: string,
     userId: string
