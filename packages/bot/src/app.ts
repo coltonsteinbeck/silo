@@ -199,7 +199,7 @@ import { Client as PostgresClient } from 'pg';
 import { RuntimeLeaderLease, type LeaseLoss } from './runtime/leader-lease';
 import { retryDatabaseStartup } from './runtime/startup-database-retry';
 import { executeCommandWithAnalytics } from './runtime/command-execution';
-import { handleReactionFeedback } from './runtime/reaction-feedback';
+import { handleReactionFeedback, mapFeedbackEmoji } from './runtime/reaction-feedback';
 import { CommunityMemoryStore } from './database/community-memory';
 import { DiscordDeletionRecovery, openDeletionJournal } from './runtime/discord-deletion-recovery';
 import {
@@ -4285,6 +4285,8 @@ export async function startBot(): Promise<void> {
     if (
       !admitsEvent(reaction.message.guildId) ||
       !reaction.message.guildId ||
+      user.bot ||
+      (reaction.emoji.name != null && !mapFeedbackEmoji(reaction.emoji.name)) ||
       !(await guildManager.admitsGuild(reaction.message.guildId))
     )
       return;
