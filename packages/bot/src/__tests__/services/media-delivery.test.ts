@@ -2,6 +2,7 @@ import { fixtureMediaSafety } from '../fixtures/local-media-safety';
 import { describe, expect, mock, spyOn, test } from 'bun:test';
 import * as mediaDownload from '../../services/media-download';
 import {
+  claimsImageDelivery,
   buildMediaReplyPayload,
   resolveDeliverableMediaResult
 } from '../../services/media-delivery';
@@ -9,6 +10,15 @@ import {
 fixtureMediaSafety();
 
 describe('media delivery', () => {
+  test('distinguishes attachment claims from text about images', () => {
+    expect(claimsImageDelivery('Image generated successfully')).toBe(true);
+    expect(claimsImageDelivery('I generated an image for you')).toBe(true);
+    expect(claimsImageDelivery('Your image is attached.')).toBe(true);
+    expect(claimsImageDelivery('Here is your image!')).toBe(true);
+    expect(claimsImageDelivery('I attached the photo.')).toBe(true);
+    expect(claimsImageDelivery('Here is your image prompt: sunset')).toBe(false);
+    expect(claimsImageDelivery('I generated an image description.')).toBe(false);
+  });
   test('propagates cancellation from the guarded downloader', async () => {
     const controller = new AbortController();
     const download = spyOn(mediaDownload, 'downloadMedia').mockImplementation(async () => {

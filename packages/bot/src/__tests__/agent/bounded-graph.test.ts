@@ -69,6 +69,31 @@ function createInput(
 }
 
 describe('bounded agent graph', () => {
+  test.each(['Local media safety classifier unavailable.', 'internal error'])(
+    'does not invent image delivery on %s',
+    async message => {
+      const provider = createProvider('Here is your image!');
+      const result = await runBoundedAgentGraph(
+        createInput(
+          provider,
+          {
+            intent: 'image_generate',
+            requestedTools: [{ name: 'image_generation', input: { prompt: 'draw a banner' } }],
+            toolExecutor: async () => ({ name: 'image_generation', status: 'error', message })
+          },
+          { hasImageProvider: true }
+        )
+      );
+      expect(result.response.content).toContain(
+        message.startsWith('Local')
+          ? 'safety checks are temporarily unavailable'
+          : 'could not generate'
+      );
+      expect(provider.generateText).not.toHaveBeenCalled();
+      expect(result.mediaResult).toBeUndefined();
+    }
+  );
+
   test('a cancelled turn performs no model or tool work', async () => {
     const controller = new AbortController();
     controller.abort(new Error('cancelled turn'));

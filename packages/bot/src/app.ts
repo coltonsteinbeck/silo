@@ -123,7 +123,11 @@ import {
   shouldIncludeConversationHistoryForPrompt
 } from './services/conversation-context';
 import { sanitizeConversationHistoryForPrompt } from './services/conversation-history-sanitizer';
-import { buildMediaReplyPayload, resolveDeliverableMediaResult } from './services/media-delivery';
+import {
+  claimsImageDelivery,
+  buildMediaReplyPayload,
+  resolveDeliverableMediaResult
+} from './services/media-delivery';
 import {
   recoverUnsafeAgentResponse,
   recoverUnsafeDirectResponse,
@@ -2993,7 +2997,13 @@ export async function startBot(): Promise<void> {
               const graphActive =
                 agentGraphConfig.enabled &&
                 ['active', 'on', 'staging'].includes(agentGraphConfig.mode);
+              const previousUser = historyForPrompt
+                .slice(-2)
+                .reverse()
+                .find(item => item.role === 'user');
               const intentRouting = await routeAgentIntent({
+                previousUserText:
+                  previousUser?.userId === message.author.id ? previousUser.content : undefined,
                 text:
                   effectiveUserPrompt || conversationContext.mergedUserContent || processedContent,
                 hasImageAttachments: conversationContext.visionTargets.length > 0,
@@ -3295,6 +3305,17 @@ export async function startBot(): Promise<void> {
                   recoveryReason = 'safety';
                 }
                 providerResponse = activeGraphResult.current.response;
+              } else if (
+                intentRouting.intent === 'image_generate' ||
+                intentRouting.intent === 'image_edit' ||
+                intentRouting.reason === 'ambiguous_generation_request'
+              ) {
+                // Text-only mode cannot deliver a generated attachment.
+                providerResponse = {
+                  content:
+                    intentRouting.clarificationReason ?? 'Please use /draw to request an image.',
+                  model: textProvider.name
+                };
               } else {
                 const latestUserText = mergedUserPrompt || processedContent;
                 const primaryResponse = await withLangfuseGeneration(
@@ -3899,6 +3920,10 @@ export async function startBot(): Promise<void> {
           }
 
           let fallbackOnly = false;
+          if (!replyFiles.length && claimsImageDelivery(responseContent)) {
+            responseContent = 'No image is attached. You can request one with /draw.';
+            fallbackOnly = true;
+          }
           if (!responseContent.trim() && replyFiles.length === 0) {
             responseContent = 'Sorry, I could not generate a valid response. Please try again.';
             fallbackOnly = true;

@@ -3,6 +3,55 @@ import type { TextProvider } from '@silo/core';
 import { routeAgentIntent } from '../../agent/intent-router';
 
 describe('agent intent router', () => {
+  test('only resolves a short follow-up to an explicit prior image request', async () => {
+    const text = 'Generate me another one';
+    const previousUserText = 'Draw an image of a fox';
+    const route = await routeAgentIntent({ text, previousUserText });
+    expect(route.intent).toBe('image_generate');
+    expect(route.requestedTools[0]?.input?.prompt).toContain(previousUserText);
+    const watercolor = 'Generate me a watercolor of a lighthouse';
+    const repeat = await routeAgentIntent({ text, previousUserText: watercolor });
+    expect(repeat.intent).toBe('image_generate');
+    expect(repeat.requestedTools[0]?.input?.prompt).toBe(watercolor);
+    for (const prior of [
+      'Generate me a critique of this painting',
+      'Create a review of this image',
+      'Describe an image',
+      'Generate me an image prompt',
+      'Do not draw an image',
+      'Write a story'
+    ]) {
+      expect((await routeAgentIntent({ text, previousUserText: prior })).intent).toBe('clarify');
+    }
+    expect((await routeAgentIntent({ text: 'Generate me a story', previousUserText })).intent).toBe(
+      'answer'
+    );
+  });
+
+  test.each([
+    ['Can you generate me a portrait of a fox?', 'image_generate'],
+    ['Generate me a watercolor of a lighthouse', 'image_generate'],
+    ['Generate me an image with text', 'image_generate'],
+    ['Generate me a critique of this painting', 'answer'],
+    ['Generate me a comparison of watercolor and oil', 'answer'],
+    ['Generate me a critique of this image', 'answer'],
+    ['Generate me a dragon', 'clarify'],
+    ['Generate me one', 'clarify'],
+    ['Generate me a poem about a portrait', 'answer'],
+    ['Generate me a list of image models', 'answer'],
+    ['Generate me a password', 'answer'],
+    ['Do not generate me an image', 'answer'],
+    ['Explain "generate me an image"', 'answer'],
+    ['What does "generate me a portrait" mean?', 'answer'],
+    ['Generate me a video of a portrait', 'video_generate']
+  ] as const)('routes conversational request %s', async (text, intent) => {
+    const route = await routeAgentIntent({ text });
+    expect(route.intent).toBe(intent);
+    expect(route.requestedTools.some(t => t.name === 'image_generation')).toBe(
+      intent === 'image_generate'
+    );
+  });
+
   test.each([
     'What are the newest Street Fighter patch notes?',
     'latest SF6 balance patch',
