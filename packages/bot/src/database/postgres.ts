@@ -198,7 +198,11 @@ export function resolvePostgresTransport(
   return { connectionString: stringify(), ssl: false };
 }
 
-// Type for database rows returned from queries
+// PostgreSQL ranks by embedding, but callers need only the mapped fields and similarity.
+const USER_MEMORY_COLUMNS =
+  'id, user_id, memory_content, context_type, metadata, expires_at, created_at, updated_at';
+const SERVER_MEMORY_COLUMNS = `${USER_MEMORY_COLUMNS}, server_id, title`;
+
 interface UserMemoryRow {
   id: string;
   user_id: string;
@@ -922,8 +926,8 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   async getUserMemories(userId: string, contextType?: string, limit = 50): Promise<UserMemory[]> {
     const query = contextType
-      ? 'SELECT * FROM user_memory WHERE expires_at > NOW() AND user_id = $1 AND context_type = $2 ORDER BY created_at DESC LIMIT $3'
-      : 'SELECT * FROM user_memory WHERE expires_at > NOW() AND user_id = $1 ORDER BY created_at DESC LIMIT $2';
+      ? `SELECT ${USER_MEMORY_COLUMNS} FROM user_memory WHERE expires_at > NOW() AND user_id = $1 AND context_type = $2 ORDER BY created_at DESC LIMIT $3`
+      : `SELECT ${USER_MEMORY_COLUMNS} FROM user_memory WHERE expires_at > NOW() AND user_id = $1 ORDER BY created_at DESC LIMIT $2`;
 
     const params = contextType ? [userId, contextType, limit] : [userId, limit];
     const result = await this.pool.query<UserMemoryRow>(query, params);
@@ -1133,12 +1137,12 @@ export class PostgresAdapter implements DatabaseAdapter {
       }
 
       const query = contextType
-        ? `SELECT *, (1 - (embedding <=> $3::vector)) as similarity 
+        ? `SELECT ${USER_MEMORY_COLUMNS}, (1 - (embedding <=> $3::vector)) as similarity
            FROM user_memory 
            WHERE expires_at > NOW() AND user_id = $1 AND context_type = $2 AND embedding IS NOT NULL
            ORDER BY embedding <=> $3::vector 
            LIMIT $4`
-        : `SELECT *, (1 - (embedding <=> $2::vector)) as similarity 
+        : `SELECT ${USER_MEMORY_COLUMNS}, (1 - (embedding <=> $2::vector)) as similarity
            FROM user_memory 
            WHERE expires_at > NOW() AND user_id = $1 AND embedding IS NOT NULL
            ORDER BY embedding <=> $2::vector 
@@ -1238,8 +1242,8 @@ export class PostgresAdapter implements DatabaseAdapter {
     limit = 50
   ): Promise<ServerMemory[]> {
     const query = contextType
-      ? 'SELECT * FROM server_memory WHERE server_id = $1 AND context_type = $2 AND (expires_at IS NULL OR expires_at > NOW()) ORDER BY created_at DESC LIMIT $3'
-      : 'SELECT * FROM server_memory WHERE server_id = $1 AND (expires_at IS NULL OR expires_at > NOW()) ORDER BY created_at DESC LIMIT $2';
+      ? `SELECT ${SERVER_MEMORY_COLUMNS} FROM server_memory WHERE server_id = $1 AND context_type = $2 AND (expires_at IS NULL OR expires_at > NOW()) ORDER BY created_at DESC LIMIT $3`
+      : `SELECT ${SERVER_MEMORY_COLUMNS} FROM server_memory WHERE server_id = $1 AND (expires_at IS NULL OR expires_at > NOW()) ORDER BY created_at DESC LIMIT $2`;
 
     const params = contextType ? [serverId, contextType, limit] : [serverId, limit];
     const result = await this.pool.query<ServerMemoryRow>(query, params);
@@ -1286,7 +1290,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       }
 
       const query = contextType
-        ? `SELECT *, (1 - (embedding <=> $3::vector)) as similarity
+        ? `SELECT ${SERVER_MEMORY_COLUMNS}, (1 - (embedding <=> $3::vector)) as similarity
            FROM server_memory
            WHERE server_id = $1
              AND context_type = $2
@@ -1294,7 +1298,7 @@ export class PostgresAdapter implements DatabaseAdapter {
              AND (expires_at IS NULL OR expires_at > NOW())
            ORDER BY embedding <=> $3::vector
            LIMIT $4`
-        : `SELECT *, (1 - (embedding <=> $2::vector)) as similarity
+        : `SELECT ${SERVER_MEMORY_COLUMNS}, (1 - (embedding <=> $2::vector)) as similarity
            FROM server_memory
            WHERE server_id = $1
              AND embedding IS NOT NULL
