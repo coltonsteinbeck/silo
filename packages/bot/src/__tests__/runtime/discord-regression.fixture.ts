@@ -128,6 +128,34 @@ export async function runDiscordRegression({
   const admission = spyOn(guildManager, 'admitsGuild').mockResolvedValue(false);
   const promotion = spyOn(guildManager, 'acceptWaitlistPromotion').mockResolvedValue(true);
   try {
+    const [onReaction] = appClient.listeners(discord.Events.MessageReactionAdd);
+    assert(onReaction);
+    let fetched = 0;
+    const reaction = {
+      message: { guildId, channelId },
+      partial: true,
+      fetch: async () => fetched++
+    };
+    await onReaction({ ...reaction, emoji: { name: '🎉' } }, { bot: false });
+    await onReaction({ ...reaction, emoji: { name: '👍' } }, { bot: true });
+    assert.equal(admission.mock.calls.length, 0, 'ignored reactions should skip guild admission');
+
+    for (const name of ['👍', '👎', '🔄', '💾', '🗑️', null]) {
+      await onReaction({ ...reaction, emoji: { name } }, { partial: true });
+    }
+    assert.deepEqual(
+      admission.mock.calls,
+      Array.from({ length: 6 }, () => [guildId])
+    );
+    assert.equal(fetched, 0, 'denied reactions must not hydrate');
+    admission.mockClear();
+
+    admission.mockResolvedValueOnce(true);
+    await onReaction({ ...reaction, emoji: { name: '👍' } }, { partial: true });
+    assert.deepEqual(admission.mock.calls, [[guildId]]);
+    assert.equal(fetched, 1, 'admitted partial reactions still hydrate');
+    admission.mockClear();
+
     const edit = { id: syntheticDiscordId(7), guildId, channelId };
     const start = calls.length;
     const leaseChecks = () => calls.slice(start).filter(call => call === 'leader-lease-verify');
