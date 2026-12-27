@@ -285,3 +285,55 @@ test.skipIf(!input)(
     }
   }
 );
+
+test.skipIf(!input)('memory lists and similarity searches never transfer embeddings', async () => {
+  const pool = new Pool({ connectionString: disposableMemoryDatabase() });
+  const client = await pool.connect();
+  try {
+    // Inspect the database result before the adapter strips unrecognized fields.
+    const fields: string[][] = [];
+    const db = Object.create(PostgresAdapter.prototype) as PostgresAdapter;
+    Object.defineProperty(db, 'pool', {
+      value: {
+        async query(sql: string, args: unknown[]) {
+          const result = await client.query(sql, args);
+          fields.push(result.fields.map(field => field.name));
+          return result;
+        }
+      }
+    });
+    await client.query(`
+      CREATE TEMP TABLE user_memory AS SELECT * FROM public.user_memory WITH NO DATA;
+      CREATE TEMP TABLE server_memory AS SELECT * FROM public.server_memory WITH NO DATA;
+      INSERT INTO pg_temp.user_memory (id,user_id,memory_content,context_type,metadata,expires_at,created_at,updated_at,embedding)
+      SELECT gen_random_uuid(),owner,body,kind,'{}',expiry,now(),now(),array_fill(1::real,ARRAY[1536])::vector
+      FROM (VALUES ('u','current','preference',now()+interval '1 day'),
+                   ('u','expired','preference',now()-interval '1 day'),
+                   ('other','private','preference',now()+interval '1 day')) AS m(owner,body,kind,expiry);
+      INSERT INTO pg_temp.server_memory (id,server_id,user_id,memory_content,title,context_type,metadata,expires_at,created_at,updated_at,embedding)
+      SELECT id,user_id,'author',memory_content,'fixture','fact',metadata,expires_at,created_at,updated_at,embedding FROM pg_temp.user_memory
+    `);
+    const vector = Array<number>(1536).fill(1);
+    for (const filtered of [false, true]) {
+      const userType = filtered ? 'preference' : undefined;
+      const serverType = filtered ? 'fact' : undefined;
+      const personal = await db.getUserMemories('u', userType);
+      const server = await db.getServerMemories('u', serverType);
+      expect(personal).toMatchObject([{ userId: 'u', memoryContent: 'current' }]);
+      expect(server).toMatchObject([
+        { serverId: 'u', userId: 'author', memoryContent: 'current', title: 'fixture' }
+      ]);
+      expect(await db.searchUserMemoriesByEmbedding('u', vector, userType)).toEqual([
+        { ...personal[0]!, similarity: 1 }
+      ]);
+      expect(await db.searchServerMemoriesByEmbedding('u', vector, serverType)).toEqual([
+        { ...server[0]!, similarity: 1 }
+      ]);
+    }
+    expect(fields).toHaveLength(8);
+    for (const names of fields) expect(names).not.toContain('embedding');
+  } finally {
+    client.release();
+    await pool.end();
+  }
+});
