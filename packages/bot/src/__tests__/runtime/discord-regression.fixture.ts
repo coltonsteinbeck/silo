@@ -263,6 +263,122 @@ export async function runDiscordRegression({
   }
   assert.equal(calls.filter(call => call === 'patch-notes-status-read').length, 1);
 
+  for (const [sequence, loseResponse, isPrivate] of [
+    [90, false, true],
+    [91, true, true],
+    [93, false, false]
+  ] as const) {
+    const userId = syntheticDiscordId(sequence);
+    const responses: Array<{ method: string; payload: unknown }> = [];
+    const beforeEvents = analyticsEvents.length;
+    const request = {
+      id: userId,
+      guildId,
+      channelId,
+      user: { id: userId },
+      commandName: 'memory-clear',
+      deferred: false,
+      replied: false,
+      ephemeral: false,
+      isChatInputCommand: () => true,
+      isMessageContextMenuCommand: () => false,
+      isModalSubmit: () => false,
+      isButton: () => false,
+      options: {
+        getString: (name: string) =>
+          ({ scope: 'user', type: 'preference', id: null })[name as 'scope' | 'type' | 'id']
+      },
+      deferReply: async (payload: unknown) => {
+        responses.push({ method: 'defer', payload });
+        request.deferred = true;
+        request.ephemeral = isPrivate;
+      },
+      editReply: async (payload: unknown) => {
+        responses.push({ method: 'edit', payload });
+        if (loseResponse) throw new Error('synthetic reply failure');
+      },
+      followUp: async (payload: unknown) => {
+        responses.push({ method: 'followUp', payload });
+      }
+    };
+    await onInteraction(request);
+    assert.deepEqual(responses[0], {
+      method: 'defer',
+      payload: { flags: discord.MessageFlags.Ephemeral }
+    });
+    if (loseResponse) {
+      assert.deepEqual(
+        responses.map(response => response.method),
+        ['defer', 'edit', 'followUp']
+      );
+      assert.deepEqual(responses[2]?.payload, {
+        content: 'An error occurred while executing this command.',
+        flags: discord.MessageFlags.Ephemeral,
+        allowedMentions: { parse: [] }
+      });
+    } else if (isPrivate) {
+      assert.deepEqual(responses, [
+        responses[0],
+        {
+          method: 'edit',
+          payload: {
+            content: 'Could not confirm whether memories were cleared. Check before retrying.',
+            allowedMentions: { parse: [] }
+          }
+        }
+      ]);
+    } else {
+      assert.deepEqual(
+        responses.map(response => response.method),
+        ['defer', 'followUp']
+      );
+      assert.deepEqual(responses[1]?.payload, {
+        content: 'An error occurred while executing this command.',
+        flags: discord.MessageFlags.Ephemeral,
+        allowedMentions: { parse: [] }
+      });
+    }
+    assert.equal(calls.filter(call => call === `memory-clear-${userId}-preference`).length, 1);
+    const events = analyticsEvents
+      .slice(beforeEvents)
+      .filter(event => event.eventType === 'command_used');
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.success, false);
+  }
+
+  const { MemoryClearOutcomeUnknown } = await import('../../commands/memory/clear');
+  for (const [sequence, failure] of [
+    [92, new Error('synthetic unrelated failure')],
+    [94, new MemoryClearOutcomeUnknown()]
+  ] as const) {
+    const userId = syntheticDiscordId(sequence);
+    const replies: Replies = [];
+    await onInteraction({
+      id: userId,
+      guildId,
+      channelId,
+      user: { id: userId },
+      commandName: 'feedback',
+      isChatInputCommand: () => true,
+      isMessageContextMenuCommand: () => false,
+      isModalSubmit: () => false,
+      isButton: () => false,
+      options: {
+        getString: () => {
+          throw failure;
+        }
+      },
+      reply: async (payload: Replies[number]) => replies.push(payload)
+    });
+    assert.deepEqual(replies, [
+      {
+        content: 'An error occurred while executing this command.',
+        flags: discord.MessageFlags.Ephemeral,
+        allowedMentions: { parse: [] }
+      }
+    ]);
+  }
+
   for (const [sequence, userId, enabled] of [
     [83, memberId, true],
     [84, adminId, true],

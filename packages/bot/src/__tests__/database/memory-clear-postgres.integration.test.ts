@@ -109,7 +109,7 @@ suite('scoped memory clear on disposable PostgreSQL', () => {
         SAVEPOINT before_failure`);
       const failed = interaction('user');
       await expect(new ClearMemoryCommand(db, {} as any).execute(failed as any)).rejects.toThrow(
-        'test rejection'
+        'Memory clear outcome could not be confirmed'
       );
       expect(failed.replies).toEqual([]);
       await client.query('ROLLBACK TO SAVEPOINT before_failure');

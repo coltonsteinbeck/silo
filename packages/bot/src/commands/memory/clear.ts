@@ -3,6 +3,12 @@ import { Command } from '../types';
 import { DatabaseAdapter } from '@silo/core';
 import { PermissionManager } from '../../permissions/manager';
 
+export class MemoryClearOutcomeUnknown extends Error {
+  constructor() {
+    super('Memory clear outcome could not be confirmed');
+  }
+}
+
 export class ClearMemoryCommand implements Command {
   data = new SlashCommandBuilder()
     .setName('memory-clear')
@@ -91,7 +97,10 @@ export class ClearMemoryCommand implements Command {
       }
 
       if (contextType) {
-        const count = await this.db.deleteServerMemoriesByType(interaction.guildId, contextType);
+        const guildId = interaction.guildId;
+        const count = await this.deleteWithUnknownOutcome(() =>
+          this.db.deleteServerMemoriesByType(guildId, contextType)
+        );
         await interaction.editReply(`Deleted ${count} server ${contextType} memories.`);
         return;
       }
@@ -110,8 +119,18 @@ export class ClearMemoryCommand implements Command {
     }
 
     if (contextType) {
-      const count = await this.db.deleteUserMemoriesByType(interaction.user.id, contextType);
+      const count = await this.deleteWithUnknownOutcome(() =>
+        this.db.deleteUserMemoriesByType(interaction.user.id, contextType)
+      );
       await interaction.editReply(`Deleted ${count} ${contextType} memories.`);
+    }
+  }
+
+  private async deleteWithUnknownOutcome(operation: () => Promise<number>): Promise<number> {
+    try {
+      return await operation();
+    } catch {
+      throw new MemoryClearOutcomeUnknown();
     }
   }
 }

@@ -14,7 +14,7 @@ import { logger } from '@silo/core';
 import { ViewMemoryCommand } from '../../commands/memory/view';
 import { UserMemorySetCommand, userMemorySetInternals } from '../../commands/memory/user-set';
 import { ServerMemorySetCommand, serverMemorySetInternals } from '../../commands/memory/server-set';
-import { ClearMemoryCommand } from '../../commands/memory/clear';
+import { ClearMemoryCommand, MemoryClearOutcomeUnknown } from '../../commands/memory/clear';
 import { executeCommandWithAnalytics } from '../../runtime/command-execution';
 
 const admittedQuota = {
@@ -984,15 +984,31 @@ describe('ClearMemoryCommand', () => {
     test('propagates a bulk failure without retry or successful analytics', async () => {
       const interaction = createMockInteraction({ options: { type: 'temporary' } });
       Object.assign(interaction, { commandName: 'memory-clear' });
+      const failure = new Error('disconnected');
       mockDb.deleteUserMemoriesByType = mock(async () => {
-        throw new Error('disconnected');
+        throw failure;
       });
       const logEvent = mock(async (_event: unknown) => {});
-      await expect(
-        executeCommandWithAnalytics(command, interaction as any, { logEvent })
-      ).rejects.toThrow('disconnected');
+      const result = executeCommandWithAnalytics(command, interaction as any, { logEvent });
+      await expect(result).rejects.toBeInstanceOf(MemoryClearOutcomeUnknown);
+      expect((await result.catch(error => error)).cause).toBeUndefined();
       expect(mockDb.deleteUserMemoriesByType).toHaveBeenCalledTimes(1);
       expect(logEvent.mock.calls[0]?.[0]).toMatchObject({ success: false });
+      expect(interaction._getReplies()).toEqual([]);
+    });
+
+    test('marks a server bulk failure uncertain without retry', async () => {
+      const interaction = createMockInteraction({
+        options: { scope: 'server', type: 'temporary' }
+      });
+      (interaction as any).guild = { members: { fetch: async () => interaction.member } };
+      mockDb.deleteServerMemoriesByType = mock(async () => {
+        throw new Error('disconnected');
+      });
+      await expect(command.execute(interaction as any)).rejects.toBeInstanceOf(
+        MemoryClearOutcomeUnknown
+      );
+      expect(mockDb.deleteServerMemoriesByType).toHaveBeenCalledTimes(1);
       expect(interaction._getReplies()).toEqual([]);
     });
   });
