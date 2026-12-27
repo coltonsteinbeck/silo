@@ -808,6 +808,31 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('cost refresh survives an idle transaction disconnect between queries', async () => {
+    const pool = await openPool();
+    const store = new AdminAdapter(pool);
+    const ids = [randomUUID(), randomUUID()];
+    const upsert = store.upsertGuildCostSummaries.bind(store);
+    try {
+      spyOn(store, 'upsertGuildCostSummaries').mockImplementationOnce(async (guilds, db) => {
+        const client = db as PoolClient;
+        const closed = new Promise<void>(resolve => client.once('end', resolve));
+        await client.query("SET LOCAL idle_in_transaction_session_timeout = '50ms'");
+        await closed;
+        await upsert(guilds, client);
+      });
+      await expect(store.refreshGuildCostSummaries(ids)).rejects.toThrow();
+      await store.refreshGuildCostSummaries(ids);
+      const rows = await pool.query('SELECT 1 FROM guild_cost_summary WHERE guild_id = ANY($1)', [
+        ids
+      ]);
+      expect(rows.rowCount).toBe(2);
+    } finally {
+      await pool.query('DELETE FROM guild_cost_summary WHERE guild_id = ANY($1)', [ids]);
+      await pool.end();
+    }
+  });
+
   test('cost refresh isolates locked rows and rejects a stale concurrent snapshot', async () => {
     const pool = await openPool();
     const writer = await pool.connect();

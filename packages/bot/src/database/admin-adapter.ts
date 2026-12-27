@@ -871,6 +871,12 @@ export class AdminAdapter {
         throw new CostSummaryPoolUnavailable();
       });
     let discard = false;
+    // pg-pool removes its idle error listener during checkout. A disconnect
+    // between queries can emit multiple errors before the next query rejects.
+    const disconnected = () => {
+      discard = true;
+    };
+    client.on('error', disconnected);
     try {
       // Bound lock waits and release locks if the worker disappears before COMMIT.
       // Respect shorter operator settings. PostgreSQL reports unlimited waits as zero.
@@ -889,6 +895,7 @@ export class AdminAdapter {
       }
       throw error;
     } finally {
+      client.removeListener('error', disconnected);
       client.release(discard);
     }
   }

@@ -6,6 +6,7 @@ import { describe, test, expect, beforeEach, mock, spyOn } from 'bun:test';
 import { logger } from '@silo/core';
 import { AdminAdapter } from '../../database/admin-adapter';
 import type { Pool } from 'pg';
+import { EventEmitter } from 'node:events';
 import { CostAggregator } from '../../services/cost-aggregator';
 
 describe('CostAggregator', () => {
@@ -57,14 +58,14 @@ describe('CostAggregator', () => {
   test('bounds failed pool acquisitions across all guilds and recovers next tick', async () => {
     const rows = Array.from({ length: 1000 }, (_, i) => ({ guild_id: String(i) }));
     pool.query.mockResolvedValueOnce({ rows });
-    const client = {
+    const client = Object.assign(new EventEmitter(), {
       query: mock(async (sql: string) =>
         sql.includes('analytics_events')
           ? { rows: [{ guild_id: 'g1' }, { guild_id: 'g2' }] }
           : { rowCount: 2 }
       ),
       release: mock(() => {})
-    };
+    });
     const connect = mock(async () => client);
     for (let attempt = 0; attempt < 3; attempt++) {
       connect.mockRejectedValueOnce(new Error('private connection details'));
@@ -80,6 +81,7 @@ describe('CostAggregator', () => {
     expect(connect).toHaveBeenCalledTimes(4);
     expect(client.query).toHaveBeenLastCalledWith('COMMIT');
     expect(client.release).toHaveBeenCalledWith(false);
+    expect(client.listenerCount('error')).toBe(0);
   });
 
   test('reports exact failure and recovery counts without exposing rejected summary data', async () => {

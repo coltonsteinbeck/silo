@@ -17,6 +17,11 @@ if (
 }
 const db = new Client({ connectionString: target.href });
 await db.connect();
+const checkout = {
+  on: db.on.bind(db),
+  removeListener: db.removeListener.bind(db),
+  release() {}
+};
 try {
   const migration = await Bun.file(
     new URL('../../../../../supabase/migrations/009_guild_cost_tracking.sql', import.meta.url)
@@ -59,7 +64,7 @@ try {
     let inTransaction = false;
     const pool = {
       async connect() {
-        return { query: pool.query, release() {} };
+        return { ...checkout, query: pool.query };
       },
       async query(sql: string, params: unknown[]) {
         calls++;
@@ -120,7 +125,7 @@ try {
   const job = new CostAggregator(
     new AdminAdapter({
       query: db.query.bind(db),
-      connect: async () => ({ query: db.query.bind(db), release() {} })
+      connect: async () => ({ ...checkout, query: db.query.bind(db) })
     } as unknown as Pool)
   );
   await job['aggregateAll']('interval');
