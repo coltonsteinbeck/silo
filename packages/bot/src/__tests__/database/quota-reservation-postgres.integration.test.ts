@@ -869,6 +869,60 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('panel counts all commands and preserves the event order across a tied cutoff', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const store = new AdminAdapter(client as unknown as Pool);
+    const guild = randomUUID();
+    const since = new Date('2026-01-01T00:00:00Z');
+    try {
+      await client.query('BEGIN');
+      const read = spyOn(store, 'getAnalytics');
+      const stats = () => store.getPanelCommandStats(guild, since);
+      expect(await stats()).toEqual({ totalCommands: 0, topCommands: [] });
+      await client.query(
+        `INSERT INTO analytics_events (guild_id, user_id, event_type, command, created_at, success)
+         SELECT $1, 'user', 'command_used', name, $2::timestamptz + i * interval '1 second', false
+         FROM unnest(ARRAY['one','two','three','four','five','six','six']) WITH ORDINALITY AS names(name,i)
+         UNION ALL SELECT $1, 'user', 'command_used', 'six', $2, true
+         UNION ALL SELECT $1, 'user', 'command_used', NULL, $2, true
+         UNION ALL SELECT $1, 'user', 'command_used', '', $2, true
+         UNION ALL SELECT $1, 'user', 'provider_usage', 'one', $2, true
+         UNION ALL SELECT $1, 'user', 'command_used', 'one', $2::timestamptz - interval '1 ms', true
+         UNION ALL SELECT 'another', 'user', 'command_used', 'one', $2, true`,
+        [guild, since]
+      );
+      const panel = await stats();
+      expect(panel.totalCommands).toBe(8);
+      expect(panel.topCommands.map(row => row.command)).toEqual([
+        'six',
+        'five',
+        'four',
+        'three',
+        'two'
+      ]);
+      expect(panel.topCommands[0]?.uses).toBe(3);
+      expect(read).not.toHaveBeenCalled();
+
+      await client.query(
+        "UPDATE analytics_events SET created_at = $2 WHERE guild_id = $1 AND command IN ('one', 'two') AND created_at >= $2",
+        [guild, since]
+      );
+      const tied = await stats();
+      expect(read).toHaveBeenCalledTimes(1);
+      const events = await store.getAnalytics(guild, since);
+      const first = events.find(
+        e => e.eventType === 'command_used' && ['one', 'two'].includes(e.command ?? '')
+      );
+      expect(tied.topCommands[4]?.command).toBe(first?.command);
+      expect(tied.totalCommands).toBe(8);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
   test('analytics prices the reported provider and model and counts unknown snapshots', async () => {
     const pool = await openPool();
     const client = await pool.connect();

@@ -178,28 +178,14 @@ export class AdminCommand implements Command {
 
     // Get recent analytics (last 24 hours)
     const analyticsStart = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const analytics = await this.adminDb.getAnalytics(interaction.guildId!, analyticsStart);
+    const stats = await this.adminDb.getPanelCommandStats(interaction.guildId!, analyticsStart);
 
     // Get recent audit logs (last 7 days)
     const auditLogs = await this.adminDb.getAuditLogs(interaction.guildId!, 10);
 
-    // Calculate command usage stats
-    const commandStats = new Map<string, number>();
-    let totalCommands = 0;
-    for (const event of analytics) {
-      if (event.eventType === 'command_used' && event.command) {
-        const count = commandStats.get(event.command) || 0;
-        commandStats.set(event.command, count + 1);
-        totalCommands++;
-      }
-    }
-
     const topCommands =
-      Array.from(commandStats.entries())
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 5)
-        .map(([cmd, count]) => `• ${cmd}: ${count} uses`)
-        .join('\n') || 'No commands used';
+      stats.topCommands.map(({ command, uses }) => `• ${command}: ${uses} uses`).join('\n') ||
+      'No commands used';
 
     const embed = new EmbedBuilder()
       .setTitle('🛠️ Admin Control Panel')
@@ -207,7 +193,7 @@ export class AdminCommand implements Command {
       .addFields(
         {
           name: '📊 Server Statistics (24h)',
-          value: `Total Commands: ${totalCommands}\nTop Commands:\n${topCommands}`,
+          value: `Total Commands: ${stats.totalCommands}\nTop Commands:\n${topCommands}`,
           inline: false
         },
         {
