@@ -317,6 +317,88 @@ describe('AdminAdapter cost helpers', () => {
     }
   );
 
+  test('rejects missing, duplicate or unrelated aggregate rows before writing any summary', async () => {
+    for (const ids of [['g1'], ['g1', 'g1'], ['g1', 'other']]) {
+      pool.query.mockClear();
+      pool._setQueryResults([{ rows: ids.map(guild_id => ({ guild_id })), rowCount: ids.length }]);
+      await expect(adapter.upsertGuildCostSummaries(['g1', 'g2'])).rejects.toThrow(
+        'guild aggregate'
+      );
+      expect(pool.query.mock.calls).toHaveLength(1);
+    }
+  });
+
+  test('single-guild reads keep the equality plan and reject missing rows', async () => {
+    pool._setQueryResults([{ rows: [], rowCount: 0 }]);
+    await expect(adapter.upsertGuildCostSummary('g1')).rejects.toThrow('guild aggregate');
+    expect(pool.query.mock.calls).toHaveLength(1);
+    expect(pool.query.mock.calls[0]?.[0]).toContain('WHERE guild_id = $1');
+    expect(pool.query.mock.calls[0]?.[1]).toEqual(['g1']);
+  });
+
+  test('a short write is a failure, even if the query succeeded', async () => {
+    pool._setQueryResults([
+      { rows: [{ guild_id: 'g1' }, { guild_id: 'g2' }], rowCount: 2 },
+      { rows: [], rowCount: 1 }
+    ]);
+    await expect(adapter.upsertGuildCostSummaries(['g1', 'g2'])).rejects.toThrow(
+      'Incomplete guild summary write'
+    );
+  });
+
+  test('maps unordered cost rows back to the requested guild and binds every value', async () => {
+    pool._setQueryResults([
+      {
+        rows: [
+          {
+            guild_id: 'g2',
+            input_tokens: '17',
+            provider_breakdown: { b: 2 },
+            unknown_cost_events: '4'
+          },
+          {
+            guild_id: 'g1',
+            input_tokens: '39',
+            provider_breakdown: { a: 1 },
+            unknown_cost_events: '3'
+          }
+        ],
+        rowCount: 2
+      },
+      { rows: [], rowCount: 2 }
+    ]);
+    await adapter.upsertGuildCostSummaries(['g1', 'g2']);
+    expect(pool.query.mock.calls).toHaveLength(2);
+    expect(pool.query.mock.calls[0]?.[1]).toEqual([['g1', 'g2']]);
+    const params = pool.query.mock.calls[1]?.[1] as unknown[];
+    expect(params).toEqual([
+      'g1',
+      expect.any(Date),
+      expect.any(Date),
+      39,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      '{"a":1}',
+      3,
+      'g2',
+      expect.any(Date),
+      expect.any(Date),
+      17,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      '{"b":2}',
+      4
+    ]);
+  });
+
   test('getGuildCostAggregate uses duration_ms for voice minute aggregation', async () => {
     pool._setQueryResults([
       {

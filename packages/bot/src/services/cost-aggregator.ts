@@ -1,12 +1,16 @@
 import { Pool } from 'pg';
 import { logger } from '@silo/core';
-import { AdminAdapter } from '../database/admin-adapter';
+import { AdminAdapter, CostSummaryPoolUnavailable } from '../database/admin-adapter';
 import { withLangfuseRootTrace, withLangfuseSpan } from '../telemetry/langfuse-client';
 import { buildLangfuseTags, buildLangfuseTraceMetadata } from '../telemetry/langfuse-metadata';
+
+// A blocked or rejected row shares locks and individual fallback with this group only.
+const GUILD_BATCH_SIZE = 25;
 
 // Periodically aggregates 30-day costs per guild into guild_cost_summary
 export class CostAggregator {
   private interval: ReturnType<typeof setInterval> | null = null;
+  private running = false;
   private admin: AdminAdapter;
   private pool: Pool;
 
@@ -34,12 +38,22 @@ export class CostAggregator {
 
   start(intervalMs = 60 * 60 * 1000): void {
     if (this.interval) return;
-    this.interval = setInterval(() => {
-      this.aggregateAll('interval').catch(err => logger.error('Cost aggregation failed:', err));
-    }, intervalMs);
-    // Run immediately on start
-    this.aggregateAll('startup').catch(err => logger.error('Cost aggregation failed:', err));
+    this.interval = setInterval(() => void this.run('interval'), intervalMs);
+    void this.run('startup');
     logger.info(`CostAggregator started (interval ${intervalMs / 1000}s)`);
+  }
+
+  private async run(trigger: 'startup' | 'interval'): Promise<void> {
+    // Never let a delayed older snapshot overwrite a later tick's totals.
+    if (this.running) return;
+    this.running = true;
+    try {
+      await this.aggregateAll(trigger);
+    } catch (error) {
+      logger.error('Cost aggregation failed:', error);
+    } finally {
+      this.running = false;
+    }
   }
 
   stop(): void {
@@ -47,6 +61,46 @@ export class CostAggregator {
       clearInterval(this.interval);
       this.interval = null;
     }
+  }
+
+  private async refresh(guilds: string[], trigger: 'startup' | 'interval'): Promise<boolean> {
+    const single = guilds.length === 1;
+    const context = this.buildTraceContext(single ? 'cost-aggregation-guild' : 'cost-aggregation');
+    let written = false;
+    try {
+      await withLangfuseSpan(
+        {
+          name: single
+            ? 'cost-aggregation.upsert-guild-summary'
+            : 'cost-aggregation.upsert-guild-summaries',
+          metadata: { ...context.metadata, trigger, guildCount: guilds.length },
+          tags: context.tags
+        },
+        async span => {
+          try {
+            await this.admin.refreshGuildCostSummaries(guilds);
+          } catch (error) {
+            // No row can make progress without a connection. Leave the
+            // remaining summaries untouched until the next scheduled run.
+            if (error instanceof CostSummaryPoolUnavailable) throw error;
+            // PostgreSQL errors can contain a complete rejected summary. Keep
+            // those details out of logs and automatic span exception recording.
+            span?.update({
+              level: 'ERROR',
+              output: { status: 'failed', retryIndividually: !single }
+            });
+            return;
+          }
+          written = true;
+          span?.update({ output: { status: 'completed' } });
+        }
+      );
+    } catch (error) {
+      if (error instanceof CostSummaryPoolUnavailable) throw error;
+      // A failed trace export must not replay a successful write or stop later batches.
+      logger.warn('Cost summary tracing failed', { guildCount: guilds.length, written });
+    }
+    return written;
   }
 
   private async aggregateAll(trigger: 'startup' | 'interval'): Promise<void> {
@@ -77,65 +131,32 @@ export class CostAggregator {
             async () => this.getActiveGuilds()
           );
 
-          let succeededGuilds = 0;
-          const failedGuilds: string[] = [];
-
-          for (const guildId of guilds) {
-            const guildTraceContext = {
-              metadata: buildLangfuseTraceMetadata({
-                guildId,
-                messageType: 'scheduled-job',
-                commandName: 'cost-aggregation-guild'
-              }),
-              tags: buildLangfuseTags({
-                guildId,
-                messageType: 'scheduled-job',
-                commandName: 'cost-aggregation-guild'
-              })
-            };
-
-            try {
-              await withLangfuseSpan(
-                {
-                  name: 'cost-aggregation.upsert-guild-summary',
-                  metadata: {
-                    ...guildTraceContext.metadata,
-                    trigger
-                  },
-                  tags: guildTraceContext.tags
-                },
-                async span => {
-                  await this.admin.upsertGuildCostSummary(guildId);
-                  span?.update({
-                    output: {
-                      status: 'completed'
-                    }
-                  });
-                }
-              );
-              succeededGuilds++;
-            } catch (error) {
-              logger.error(`Failed to aggregate costs for guild ${guildId}:`, error);
-              failedGuilds.push(guildId);
+          let failedGuildCount = 0;
+          let retriedGuildCount = 0;
+          for (let offset = 0; offset < guilds.length; offset += GUILD_BATCH_SIZE) {
+            const batch = guilds.slice(offset, offset + GUILD_BATCH_SIZE);
+            if (batch.length > 1) {
+              if (await this.refresh(batch, trigger)) continue;
+              // A single bad row can roll back all its neighbors.
+              retriedGuildCount += batch.length;
+            }
+            for (const guildId of batch) {
+              if (!(await this.refresh([guildId], trigger))) failedGuildCount++;
             }
           }
 
-          if (failedGuilds.length > 0) {
-            logger.warn(
-              `Cost aggregation failed for ${failedGuilds.length} guild(s): ${failedGuilds.join(', ')}`
-            );
+          const output = {
+            status: failedGuildCount ? 'incomplete' : 'completed',
+            trigger,
+            guildCount: guilds.length,
+            succeededGuilds: guilds.length - failedGuildCount,
+            failedGuildCount,
+            retriedGuildCount
+          };
+          if (failedGuildCount || retriedGuildCount) {
+            logger.warn('Cost aggregation encountered failures', output);
           }
-
-          observation?.update({
-            output: {
-              status: 'completed',
-              trigger,
-              guildCount: guilds.length,
-              succeededGuilds,
-              failedGuildCount: failedGuilds.length,
-              failedGuildIds: failedGuilds.slice(0, 20)
-            }
-          });
+          observation?.update({ level: failedGuildCount ? 'ERROR' : 'DEFAULT', output });
         } catch (error) {
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
           observation?.update({
@@ -155,7 +176,8 @@ export class CostAggregator {
 
   private async getActiveGuilds(): Promise<string[]> {
     const res = await this.pool.query(
-      `SELECT DISTINCT guild_id FROM analytics_events WHERE created_at >= NOW() - INTERVAL '30 days'`
+      // Concurrent schedulers should acquire summary locks in the same order.
+      `SELECT DISTINCT guild_id FROM analytics_events WHERE created_at >= NOW() - INTERVAL '30 days' ORDER BY guild_id`
     );
     return res.rows.map(r => r.guild_id as string);
   }

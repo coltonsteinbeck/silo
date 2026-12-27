@@ -808,6 +808,80 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('cost refresh survives an idle transaction disconnect between queries', async () => {
+    const pool = await openPool();
+    const store = new AdminAdapter(pool);
+    const ids = [randomUUID(), randomUUID()];
+    const upsert = store.upsertGuildCostSummaries.bind(store);
+    try {
+      spyOn(store, 'upsertGuildCostSummaries').mockImplementationOnce(async (guilds, db) => {
+        const client = db as PoolClient;
+        const closed = new Promise<void>(resolve => client.once('end', resolve));
+        await client.query("SET LOCAL idle_in_transaction_session_timeout = '50ms'");
+        await closed;
+        await upsert(guilds, client);
+      });
+      await expect(store.refreshGuildCostSummaries(ids)).rejects.toThrow();
+      await store.refreshGuildCostSummaries(ids);
+      const rows = await pool.query('SELECT 1 FROM guild_cost_summary WHERE guild_id = ANY($1)', [
+        ids
+      ]);
+      expect(rows.rowCount).toBe(2);
+    } finally {
+      await pool.query('DELETE FROM guild_cost_summary WHERE guild_id = ANY($1)', [ids]);
+      await pool.end();
+    }
+  });
+
+  test('cost refresh isolates locked rows and rejects a stale concurrent snapshot', async () => {
+    const pool = await openPool();
+    const writer = await pool.connect();
+    const ids = [randomUUID(), randomUUID()];
+    const store = new AdminAdapter(pool);
+    const totals = async () =>
+      (
+        await pool.query(
+          'SELECT total_input_tokens FROM guild_cost_summary WHERE guild_id = ANY($1) ORDER BY total_input_tokens',
+          [ids]
+        )
+      ).rows.map(row => row.total_input_tokens);
+    try {
+      await store.refreshGuildCostSummaries(ids);
+      await pool.query(
+        'UPDATE guild_cost_summary SET total_input_tokens = 10 WHERE guild_id = ANY($1)',
+        [ids]
+      );
+      await writer.query('BEGIN');
+      await writer.query('SELECT 1 FROM guild_cost_summary WHERE guild_id = $1 FOR UPDATE', [
+        ids[1]
+      ]);
+      await expect(store.refreshGuildCostSummaries(ids)).rejects.toMatchObject({ code: '55P03' });
+      expect(await totals()).toEqual(['10', '10']);
+      await store.refreshGuildCostSummaries([ids[0]!]);
+      expect(await totals()).toEqual(['0', '10']);
+      await writer.query('ROLLBACK');
+
+      // Commit another writer's update between the scheduled read and upsert.
+      const upsert = store.upsertGuildCostSummaries.bind(store);
+      spyOn(store, 'upsertGuildCostSummaries').mockImplementationOnce(async (guilds, db) => {
+        await writer.query(
+          'UPDATE guild_cost_summary SET total_input_tokens = 20 WHERE guild_id = $1',
+          [ids[1]]
+        );
+        await upsert(guilds, db);
+      });
+      await expect(store.refreshGuildCostSummaries(ids)).rejects.toMatchObject({ code: '40001' });
+      expect(await totals()).toEqual(['0', '20']);
+      await store.refreshGuildCostSummaries(ids);
+      expect(await totals()).toEqual(['0', '0']);
+    } finally {
+      await writer.query('ROLLBACK');
+      writer.release();
+      await pool.query('DELETE FROM guild_cost_summary WHERE guild_id = ANY($1)', [ids]);
+      await pool.end();
+    }
+  });
+
   test('prices analytics at the event date and retains unknown costs in the summary', async () => {
     const pool = await openPool();
     const client = await pool.connect();
