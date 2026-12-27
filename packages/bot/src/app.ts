@@ -353,6 +353,15 @@ export async function resolveRuntimePrompt(
   };
 }
 
+export async function readRuntimeTextPrompt(adminDb: AdminAdapter, guildId: string) {
+  // A locked persona cannot consume a saved prompt. Otherwise keep the
+  // adapter's second policy check after the database read.
+  if (resolveManagedGuildPersonaPolicy(guildId)?.customPromptsDisabled) {
+    return { prompt: null, enabled: false };
+  }
+  return (await adminDb.getServerRuntimeConfig(guildId)).systemPrompt;
+}
+
 async function collectStartupCustomPrompts(
   guildIds: string[],
   adminDb: AdminAdapter
@@ -1680,10 +1689,10 @@ export async function startBot(): Promise<void> {
               : message.guild!.members.fetch(message.author.id);
 
           // === Phase 1: Gates (moderation + quota — can early-exit) ===
-          const [replyContext, member, runtimeConfig] = await Promise.all([
+          const [replyContext, member, systemPromptResult] = await Promise.all([
             resolveReplyContext(message, 2, mentionLabelSuffix),
             memberPromise,
-            adminDb.getServerRuntimeConfig(guildId)
+            readRuntimeTextPrompt(adminDb, guildId)
           ]);
           mentionTimingsMs.replyMemberConfig = elapsed(replyConfigStart);
           const auxiliaryQuota = {
@@ -1695,7 +1704,6 @@ export async function startBot(): Promise<void> {
             signal: commandShutdown.signal
           };
           requestQuota = auxiliaryQuota;
-          const { systemPrompt: systemPromptResult } = runtimeConfig;
           const managedPersona = resolveManagedGuildPersonaPolicy(guildId);
           const managedAllowMildProfanity = Boolean(managedPersona?.allowMildAssistantProfanity);
 
