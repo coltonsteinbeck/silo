@@ -91,11 +91,8 @@ export class ClearMemoryCommand implements Command {
       }
 
       if (contextType) {
-        const memories = await this.db.getServerMemories(interaction.guildId, contextType, 200);
-        for (const memory of memories) {
-          await this.db.deleteServerMemory(memory.id);
-        }
-        await interaction.editReply(`Deleted ${memories.length} server ${contextType} memories.`);
+        const count = await this.db.deleteServerMemoriesByType(interaction.guildId, contextType);
+        await interaction.editReply(`Deleted ${count} server ${contextType} memories.`);
         return;
       }
     }
@@ -113,11 +110,8 @@ export class ClearMemoryCommand implements Command {
     }
 
     if (contextType) {
-      const memories = await this.db.getUserMemories(interaction.user.id, contextType);
-      for (const memory of memories) {
-        await this.db.deleteUserMemory(memory.id);
-      }
-      await interaction.editReply(`Deleted ${memories.length} ${contextType} memories.`);
+      const count = await this.db.deleteUserMemoriesByType(interaction.user.id, contextType);
+      await interaction.editReply(`Deleted ${count} ${contextType} memories.`);
     }
   }
 }
