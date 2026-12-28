@@ -14,6 +14,11 @@ describe('media delivery', () => {
     expect(claimsImageDelivery('Image generated successfully')).toBe(true);
     expect(claimsImageDelivery('I generated an image for you')).toBe(true);
     expect(claimsImageDelivery('Your image is attached.')).toBe(true);
+    const question = 'Did my image attach?';
+    expect(claimsImageDelivery('Your image is attached.', question)).toBe(false);
+    expect(claimsImageDelivery('Your image is attached.', 'Edit this image')).toBe(true);
+    expect(claimsImageDelivery('I generated an image for you.', question)).toBe(true);
+    expect(claimsImageDelivery('Your image is attached. I generated an image.', question)).toBe(true);
     expect(claimsImageDelivery('Here is your image!')).toBe(true);
     expect(claimsImageDelivery('I attached the photo.')).toBe(true);
     expect(claimsImageDelivery('Here is your image prompt: sunset')).toBe(false);

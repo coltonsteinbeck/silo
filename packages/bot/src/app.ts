@@ -3920,7 +3920,13 @@ export async function startBot(): Promise<void> {
           }
 
           let fallbackOnly = false;
-          if (!replyFiles.length && claimsImageDelivery(responseContent)) {
+          if (
+            !replyFiles.length &&
+            claimsImageDelivery(
+              responseContent,
+              currentImageUrls.length ? contentWithoutBotMention : ''
+            )
+          ) {
             responseContent = 'No image is attached. You can request one with /draw.';
             fallbackOnly = true;
           }

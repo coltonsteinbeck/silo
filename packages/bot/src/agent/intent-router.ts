@@ -42,17 +42,16 @@ function requestedObject(text: string): string {
     text
       .replace(DIRECT_GENERATE, '')
       .trim()
-      .split(/\b(?:of|with|showing|featuring|about|for|on)\b/i, 1)[0]
+      .split(/\b(?:of|with|showing|featuring|about|for|on|in)\b/i, 1)[0]
       ?.trim() ?? ''
   );
 }
 
 function directImageRequest(text: string): boolean {
   const object = requestedObject(text);
-  return (
-    /\b(?:portrait|watercolou?r|painting|sketch|drawing|photograph|pic|render|image|picture|photo|art|poster|thumbnail|banner|icon|avatar|logo|wallpaper|sticker|illustration)[.!?]*$/i.test(
-      object
-    ) && !TEXT_REQUEST.test(object)
+  if (TEXT_REQUEST.test(object.replace(/\bstory(?=\s+illustration[.!?]*$)/i, ''))) return false;
+  return /\b(?:portrait|watercolou?r|painting|sketch|drawing|photograph|pic|render|image|picture|photo|art|poster|thumbnail|banner|icon|avatar|logo|wallpaper|sticker|illustration)[.!?]*$/i.test(
+    object
   );
 }
 
@@ -120,8 +119,8 @@ export async function routeAgentIntent(input: IntentRouterInput): Promise<Intent
 
   const direct = DIRECT_GENERATE.test(text);
   if (
-    (direct && TEXT_REQUEST.test(requestedObject(text))) ||
-    /(?:["“`]|\b(?:don['’]t|do not|never) )generate me\b/i.test(text)
+    (direct && !directImageRequest(text) && TEXT_REQUEST.test(requestedObject(text))) ||
+    (!direct && /(?:["“`]|\b(?:don['’]t|do not|never) )generate me\b/i.test(text))
   ) {
     return {
       intent: 'answer',
