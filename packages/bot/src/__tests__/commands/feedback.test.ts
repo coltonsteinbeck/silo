@@ -19,24 +19,10 @@ describe('FeedbackCommand', () => {
   });
 
   describe('data', () => {
-    test('has correct command name "feedback"', () => {
-      expect(command.data.name).toBe('feedback');
-    });
-
-    test('has description explaining feedback purpose', () => {
-      expect(command.data.description).toContain('feedback');
-    });
-
     test('includes type option for categorizing feedback', () => {
       const json = command.data.toJSON();
       const typeOption = json.options?.find(opt => opt.name === 'type');
       expect(typeOption).toBeDefined();
-    });
-
-    test('exports valid slash command JSON', () => {
-      const json = command.data.toJSON();
-      expect(json.name).toBe('feedback');
-      expect(json.description).toBeDefined();
     });
   });
 

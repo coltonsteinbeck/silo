@@ -18,68 +18,20 @@ describe('OpenAIEmbeddingsProvider', () => {
     };
   });
 
-  describe('initialization', () => {
-    it('constructs with API key', () => {
-      const p = new OpenAIEmbeddingsProvider('sk-test-key');
-      expect(p).toBeDefined();
-      expect(p.name).toBe('openai-embeddings');
-    });
-
-    it('constructs with empty string API key', () => {
-      const p = new OpenAIEmbeddingsProvider('');
-      expect(p).toBeDefined();
-      // Empty key means not configured
-      expect(p.isConfigured()).toBe(false);
-    });
-
-    it('constructs without API key', () => {
-      const p = new OpenAIEmbeddingsProvider();
-      expect(p).toBeDefined();
-      expect(p.isConfigured()).toBe(false);
-    });
+  it('reports the provider name and configuration for a supplied key', () => {
+    expect(provider.name).toBe('openai-embeddings');
+    expect(provider.isConfigured()).toBe(true);
   });
 
-  describe('configuration', () => {
-    it('reports as configured when API key is provided', () => {
-      expect(provider.isConfigured()).toBe(true);
-    });
-
-    it('reports as not configured without API key', () => {
-      const unconfigured = new OpenAIEmbeddingsProvider('');
-      expect(unconfigured.isConfigured()).toBe(false);
-    });
-
-    it('reports as not configured when undefined', () => {
-      const unconfigured = new OpenAIEmbeddingsProvider(undefined);
-      expect(unconfigured.isConfigured()).toBe(false);
-    });
-  });
-
-  describe('provider metadata', () => {
-    it('has correct name', () => {
-      expect(provider.name).toBe('openai-embeddings');
-    });
-
-    it('has embedding methods', () => {
-      expect(typeof provider.generateEmbedding).toBe('function');
-      expect(typeof provider.generateEmbeddings).toBe('function');
-    });
-
-    it('is instance of EmbeddingProvider', () => {
-      expect(provider).toBeDefined();
-      expect(provider.isConfigured).toBeDefined();
-    });
+  it('is unconfigured with an omitted or empty key', () => {
+    expect(new OpenAIEmbeddingsProvider().isConfigured()).toBe(false);
+    expect(new OpenAIEmbeddingsProvider('').isConfigured()).toBe(false);
   });
 
   describe('embedding generation', () => {
-    it('throws when not configured', async () => {
+    it('rejects generation without a key', async () => {
       const unconfigured = new OpenAIEmbeddingsProvider('');
-      try {
-        await unconfigured.generateEmbedding('test');
-        expect(true).toBe(false); // Should throw
-      } catch (error: any) {
-        expect(error.message).toContain('not configured');
-      }
+      await expect(unconfigured.generateEmbedding('test')).rejects.toThrow('not configured');
     });
 
     it('sends the sanitized empty input to the provider client', async () => {
@@ -170,15 +122,6 @@ describe('OpenAIEmbeddingsProvider', () => {
       await expect(provider.generateEmbedding('test')).rejects.toThrow(
         /OpenAI embedding generation failed: mock invalid api call/
       );
-    });
-
-    it('provides meaningful error messages', async () => {
-      try {
-        const unconfigured = new OpenAIEmbeddingsProvider('');
-        await unconfigured.generateEmbedding('test');
-      } catch (error: any) {
-        expect(error.message).toContain('not configured');
-      }
     });
 
     it('handles batch errors gracefully', async () => {

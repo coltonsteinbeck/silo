@@ -41,13 +41,10 @@ function buildSentimentAwareAnswer(
   return `${empathyPrefix}${baseline}`;
 }
 
-describe('sentiment local supabase synthetic comparison', () => {
-  test('shows measurable answer-shape changes on local supabase prompt samples', async () => {
-    if (process.env.RUN_SYNTHETIC_DB_TESTS !== 'true') {
-      expect(true).toBe(true);
-      return;
-    }
+const localSuite = process.env.RUN_SYNTHETIC_DB_TESTS === 'true' ? describe : describe.skip;
 
+localSuite('sentiment local supabase synthetic comparison', () => {
+  test('shows measurable answer-shape changes on local supabase prompt samples', async () => {
     const previousMode = process.env.SENTIMENT_MODE;
     const previousEnabled = process.env.SENTIMENT_ENABLED;
     const previousMinConfidence = process.env.SENTIMENT_MIN_CONFIDENCE;
@@ -69,10 +66,7 @@ describe('sentiment local supabase synthetic comparison', () => {
          LIMIT 30`
       );
 
-      if (promptResult.rows.length === 0) {
-        expect(true).toBe(true);
-        return;
-      }
+      expect(promptResult.rows.length).toBeGreaterThan(0);
 
       const userIds = [...new Set(promptResult.rows.map(row => row.user_id))];
       const tableCheck = await pool.query<{ exists: string | null }>(

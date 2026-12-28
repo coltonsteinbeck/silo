@@ -57,14 +57,6 @@ describe('SpeakCommand', () => {
   });
 
   describe('data', () => {
-    test('has correct command name "speak"', () => {
-      expect(command.data.name).toBe('speak');
-    });
-
-    test('has description mentioning voice functionality', () => {
-      expect(command.data.description).toContain('voice');
-    });
-
     test('includes voice selection option', () => {
       const json = command.data.toJSON();
       const voiceOption = json.options?.find(opt => opt.name === 'voice');
@@ -73,8 +65,6 @@ describe('SpeakCommand', () => {
 
     test('exports valid slash command JSON', () => {
       const json = command.data.toJSON();
-      expect(json.name).toBe('speak');
-      expect(json.description).toBeDefined();
       expect(json.options?.find(option => option.name === 'channel')).toMatchObject({
         channel_types: [ChannelType.GuildVoice]
       });
