@@ -42,7 +42,7 @@ function requestedObject(text: string): string {
     text
       .replace(DIRECT_GENERATE, '')
       .trim()
-      .split(/\s+(?:of|with|showing|featuring|about|for|on|in)\s+/i, 1)[0]
+      .split(/\s+(?:of|with|showing|featuring|about|for|on|in)\b(?!-)/i, 1)[0]
       ?.trim() ?? ''
   );
 }
