@@ -39,17 +39,27 @@ describe('AdminCommand', () => {
   describe('execute', () => {
     test('quota history labels command events accurately and scopes them to the selected user', async () => {
       mockPermissions.isAdmin = mock(async () => true);
-      mockAdminDb.getAnalytics = mock(async () => [
-        { userId: '111222333', eventType: 'command_used', command: 'help' },
-        { userId: '111222333', eventType: 'command_used', command: 'draw', success: false },
-        { userId: '111222333', eventType: 'sentiment', command: 'speak' },
-        { userId: 'other-user', eventType: 'command_used', command: 'speak' }
-      ]);
+      mockAdminDb.getUserCommandCounts = mock(async () => ({ total: 2, draw: 1, speak: 0 }));
       mockAdminDb.getUserDailyUsage = mock(async () => null);
-      const interaction = createMockInteraction({ options: { subcommand: 'quota-history' } });
-      Object.assign(interaction.user, { displayAvatarURL: () => 'https://example.com/avatar.png' });
+      const user = {
+        id: 'other-user',
+        username: 'target',
+        displayAvatarURL: () => 'https://example.com/avatar.png'
+      };
+      const interaction = createMockInteraction({ options: { subcommand: 'quota-history', user } });
       Object.setPrototypeOf(interaction.member, GuildMember.prototype);
+      const week = 7 * 24 * 60 * 60 * 1000;
+      const earliest = Date.now() - week;
       await command.execute(interaction as any);
+      expect(mockAdminDb.getUserCommandCounts).toHaveBeenCalledWith(
+        interaction.guildId,
+        user.id,
+        expect.any(Date)
+      );
+      const since = mockAdminDb.getUserCommandCounts.mock.calls[0][2].getTime();
+      expect(since).toBeGreaterThanOrEqual(earliest);
+      expect(since).toBeLessThanOrEqual(Date.now() - week);
+      expect(mockAdminDb.getUserDailyUsage).toHaveBeenCalledWith(interaction.guildId, user.id);
       const reply = interaction._getReplies()[0] as { embeds: any[] };
       const embed = reply.embeds[0].data ?? reply.embeds[0];
       const activity = embed.fields.find((field: any) => field.name.includes('Command Activity'));

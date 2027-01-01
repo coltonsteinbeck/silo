@@ -287,6 +287,43 @@ describe.skipIf(!RUN_DATABASE_TESTS)('atomic quota reservations on local Postgre
     }
   });
 
+  test('quota history counts all command records for one member since the inclusive cutoff', async () => {
+    const pool = await openPool();
+    const client = await pool.connect();
+    const store = new AdminAdapter(client as unknown as Pool);
+    const guild = randomUUID();
+    const since = new Date('2026-01-01T00:00:00Z');
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO analytics_events (guild_id, user_id, event_type, command, success, created_at)
+         VALUES ($1, 'member', 'command_used', 'draw', false, $2),
+                ($1, 'member', 'command_used', 'speak', true, $2),
+                ($1, 'member', 'command_used', NULL, true, $2),
+                ($1, 'member', 'command_used', 'help', true, $2),
+                ($1, 'member', 'command_used', 'speak', true, $2::timestamptz - interval '1 ms'),
+                ($1, 'member', 'provider_usage', 'draw', true, $2),
+                ($1, 'other', 'command_used', 'draw', true, $2),
+                ($3, 'member', 'command_used', 'draw', true, $2)`,
+        [guild, since, randomUUID()]
+      );
+      expect(await store.getUserCommandCounts(guild, 'member', since)).toEqual({
+        total: 4,
+        draw: 1,
+        speak: 1
+      });
+      expect(await store.getUserCommandCounts(guild, 'missing', since)).toEqual({
+        total: 0,
+        draw: 0,
+        speak: 0
+      });
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+      await pool.end();
+    }
+  });
+
   test('concurrent overrides preserve the 24-hour admin cooldown during ordinary quota admission', async () => {
     const pool = await openPool();
     const guildId = 'override-concurrency-' + randomUUID();
