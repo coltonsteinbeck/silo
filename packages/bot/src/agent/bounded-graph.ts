@@ -1,3 +1,5 @@
+import { imageModerationUnavailable } from '../providers/image-rejection';
+import { unavailable as classifierUnavailable } from '../services/local-media-safety';
 import { toLangfuseUsage } from '../telemetry/langfuse-usage';
 import { Annotation, END, GraphRecursionError, START, StateGraph } from '@langchain/langgraph';
 import type { TextGenerationResponse } from '@silo/core';
@@ -236,6 +238,16 @@ function buildToolContextMessage(state: State): AgentGraphInput['messages'][numb
 
 function buildMediaResponse(state: State): TextGenerationResponse | null {
   const media = state.mediaResult;
+  if (!media && (state.intent === 'image_generate' || state.intent === 'image_edit')) {
+    const result = state.toolResults.find(tool => tool.name === 'image_generation');
+    return {
+      content:
+        result?.message === classifierUnavailable || result?.message === imageModerationUnavailable
+          ? imageModerationUnavailable
+          : 'I could not generate that image.',
+      model: state.provider.model || state.textProvider.name
+    };
+  }
   if (!media) {
     return null;
   }

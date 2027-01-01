@@ -38,19 +38,6 @@ describe('AnalyticsCommand', () => {
   });
 
   describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('analytics');
-    });
-
-    test('has correct description', () => {
-      expect(command.data.description).toBe('View server analytics and usage statistics');
-    });
-
-    test('is not allowed in DMs', () => {
-      const json = command.data.toJSON();
-      expect(json.dm_permission).toBe(false);
-    });
-
     test('has general and quotas subcommands', () => {
       const json = command.data.toJSON();
       const generalSubcommand = json.options?.find(

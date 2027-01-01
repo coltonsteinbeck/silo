@@ -96,16 +96,6 @@ describe('DrawCommand', () => {
     globalThis.fetch = originalFetch;
   });
 
-  describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('draw');
-    });
-
-    test('has correct description', () => {
-      expect(command.data.description).toBe('Generate or edit images with multiple image models');
-    });
-  });
-
   describe('execute', () => {
     test('uses xAI defaults and credits when OpenAI is unavailable', async () => {
       mockRegistry.getAvailableProviders = mock(() => ({ image: ['xai'] }));

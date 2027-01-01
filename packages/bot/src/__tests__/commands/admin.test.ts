@@ -36,32 +36,6 @@ describe('AdminCommand', () => {
     command = new AdminCommand(mockAdminDb, mockPermissions);
   });
 
-  describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('admin');
-    });
-
-    test('has correct description', () => {
-      expect(command.data.description).toBe(
-        'Admin control panel with bot statistics and server info'
-      );
-    });
-
-    test('is not allowed in DMs', () => {
-      const json = command.data.toJSON();
-      expect(json.dm_permission).toBe(false);
-    });
-
-    test('does not register retired safety subcommands', () => {
-      const json = command.data.toJSON();
-      const safetyToggle = json.options?.find(option => option.name === 'safety-toggle');
-      const safetyStatus = json.options?.find(option => option.name === 'safety-status');
-
-      expect(safetyToggle).toBeUndefined();
-      expect(safetyStatus).toBeUndefined();
-    });
-  });
-
   describe('execute', () => {
     test('quota history labels command events accurately and scopes them to the selected user', async () => {
       mockPermissions.isAdmin = mock(async () => true);

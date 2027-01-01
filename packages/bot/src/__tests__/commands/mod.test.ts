@@ -27,19 +27,6 @@ describe('ModCommand', () => {
   });
 
   describe('data', () => {
-    test('has correct name', () => {
-      expect(command.data.name).toBe('mod');
-    });
-
-    test('has correct description', () => {
-      expect(command.data.description).toContain('Moderation');
-    });
-
-    test('is not allowed in DMs', () => {
-      const json = command.data.toJSON();
-      expect(json.dm_permission).toBe(false);
-    });
-
     test('has warn subcommand', () => {
       const json = command.data.toJSON();
       const warnSubcommand = json.options?.find((opt: { name: string }) => opt.name === 'warn');

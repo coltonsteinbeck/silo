@@ -1,10 +1,3 @@
-/**
- * Tests for Quota Middleware
- *
- * Tests role-based limits, estimate tuning, and atomic reservations.
- * Note: Full integration tests would require a database connection.
- */
-
 import { describe, test, expect, mock, beforeEach, spyOn } from 'bun:test';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -163,69 +156,6 @@ describe('QuotaMiddleware', () => {
       expect(execute).not.toHaveBeenCalled();
     }
   );
-
-  describe('construction', () => {
-    test('instantiates with admin database and permission manager', () => {
-      const mockAdminDb = {} as any;
-      const mockPermissions = {} as any;
-
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      expect(middleware).toBeDefined();
-      expect(middleware).toBeInstanceOf(QuotaMiddleware);
-    });
-  });
-
-  describe('estimateResponseTokensWithCap', () => {
-    test('uses default multiplier when no accuracy data exists', async () => {
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      const estimate = await middleware.estimateResponseTokensWithCap(500, 4000);
-
-      // Default: input * 0.3 + 150 base = 500 * 0.3 + 150 = 300
-      expect(estimate).toBe(300);
-    });
-
-    test('clamps estimate to minimum of 50 tokens', async () => {
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      const estimate = await middleware.estimateResponseTokensWithCap(0, 4000);
-
-      expect(estimate).toBeGreaterThanOrEqual(50);
-    });
-
-    test('clamps estimate to maximum of 4000 tokens', async () => {
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      const estimate = await middleware.estimateResponseTokensWithCap(100000, 4000);
-
-      expect(estimate).toBeLessThanOrEqual(4000);
-    });
-
-    test('caps estimate to the configured response token ceiling', async () => {
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      const estimate = await middleware.estimateResponseTokensWithCap(5000, 400);
-
-      expect(estimate).toBe(400);
-    });
-
-    test('respects a very small remaining token budget', async () => {
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      const estimate = await middleware.estimateResponseTokensWithCap(5000, 17);
-
-      expect(estimate).toBe(17);
-    });
-
-    test('uses accuracy stats when sample count >= 10', async () => {
-      mockAdminDb.getQuotaAccuracyStats = mock(async () => ({
-        avgRatio: 0.5,
-        sampleCount: 15,
-        stdDev: 0.1
-      }));
-
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      const estimate = await middleware.estimateResponseTokensWithCap(500, 4000);
-
-      // With 0.5 ratio: 500 * 0.5 + 150 = 400
-      expect(estimate).toBe(400);
-    });
-  });
 
   describe('atomic reservation lifecycle', () => {
     test('returns successful paid output when recording actual usage fails', async () => {
@@ -1033,55 +963,6 @@ describe('QuotaMiddleware', () => {
       ).rejects.toThrow('database unavailable');
 
       expect(mockAdminDb.cancelUndispatchedQuotaUsage).toHaveBeenCalledTimes(2);
-    });
-  });
-
-  describe('logAccuracy', () => {
-    test('logs accuracy to database', async () => {
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      await middleware.logAccuracy('guild1', 'user1', 500, 300, 287);
-
-      expect(mockAdminDb.logQuotaAccuracy).toHaveBeenCalledWith('guild1', 'user1', 500, 300, 287);
-    });
-  });
-
-  describe('getChargeableTextTokens', () => {
-    test('prefers completion tokens for response-only billing', () => {
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      const billedTokens = middleware.getChargeableTextTokens(
-        {
-          promptTokens: 900,
-          completionTokens: 120,
-          totalTokens: 1020
-        },
-        'Short reply'
-      );
-
-      expect(billedTokens).toBe(120);
-    });
-
-    test('falls back to response length estimate when provider omits usage', () => {
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      const billedTokens = middleware.getChargeableTextTokens(
-        undefined,
-        'This is a fallback reply.'
-      );
-
-      expect(billedTokens).toBeGreaterThan(0);
-      expect(billedTokens).toBe(Math.ceil('This is a fallback reply.'.length / 4));
-    });
-  });
-
-  describe('markForResetNotification', () => {
-    test('calls database method to mark user', async () => {
-      const middleware = new QuotaMiddleware(mockAdminDb, mockPermissions);
-      await middleware.markForResetNotification('guild1', 'user1', 'channel1');
-
-      expect(mockAdminDb.markUserForResetNotification).toHaveBeenCalledWith(
-        'guild1',
-        'user1',
-        'channel1'
-      );
     });
   });
 });

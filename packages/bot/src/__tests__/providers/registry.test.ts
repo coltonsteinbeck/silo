@@ -40,77 +40,6 @@ describe('ProviderRegistry', () => {
     ...overrides
   });
 
-  describe('constructor', () => {
-    test('initializes with no providers', () => {
-      const config = createMinimalConfig();
-      const registry = new ProviderRegistry(config as any);
-
-      const available = registry.getAvailableProviders();
-      expect(available.text).toHaveLength(0);
-      expect(available.image).toHaveLength(0);
-    });
-
-    test('initializes OpenAI provider when API key present', () => {
-      const config = createMinimalConfig({
-        providers: {
-          openai: {
-            apiKey: 'sk-test-key',
-            model: 'gpt-4o-mini'
-          }
-        }
-      });
-      const registry = new ProviderRegistry(config as any);
-
-      const available = registry.getAvailableProviders();
-      expect(available.text).toContain('openai');
-      expect(available.image).toContain('openai');
-    });
-
-    test('ignores retired provider configuration', () => {
-      for (const name of ['anthropic', 'google', 'local']) {
-        const registry = new ProviderRegistry(
-          createMinimalConfig({
-            providers: {
-              [name]: {
-                apiKey: 'test-key',
-                model: 'retired',
-                baseURL: 'https://example.invalid/v1'
-              }
-            },
-            features: { enableLocalModels: true }
-          }) as any
-        );
-        expect(registry.getAvailableProviders()).toEqual({
-          text: [],
-          image: [],
-          video: [],
-          webSearch: []
-        });
-        expect(() => registry.getTextProvider(name)).toThrow('No text provider configured');
-      }
-    });
-
-    test('initializes multiple providers', () => {
-      const config = createMinimalConfig({
-        providers: {
-          openai: {
-            apiKey: 'sk-openai-test',
-            model: 'gpt-4o'
-          },
-          xai: {
-            apiKey: 'sk-ant-test',
-            model: 'grok-model'
-          }
-        }
-      });
-      const registry = new ProviderRegistry(config as any);
-
-      const available = registry.getAvailableProviders();
-      expect(available.text).toContain('openai');
-      expect(available.text).toContain('xai');
-    });
-  });
-
   describe('getTextProvider', () => {
     test('returns provider by name', () => {
       const config = createMinimalConfig({
@@ -223,8 +152,24 @@ describe('ProviderRegistry', () => {
       const registry = new ProviderRegistry(config as any);
 
       const available = registry.getAvailableProviders();
-      expect(available.text).toEqual([]);
-      expect(available.image).toEqual([]);
+      expect(available).toEqual({ text: [], image: [], video: [], webSearch: [] });
+    });
+
+    test.each(['anthropic', 'google', 'local'])('rejects retired provider %s', name => {
+      const config = createMinimalConfig({
+        providers: {
+          [name]: { apiKey: 'retired', model: 'retired', baseURL: 'https://example.invalid/v1' }
+        },
+        features: { enableLocalModels: true }
+      });
+      const registry = new ProviderRegistry(config as any);
+      expect(registry.getAvailableProviders()).toEqual({
+        text: [],
+        image: [],
+        video: [],
+        webSearch: []
+      });
+      expect(() => registry.getTextProvider(name)).toThrow('No text provider configured');
     });
 
     test('returns configured providers', () => {
@@ -237,8 +182,8 @@ describe('ProviderRegistry', () => {
       const registry = new ProviderRegistry(config as any);
 
       const available = registry.getAvailableProviders();
-      expect(available.text).toHaveLength(2);
-      expect(available.image).toHaveLength(2);
+      expect(available.text.sort()).toEqual(['openai', 'xai']);
+      expect(available.image.sort()).toEqual(['openai', 'xai']);
     });
   });
 });
