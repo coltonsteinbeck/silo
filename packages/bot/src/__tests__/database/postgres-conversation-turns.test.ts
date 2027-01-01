@@ -138,6 +138,7 @@ describe('PostgresAdapter prompt context', () => {
     const [sql, params] = query.mock.calls[0] as unknown as [string, unknown[]];
     expect(sql).toContain('WHERE message.guild_id = $1');
     expect(sql).toContain('NULL::text AS referenced_content');
+    expect(sql).toContain('FROM conversation_messages WHERE turn_sequence IS NOT NULL');
     expect(result.messages[0]?.referencedContent).toBeNull();
     expect(sql).toContain('AND message.requester_user_id = $4');
     expect(sql).toContain("COUNT(*) FILTER (WHERE turn_sequence = 0 AND role = 'user')");
@@ -247,6 +248,7 @@ describe('PostgresAdapter prompt context', () => {
     const [sql, params] = query.mock.calls[0] as unknown as [string, unknown[]];
     expect(sql).toContain('WITH RECURSIVE eligible_turns AS');
     expect(sql).toContain('NULL::text AS referenced_content');
+    expect(sql).toContain('FROM conversation_messages WHERE turn_sequence IS NOT NULL');
     expect(result.messages[0]?.referencedContent).toBeNull();
     expect(sql).toContain('JOIN eligible_turns eligible ON eligible.turn_id = candidate.turn_id');
     expect(sql).toContain("created_at >= NOW() - ($6 * INTERVAL '1 millisecond')");

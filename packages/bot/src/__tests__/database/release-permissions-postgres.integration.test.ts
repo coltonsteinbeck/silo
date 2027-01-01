@@ -656,6 +656,37 @@ test.skipIf(!databaseUrl)(
       expect((await writer.storeConversationMessage(legacy)).discordMessageId).toBe(
         legacy.discordMessageId
       );
+      const blocked = {
+        ...turn(randomUUID()),
+        promptEligible: false,
+        safetyState: 'input_blocked'
+      };
+      await writer.storeConversationTurn(blocked);
+      const history = await writer.getPromptContext(scope);
+      expect(history.exclusionReasons).toMatchObject({ legacy: 1, unsafe_or_ineligible: 1 });
+      expect(history.messages.map(row => row.turnId).sort()).toEqual(
+        [reply.turnId, reply.turnId, unrelated.turnId, unrelated.turnId].sort()
+      );
+      for (const replyToMessageId of [
+        legacy.discordMessageId,
+        blocked.assistantMessage.discordMessageId
+      ]) {
+        expect((await writer.getPromptContext({ ...scope, replyToMessageId })).messages).toEqual(
+          []
+        );
+      }
+      const replyToMessageId = unrelated.assistantMessage.discordMessageId;
+      const direct = await writer.getPromptContext({ ...scope, replyToMessageId });
+      expect(direct.messages.map(row => row.role)).toEqual(['user', 'assistant']);
+      for (const otherScope of [
+        { guildId: randomUUID() },
+        { channelId: randomUUID() },
+        { promptHash: 'other' }
+      ]) {
+        expect(
+          (await writer.getPromptContext({ ...scope, ...otherScope, replyToMessageId })).messages
+        ).toEqual([]);
+      }
       await remover.forgetConversationMessages(guild, channel, [legacy.discordMessageId]);
       await expect(writer.storeConversationMessage(legacy)).rejects.toThrow(
         'source expired or deleted'
