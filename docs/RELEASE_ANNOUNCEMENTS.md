@@ -51,6 +51,11 @@ The workflow runs on publication of a stable GitHub Release. It requires:
   with `# Silo vX.Y.Z` followed by a newline.
 - A nonempty notes body that fits a Discord embed after mention neutralization.
 
+Route last-minute fixes through the versioned release branch before merging it.
+If a fix lands on `main` after the release PR merges, bring `main` back into the
+release branch and review the final changes in a new release PR. Verify the new
+merge commit before tagging. The earlier PR cannot certify a later fix.
+
 Publishing notes announces the release; it does not prove a deployment succeeded.
 Complete the project's release and deployment checks before publication.
 

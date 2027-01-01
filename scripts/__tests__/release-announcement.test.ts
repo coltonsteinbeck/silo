@@ -72,6 +72,15 @@ describe('release provenance', () => {
     expect(result.payload.allowed_mentions.parse).toEqual([]);
     expect(result.payload.embeds[0].title).toBe('Silo v1.2.3 released');
   });
+  test('rejects a release branch and a matching commit from different PRs', () => {
+    const input = provenance();
+    const [original] = input.associatedPullRequests;
+    input.associatedPullRequests = [
+      { ...original, merge_commit_sha: 'c'.repeat(40) },
+      { ...original, number: 8, head: { ...original.head, ref: 'fix/dependencies' } }
+    ];
+    expect(() => validateReleaseAnnouncement(input)).toThrow('exactly one merged');
+  });
   test('neutralizes mass mentions in public notes', () => {
     const input = provenance();
     input.release.body += '\n@everyone @here';
