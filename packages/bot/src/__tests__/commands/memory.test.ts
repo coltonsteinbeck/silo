@@ -14,7 +14,8 @@ import { logger } from '@silo/core';
 import { ViewMemoryCommand } from '../../commands/memory/view';
 import { UserMemorySetCommand, userMemorySetInternals } from '../../commands/memory/user-set';
 import { ServerMemorySetCommand, serverMemorySetInternals } from '../../commands/memory/server-set';
-import { ClearMemoryCommand } from '../../commands/memory/clear';
+import { ClearMemoryCommand, MemoryClearOutcomeUnknown } from '../../commands/memory/clear';
+import { executeCommandWithAnalytics } from '../../runtime/command-execution';
 
 const admittedQuota = {
   executeReserved: async ({ execute }: { execute: () => Promise<unknown> }) => ({
@@ -844,6 +845,8 @@ describe('ClearMemoryCommand', () => {
     mockDb.getUserMemories = mock(async () => [{ id: 'mem1' }, { id: 'mem2' }]);
     mockDb.getServerMemories = mock(async () => [{ id: 'server-mem1' }, { id: 'server-mem2' }]);
     mockDb.deleteServerMemory = mock(async () => {});
+    mockDb.deleteUserMemoriesByType = mock(async () => 2);
+    mockDb.deleteServerMemoriesByType = mock(async () => 2);
     mockDb.findUserMemoryByIdPrefix = mock(async (userId: string, idPrefix: string) => ({
       id: `${idPrefix}-full-uuid`,
       userId,
@@ -892,8 +895,11 @@ describe('ClearMemoryCommand', () => {
 
       await command.execute(interaction as any);
 
-      expect(mockDb.getUserMemories).toHaveBeenCalled();
-      expect(mockDb.deleteUserMemory).toHaveBeenCalledTimes(2);
+      expect(mockDb.deleteUserMemoriesByType).toHaveBeenCalledWith(
+        interaction.user.id,
+        'temporary'
+      );
+      expect(mockDb.deleteUserMemory).not.toHaveBeenCalled();
       const reply = interaction._getReplies()[0];
       expect(reply).toContain('Deleted 2');
     });
@@ -914,8 +920,68 @@ describe('ClearMemoryCommand', () => {
 
       await command.execute(interaction as any);
 
-      expect(mockDb.getServerMemories).toHaveBeenCalledWith('123456789', 'temporary', 200);
-      expect(mockDb.deleteServerMemory).toHaveBeenCalledTimes(2);
+      expect(mockDb.deleteServerMemoriesByType).toHaveBeenCalledWith('123456789', 'temporary');
+      expect(mockDb.deleteServerMemory).not.toHaveBeenCalled();
+    });
+
+    test('prioritizes an ID over a supplied type', async () => {
+      const interaction = createMockInteraction({ options: { id: 'specific', type: 'temporary' } });
+      await command.execute(interaction as any);
+      expect(mockDb.deleteUserMemory).toHaveBeenCalledWith('specific-full-uuid');
+      expect(mockDb.deleteUserMemoriesByType).not.toHaveBeenCalled();
+    });
+
+    test('prioritizes a server ID over a supplied type', async () => {
+      const interaction = createMockInteraction({
+        options: { id: 'server-mem', type: 'temporary', scope: 'server' }
+      });
+      (interaction as any).guild = { members: { fetch: async () => interaction.member } };
+      await command.execute(interaction as any);
+      expect(mockDb.getServerMemories).toHaveBeenCalledWith('123456789', undefined, 200);
+      expect(mockDb.deleteServerMemory).toHaveBeenCalledWith('server-mem1');
+      expect(mockDb.deleteServerMemoriesByType).not.toHaveBeenCalled();
+    });
+
+    test('rejects server clearing without moderator permission', async () => {
+      const interaction = createMockInteraction({
+        options: { type: 'temporary', scope: 'server' }
+      });
+      (interaction as any).guild = { members: { fetch: async () => interaction.member } };
+      mockPermissions.canModerate = mock(async () => false);
+      await command.execute(interaction as any);
+      expect(mockDb.deleteServerMemoriesByType).not.toHaveBeenCalled();
+      expect(interaction._getReplies()[0]).toContain('moderator permissions');
+    });
+
+    test('propagates a bulk failure without retry or successful analytics', async () => {
+      const interaction = createMockInteraction({ options: { type: 'temporary' } });
+      Object.assign(interaction, { commandName: 'memory-clear' });
+      const failure = new Error('disconnected');
+      mockDb.deleteUserMemoriesByType = mock(async () => {
+        throw failure;
+      });
+      const logEvent = mock(async (_event: unknown) => {});
+      const result = executeCommandWithAnalytics(command, interaction as any, { logEvent });
+      await expect(result).rejects.toBeInstanceOf(MemoryClearOutcomeUnknown);
+      expect((await result.catch(error => error)).cause).toBeUndefined();
+      expect(mockDb.deleteUserMemoriesByType).toHaveBeenCalledTimes(1);
+      expect(logEvent.mock.calls[0]?.[0]).toMatchObject({ success: false });
+      expect(interaction._getReplies()).toEqual([]);
+    });
+
+    test('marks a server bulk failure uncertain without retry', async () => {
+      const interaction = createMockInteraction({
+        options: { scope: 'server', type: 'temporary' }
+      });
+      (interaction as any).guild = { members: { fetch: async () => interaction.member } };
+      mockDb.deleteServerMemoriesByType = mock(async () => {
+        throw new Error('disconnected');
+      });
+      await expect(command.execute(interaction as any)).rejects.toBeInstanceOf(
+        MemoryClearOutcomeUnknown
+      );
+      expect(mockDb.deleteServerMemoriesByType).toHaveBeenCalledTimes(1);
+      expect(interaction._getReplies()).toEqual([]);
     });
   });
 });

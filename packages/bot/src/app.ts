@@ -59,6 +59,7 @@ import { registeredCommandData } from './commands/help';
 import { DrawCommand } from './commands/draw';
 import { RadioCommand } from './commands/radio';
 import { FeedbackCommand } from './commands/feedback';
+import { MemoryClearOutcomeUnknown } from './commands/memory/clear';
 import { HealthServer } from './health/server';
 import { assertReleaseBunRuntime } from './runtime/bun-version';
 import {
@@ -1281,6 +1282,19 @@ export async function startBot(): Promise<void> {
           await execution;
         } catch (error) {
           logger.error(`Error executing ${interaction.commandName}:`, error);
+          if (
+            interaction.commandName === 'memory-clear' &&
+            error instanceof MemoryClearOutcomeUnknown &&
+            interaction.deferred &&
+            interaction.ephemeral === true &&
+            !interaction.replied
+          ) {
+            await interaction.editReply({
+              content: 'Could not confirm whether memories were cleared. Check before retrying.',
+              allowedMentions: { parse: [] }
+            });
+            return;
+          }
           const reply: InteractionReplyOptions = {
             content: 'An error occurred while executing this command.',
             flags: MessageFlags.Ephemeral,

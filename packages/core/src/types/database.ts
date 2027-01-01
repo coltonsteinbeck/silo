@@ -131,6 +131,7 @@ export interface DatabaseAdapter {
     embedding?: number[]
   ): Promise<UserMemory>;
   deleteUserMemory(id: string): Promise<void>;
+  deleteUserMemoriesByType(userId: string, contextType: string): Promise<number>;
   findUserMemoryByIdPrefix(userId: string, idPrefix: string): Promise<UserMemory | null>;
   searchUserMemories(userId: string, query: string, limit?: number): Promise<UserMemory[]>;
   searchUserMemoriesByEmbedding(
@@ -169,6 +170,7 @@ export interface DatabaseAdapter {
     embedding?: number[]
   ): Promise<ServerMemory>;
   deleteServerMemory(id: string): Promise<void>;
+  deleteServerMemoriesByType(serverId: string, contextType: string): Promise<number>;
 
   // User Preferences
   getUserPreferences(userId: string): Promise<Record<string, string>>;

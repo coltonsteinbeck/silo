@@ -1044,6 +1044,17 @@ export class PostgresAdapter implements DatabaseAdapter {
     await this.pool.query('DELETE FROM user_memory WHERE id = $1', [id]);
   }
 
+  async deleteUserMemoriesByType(userId: string, contextType: string): Promise<number> {
+    if (typeof userId !== 'string' || !userId || typeof contextType !== 'string' || !contextType)
+      throw new Error('User and memory type are required');
+    const result = await this.pool.query(
+      'DELETE FROM user_memory WHERE user_id = $1 AND context_type = $2 AND expires_at > NOW()',
+      [userId, contextType]
+    );
+    if (result.rowCount == null) throw new Error('Memory deletion count unavailable');
+    return result.rowCount;
+  }
+
   async findUserMemoryByIdPrefix(userId: string, idPrefix: string): Promise<UserMemory | null> {
     const result = await this.pool.query<UserMemoryRow>(
       `SELECT * FROM user_memory 
@@ -1381,6 +1392,22 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   async deleteServerMemory(id: string): Promise<void> {
     await this.pool.query('DELETE FROM server_memory WHERE id = $1', [id]);
+  }
+
+  async deleteServerMemoriesByType(serverId: string, contextType: string): Promise<number> {
+    if (
+      typeof serverId !== 'string' ||
+      !serverId ||
+      typeof contextType !== 'string' ||
+      !contextType
+    )
+      throw new Error('Server and memory type are required');
+    const result = await this.pool.query(
+      'DELETE FROM server_memory WHERE server_id = $1 AND context_type = $2 AND (expires_at IS NULL OR expires_at > NOW())',
+      [serverId, contextType]
+    );
+    if (result.rowCount == null) throw new Error('Memory deletion count unavailable');
+    return result.rowCount;
   }
 
   async updateServerMemory(

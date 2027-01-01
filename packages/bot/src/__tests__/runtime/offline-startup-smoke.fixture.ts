@@ -176,6 +176,12 @@ mock.module(source('database/postgres.ts'), () => ({
     async connect() {
       calls.push('database-connect-mocked');
     }
+    async deleteUserMemoriesByType(userId: string, contextType: string) {
+      calls.push(`memory-clear-${userId}-${contextType}`);
+      if (userId === syntheticDiscordId(90) || userId === syntheticDiscordId(93))
+        throw new Error('synthetic lost delete response');
+      return 3;
+    }
     getLastMigrationSummary() {
       return null;
     }
