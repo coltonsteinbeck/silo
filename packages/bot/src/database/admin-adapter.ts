@@ -799,6 +799,57 @@ export class AdminAdapter {
     }));
   }
 
+  async getDashboardCommandStats(
+    guildId: string,
+    since: Date
+  ): Promise<{
+    totalCommands: number;
+    successfulCommands: number;
+    totalResponseTime: number;
+    responseTimeCount: number;
+    topCommands: Array<[string, number]>;
+  } | null> {
+    // The fast path handles current completion records. Legacy usage or
+    // ambiguous ordering must retain the original ordered, per-event reduction.
+    const result = await this.pool.query(
+      `WITH events AS MATERIALIZED (
+         SELECT command COLLATE "C" AS command, provider, tokens_used, estimated_cost_usd,
+                success, response_time_ms, created_at
+         FROM analytics_events
+         WHERE guild_id = $1 AND created_at >= $2
+           AND event_type = 'command_used' AND command <> ''
+       ), counts AS (
+         SELECT command, count(*) AS uses, max(created_at) AS latest
+         FROM events GROUP BY command
+       )
+       SELECT count(*) AS total_commands,
+              count(*) FILTER (WHERE success) AS successful_commands,
+              coalesce(sum(response_time_ms), 0) AS total_response_time,
+              count(response_time_ms) AS response_time_count,
+              coalesce(bool_or((provider IS NOT NULL AND provider <> '') OR
+                coalesce(tokens_used, 0) <> 0 OR coalesce(estimated_cost_usd, 0) <> 0), false)
+                OR coalesce(sum(abs(response_time_ms::bigint)), 0) > 9007199254740991
+                OR EXISTS (SELECT 1 FROM counts GROUP BY uses, latest HAVING count(*) > 1)
+                AS fallback,
+              (SELECT coalesce(jsonb_agg(jsonb_build_array(command, uses) ORDER BY uses DESC, latest DESC), '[]'::jsonb)
+               FROM (SELECT command, uses, latest FROM counts ORDER BY uses DESC, latest DESC LIMIT 5) top) AS top_commands
+       FROM events`,
+      [guildId, since]
+    );
+    const row = result.rows[0];
+    if (row.fallback) return null;
+    return {
+      totalCommands: Number(row.total_commands),
+      successfulCommands: Number(row.successful_commands),
+      totalResponseTime: Number(row.total_response_time),
+      responseTimeCount: Number(row.response_time_count),
+      topCommands: row.top_commands.map(([command, count]: [string, number]) => [
+        command,
+        Number(count)
+      ])
+    };
+  }
+
   async getGuildCostAggregate(guildId: string): Promise<{
     inputTokens: number;
     outputTokens: number;

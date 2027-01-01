@@ -25,6 +25,7 @@ describe('AnalyticsCommand', () => {
     mockAdminDb = createMockAdminAdapter();
     mockPermissions = createMockPermissionManager();
     mockAdminDb.logAction = mock(async () => {});
+    mockAdminDb.getDashboardCommandStats = mock(async () => null);
     mockAdminDb.getFeedbackStats = mock(async () => ({}));
     mockAdminDb.getGuildCostAggregate = mock(async () => ({
       inputTokens: 0,
@@ -50,6 +51,34 @@ describe('AnalyticsCommand', () => {
   });
 
   describe('execute', () => {
+    test('renders summarized command data without reading full events', async () => {
+      mockAdminDb.getDashboardCommandStats = mock(async () => ({
+        totalCommands: 3,
+        successfulCommands: 2,
+        totalResponseTime: 250,
+        responseTimeCount: 2,
+        topCommands: [
+          ['help', 2],
+          ['draw', 1]
+        ]
+      }));
+      mockAdminDb.getAnalytics = mock(async () => {
+        throw new Error('unexpected full read');
+      });
+      const interaction = createMockInteraction({ options: { subcommand: 'general' } });
+      Object.setPrototypeOf(interaction.member, GuildMember.prototype);
+      await command.execute(interaction as any);
+      const reply = interaction._getReplies()[0] as { embeds: any[] };
+      const embed = reply.embeds[0].data ?? reply.embeds[0];
+      const usage = embed.fields.find((field: any) => field.name.includes('Command Usage')).value;
+      const top = embed.fields.find((field: any) => field.name.includes('Top Commands')).value;
+      expect(usage).toContain('Total Commands: **3**');
+      expect(usage).toContain('Success Rate: **66.7%**');
+      expect(usage).toContain('Avg Response: **0.13s**');
+      expect(top).toBe('• **help**: 2 uses\n• **draw**: 1 uses');
+      expect(mockAdminDb.getAnalytics).not.toHaveBeenCalled();
+    });
+
     test('displays events from actual command execution and includes zero-millisecond samples', async () => {
       const events: any[] = [];
       const source = { ...createMockInteraction(), commandName: 'help' };
