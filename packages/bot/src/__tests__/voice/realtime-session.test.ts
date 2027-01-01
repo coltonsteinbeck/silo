@@ -3,7 +3,7 @@ import { RealtimeSession } from '../../voice/realtime-session';
 import { VoiceOutputGate } from '../../voice/output-gate';
 import * as promptSafety from '../../security/prompt-safety';
 import * as safetyDecision from '../../security/safety-decision';
-import { addAbortSignal, PassThrough } from 'node:stream';
+import { addAbortSignal, PassThrough, Readable } from 'node:stream';
 import { EventEmitter, once } from 'node:events';
 import { OpusEncoder } from 'mediaplex';
 import {
@@ -203,6 +203,56 @@ test.each([true, false])(
     }
   }
 );
+
+test('long approved speech starts before encoding the tail and preserves every Opus packet', async () => {
+  const { session, internal } = setup();
+  internal.connection = {};
+  const player: AudioPlayer = internal.audioPlayer;
+  const signal = AbortSignal.timeout(3000);
+  const pcm = pcmTone(24000, 1, 2010, 557);
+  const expected = createAudioResource(Readable.from(internal.convertTo48kHzStereo(pcm)), {
+    inputType: StreamType.Raw
+  });
+  try {
+    const started = once(player, AudioPlayerStatus.Playing, { signal });
+    internal.queueAudio(pcm);
+    const [, state] = await started;
+    const stream: Readable = state.resource.playStream;
+    expect(stream.readableLength).toBeLessThan(100);
+    const packets: Buffer[] = [];
+    for await (const packet of addAbortSignal(signal, stream)) packets.push(packet);
+    expect(packets).toHaveLength(100);
+    let index = 0;
+    for await (const packet of addAbortSignal(signal, expected.playStream)) {
+      expect(packet.equals(packets[index++])).toBe(true);
+    }
+    expect(index).toBe(packets.length);
+  } finally {
+    expected.playStream.destroy();
+    player.stop(true);
+    await session.disconnect();
+  }
+});
+
+test('disconnect releases paused speech without a subscriber to drain padding', async () => {
+  const { session, internal } = setup();
+  internal.connection = {};
+  const player: AudioPlayer = internal.audioPlayer;
+  try {
+    const paused = once(player, AudioPlayerStatus.AutoPaused, {
+      signal: AbortSignal.timeout(3000)
+    });
+    internal.queueAudio(Buffer.alloc(48000));
+    internal.queueAudio(Buffer.alloc(48000));
+    const [, state] = await paused;
+    await session.disconnect();
+    expect(player.state.status).toBe(AudioPlayerStatus.Idle);
+    expect(state.resource.playStream.destroyed).toBe(true);
+    expect(internal.audioQueue).toHaveLength(0);
+  } finally {
+    player.stop(true);
+  }
+});
 
 describe('Realtime GA session', () => {
   test.each([
