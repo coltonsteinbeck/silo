@@ -22,7 +22,7 @@
     "@langfuse/core": "6.2.0",
     "@langfuse/otel": "6.1.1",
     "@langfuse/tracing": "6.1.1",
-    "@openai/guardrails": "0.3.0",
+    "@openai/guardrails": "0.4.0",
     "@opentelemetry/context-async-hooks": "3.1.2",
     "@opentelemetry/sdk-trace-node": "2.12.1",
     "@silo/core": "workspace:*",
