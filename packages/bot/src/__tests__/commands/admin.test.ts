@@ -37,6 +37,44 @@ describe('AdminCommand', () => {
   });
 
   describe('execute', () => {
+    test('panel shows all command uses and keeps the database ranking for ties', async () => {
+      mockPermissions.isAdmin = mock(async () => true);
+      mockAdminDb.getPanelCommandStats = mock(async () => ({
+        totalCommands: 23,
+        topCommands: [
+          { command: 'speak', uses: 7 },
+          { command: 'draw', uses: 7 }
+        ]
+      }));
+      mockAdminDb.getAuditLogs = mock(async () => [{}]);
+      const interaction = createMockInteraction({ options: { subcommand: 'panel' } });
+      Object.setPrototypeOf(interaction.member, GuildMember.prototype);
+      await command.execute(interaction as any);
+      const reply = interaction._getReplies()[0] as { embeds: any[] };
+      const fields = reply.embeds[0].data.fields;
+      expect(fields[0].value).toBe(
+        'Total Commands: 23\nTop Commands:\n• speak: 7 uses\n• draw: 7 uses'
+      );
+      expect(fields[2].value).toBe('1 actions in last 7 days');
+      expect(mockAdminDb.logAction).toHaveBeenCalledWith(
+        expect.objectContaining({ guildId: interaction.guildId, action: 'admin_panel_viewed' })
+      );
+    });
+
+    test('failed panel query does not display partial results or log success', async () => {
+      mockPermissions.isAdmin = mock(async () => true);
+      mockAdminDb.getPanelCommandStats = mock(async () => {
+        throw new Error('synthetic disconnect');
+      });
+      const interaction = createMockInteraction({ options: { subcommand: 'panel' } });
+      Object.setPrototypeOf(interaction.member, GuildMember.prototype);
+      await command.execute(interaction as any);
+      expect(interaction._getReplies()).toEqual([
+        { content: 'An error occurred while executing the command.' }
+      ]);
+      expect(mockAdminDb.logAction).not.toHaveBeenCalled();
+    });
+
     test('quota history labels command events accurately and scopes them to the selected user', async () => {
       mockPermissions.isAdmin = mock(async () => true);
       mockAdminDb.getAnalytics = mock(async () => [

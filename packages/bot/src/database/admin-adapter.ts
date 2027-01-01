@@ -772,6 +772,50 @@ export class AdminAdapter {
     }
   }
 
+  async getPanelCommandStats(guildId: string, since: Date) {
+    // getAnalytics is newest first, so a stable count sort breaks ties by
+    // latest use. Detect ties across the cutoff before limiting the result.
+    const result = await this.pool.query<{
+      command: string;
+      uses: string;
+      total: string;
+      ambiguous: boolean;
+    }>(
+      `WITH counts AS (
+         SELECT command COLLATE "C" AS command, count(*) AS uses, max(created_at) AS latest
+         FROM analytics_events
+         WHERE guild_id = $1 AND created_at >= $2 AND event_type = 'command_used' AND command <> ''
+         GROUP BY command COLLATE "C"
+       )
+       SELECT command, uses, sum(uses) OVER () AS total,
+              count(*) OVER (PARTITION BY uses, latest) > 1 AS ambiguous
+       FROM counts ORDER BY uses DESC, latest DESC LIMIT 5`,
+      [guildId, since]
+    );
+    if (result.rows.some(row => row.ambiguous)) {
+      // Identical timestamps have no defined order. Use the original ordered
+      // read as the sole source for both the total and ranking in this case.
+      const counts = new Map<string, number>();
+      let totalCommands = 0;
+      for (const event of await this.getAnalytics(guildId, since)) {
+        if (event.eventType !== 'command_used' || !event.command) continue;
+        counts.set(event.command, (counts.get(event.command) ?? 0) + 1);
+        totalCommands++;
+      }
+      return {
+        totalCommands,
+        topCommands: [...counts]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 5)
+          .map(([command, uses]) => ({ command, uses }))
+      };
+    }
+    return {
+      totalCommands: Number(result.rows[0]?.total ?? 0),
+      topCommands: result.rows.map(row => ({ command: row.command, uses: Number(row.uses) }))
+    };
+  }
+
   async getAnalytics(guildId: string, since: Date): Promise<AnalyticsEvent[]> {
     const result = await this.pool.query(
       'SELECT * FROM analytics_events WHERE guild_id = $1 AND created_at >= $2 ORDER BY created_at DESC',
